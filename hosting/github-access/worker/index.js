@@ -101,13 +101,13 @@ async function repositoryAccess(authorization, cors) {
   const url = new URL("https://api.github.com/user/repos");
   url.search = new URLSearchParams({visibility: "public", affiliation: "owner,collaborator,organization_member",
     per_page: "100", sort: "pushed", direction: "desc"});
-  const headers = {Authorization: authorization, Accept: "application/vnd.github+json",
+  const headers = {Authorization: authorization, Accept: "application/vnd.github+json", "Cache-Control": "no-store",
     "User-Agent": "Wirelog-gate", "X-GitHub-Api-Version": "2026-03-10"};
   try {
     const signal = AbortSignal.timeout(25_000);
     for (let page = 1; ; page++) {
       url.searchParams.set("page", String(page));
-      const response = await fetch(url.href, {headers, signal, redirect: "error", cache: "no-store"});
+      const response = await fetch(url.href, {headers, signal, redirect: "manual"});
       if (!response.ok) return await githubError(response, cors);
       const repos = await response.json();
       if (!Array.isArray(repos)) return reply(503, {error: "GitHub returned an unexpected response."}, cors);

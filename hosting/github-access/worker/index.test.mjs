@@ -36,8 +36,8 @@ test("explicit membership, including read-only access on a later page, unlocks o
     assert.equal(url.searchParams.get("affiliation"), "owner,collaborator,organization_member");
     assert.equal(url.searchParams.get("per_page"), "100");
     assert.equal(options.headers.Authorization, authorization);
-    assert.equal(options.redirect, "error");
-    assert.equal(options.cache, "no-store");
+    assert.equal(options.redirect, "manual");
+    assert.equal(options.headers["Cache-Control"], "no-store");
     if (url.searchParams.get("page") === "1") {
       return Response.json([{id: 42}], {headers: {Link: '<https://unrelated.example/path>; rel="next"'}});
     }
@@ -79,6 +79,13 @@ test("invalid GitHub credentials, throttling and upstream failures fail closed w
   }
   t.mock.method(globalThis, "fetch", async () => { throw new Error("transport failure"); });
   assert.equal((await worker.fetch(request(), env)).status, 503);
+});
+
+test("a redirect from the GitHub API is rejected without following its destination", async t => {
+  const call = t.mock.method(globalThis, "fetch", async () => Response.redirect("https://example.com/elsewhere"));
+  const result = await worker.fetch(request(), env);
+  assert.equal(result.status, 503);
+  assert.equal(call.mock.callCount(), 1);
 });
 
 test("missing credentials, malformed requests and the previous password flow are rejected locally", async t => {
