@@ -1,0 +1,1 @@
+"""Wirelog local news archive."""

@@ -1,0 +1,153 @@
+"use strict";
+
+// Only the Pages build loads this adapter. Credentials live in this tab's memory.
+window.wirelogHosted = (() => {
+  let token = "", config, cachedRows;
+  const pending = new Map();
+  const openStates = new Set(["queued", "fetching", "export_queued", "exporting"]);
+  const numericId = id => /^[1-9]\d*$/.test(id);
+  const validId = id => numericId(id) || /^[a-f0-9]{32}$/.test(id);
+  const workflow = "actions/workflows/collect.yml";
+
+  async function github(repository, path, {method = "GET", data, raw = false, credential = token} = {}) {
+    if (!credential) throw new Error("Connect GitHub to access this workspace.");
+    const headers = {
+      Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
+      Authorization: `Bearer ${credential}`, "X-GitHub-Api-Version": "2026-03-10",
+    };
+    if (data !== undefined) headers["Content-Type"] = "application/json";
+    const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
+      method, headers, body: JSON.stringify(data), cache: "no-store", credentials: "omit", redirect: "error",
+      referrerPolicy: "no-referrer",
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      const detail = response.status === 401 ? "Your GitHub token is invalid or expired." : body.message;
+      const error = new Error(`GitHub returned ${response.status}. ${detail || "The request failed."}`);
+      error.status = response.status;
+      throw error;
+    }
+    return response;
+  }
+  async function archive(path, allowMissing = false) {
+    try {
+      return await github(config.archive, `contents/${path}?ref=main`, {raw: true});
+    } catch (error) {
+      if (allowMissing && error.status === 404) return null;
+      throw error;
+    }
+  }
+  function disconnect() {
+    token = ""; cachedRows = null; pending.clear();
+  }
+  async function connect(value) {
+    const candidate = value.trim();
+    if (!candidate) throw new Error("Enter a fine-grained GitHub token.");
+    await Promise.all([
+      github(config.repository, workflow, {credential: candidate}),
+      github(config.archive, "contents/?ref=main", {credential: candidate}),
+    ]);
+    disconnect(); token = candidate;
+  }
+  async function initialize() {
+    const response = await fetch("./wirelog.json", {cache: "no-store"});
+    if (!response.ok) throw new Error("Could not load the published panel configuration.");
+    config = await response.json();
+    if (![config.repository, config.archive].every(name => /^[a-z\d-]+\/[a-z\d_.-]+$/i.test(name))) {
+      throw new Error("Invalid GitHub repository configuration.");
+    }
+    return {...config, google: {}};
+  }
+  function overlayRun(run, saved) {
+    const id = String(run.id);
+    const job = saved || pending.get(id) || {id, created: Date.parse(run.created_at), filters: {}, ready: 0};
+    if (run.status !== "completed") {
+      if (saved && openStates.has(saved.status)) return saved;
+      return {...job, status: job.ready ? "exporting" : run.status === "in_progress" ? "fetching" : "queued", reason: ""};
+    }
+    if (saved && !openStates.has(saved.status)) return saved;
+    const reason = run.conclusion === "success" ? "The workflow finished without a final archive entry."
+      : `GitHub Actions reported ${run.conclusion || "a failure"} before saving a final job status.`;
+    return {...job, status: run.conclusion === "cancelled" ? "interrupted" : "failed", reason};
+  }
+  async function list(offset, limit) {
+    const [index, recent] = await Promise.all([
+      archive("index.json", true),
+      github(config.repository, workflow + "/runs?event=workflow_dispatch&branch=main&per_page=100"),
+    ]);
+    const jobs = new Map((index ? await index.json() : []).map(job => [String(job.id), job]));
+    for (const [id, job] of pending) if (!jobs.has(id)) jobs.set(id, job);
+    for (const run of (await recent.json()).workflow_runs) {
+      const id = String(run.id);
+      jobs.set(id, overlayRun(run, jobs.get(id)));
+    }
+    const sorted = [...jobs.values()].sort((a, b) => b.created - a.created);
+    return {jobs: sorted.slice(offset, offset + limit), total: sorted.length};
+  }
+  async function detail(id) {
+    const response = await archive(`jobs/${id}/job.json`, true);
+    const job = response ? await response.json() : null;
+    if (!numericId(id)) {
+      if (job) return job;
+      throw new Error("Job was not found in your archive.");
+    }
+    if (job && !openStates.has(job.status) && !pending.has(id)) return job;
+    try {
+      const run = await (await github(config.repository, `actions/runs/${id}`)).json();
+      if (run.status === "completed" && job && !openStates.has(job.status)) pending.delete(id);
+      return overlayRun(run, job);
+    } catch (error) {
+      if (job && error.status === 404) return job;
+      throw error;
+    }
+  }
+  async function dispatch(spec) {
+    const response = await github(config.repository, workflow + "/dispatches", {
+      method: "POST", data: {ref: "main", inputs: {request: JSON.stringify(spec)}},
+    });
+    const run = await response.json();
+    const id = String(run.workflow_run_id);
+    if (!numericId(id)) throw new Error("GitHub accepted the job. Open Job history to check its status.");
+    pending.set(id, {...spec, id, created: Date.now(), status: "queued", ready: 0});
+    return {id};
+  }
+  async function request(path, data) {
+    const url = new URL(path, location.origin);
+    if (url.pathname === "/api/jobs") {
+      if (data !== undefined) return dispatch(data);
+      return list(Number(url.searchParams.get("offset") || 0), Number(url.searchParams.get("limit") || 25));
+    }
+    const [, api, jobs, id, action] = url.pathname.split("/");
+    if (api !== "api" || jobs !== "jobs" || !validId(id)) throw new Error("Invalid job address.");
+    if (!action) return detail(id);
+    if (action === "rows") {
+      if (!cachedRows || cachedRows.id !== id) {
+        cachedRows = {id, rows: await (await archive(`jobs/${id}/rows.json`)).json()};
+      }
+      const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 25);
+      return {total: cachedRows.rows.length, rows: cachedRows.rows.slice(offset, offset + limit)};
+    }
+    if (action === "rerun") {
+      const old = await detail(id);
+      const selection = old.start_date ? {start_date: old.start_date, end_date: old.end_date} : {target: old.target};
+      return dispatch({...selection, filters: old.filters});
+    }
+    if (action === "export" && numericId(id)) {
+      const old = await detail(id);
+      await github(config.repository, `actions/runs/${id}/rerun-failed-jobs`, {method: "POST"});
+      pending.set(id, {...old, status: "export_queued"});
+      return {id};
+    }
+    throw new Error("This operation is unavailable for this job.");
+  }
+  async function download(id, channel) {
+    if (!validId(id) || !config.sources.some(s => s.id === channel)) throw new Error("Invalid raw file.");
+    const blob = await (await archive(`jobs/${id}/raw/${channel}.txt`)).blob();
+    const href = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = href; link.download = `${channel}.txt`;
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 10_000);
+  }
+  return {initialize, request, connect, disconnect, download, connected: () => Boolean(token)};
+})();

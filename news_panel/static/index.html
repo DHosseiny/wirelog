@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#202c27">
+  <title>Wirelog</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content" onclick="document.getElementById('content').focus();return false">Skip to content</a>
+  <header class="masthead">
+    <div class="topline">
+      <a class="wordmark" href="#new" aria-label="Wirelog home"><span class="wiremark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Wirelog</a>
+      <nav class="tabs" aria-label="Main navigation">
+        <a href="#new" data-nav="new">New job</a>
+        <a href="#history" data-nav="history">Job history</a>
+      </nav>
+      <a class="google-nav" href="#google" data-nav="google"><span class="sheet-symbol" aria-hidden="true"></span>Google Sheets<span id="google-dot" class="connection-dot" aria-hidden="true"></span></a>
+    </div>
+  </header>
+  <main id="content" tabindex="-1">
+    <div class="loading" role="status">Opening workspace…</div>
+  </main>
+  <div id="notice" role="alert" hidden></div>
+  <noscript>Enable JavaScript to open the Wirelog panel.</noscript>
+</body>
+</html>

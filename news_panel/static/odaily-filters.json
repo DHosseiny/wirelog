@@ -1,0 +1,16 @@
+{
+  "defaults": ["6", "3"],
+  "filters": [
+    {"id": "all", "label": "All"},
+    {"id": "10", "label": "Prediction Markets"},
+    {"id": "11", "label": "AI"},
+    {"id": "8", "label": "Insights"},
+    {"id": "9", "label": "US Stock"},
+    {"id": "6", "label": "Project Updates"},
+    {"id": "2", "label": "On-chain Data"},
+    {"id": "4", "label": "EX Announcement"},
+    {"id": "1", "label": "Market Snapshot"},
+    {"id": "3", "label": "Funding News"},
+    {"id": "7", "label": "Macro Policies"}
+  ]
+}

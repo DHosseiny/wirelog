@@ -1,0 +1,529 @@
+"use strict";
+
+const main = document.querySelector("main");
+const hosted = window.wirelogHosted;
+const tiles = {tree: "T", blockbeats: "B", odaily: "O", bitget: "Bᵍ"};
+const statusNames = {
+  queued: "Queued", fetching: "Fetching", export_queued: "Export queued",
+  exporting: "Exporting", waiting_google: "Awaiting Google", completed: "Completed",
+  failed: "Failed", interrupted: "Interrupted",
+};
+const active = new Set(["queued", "fetching", "export_queued", "exporting"]);
+const offsetLabel = "+03:30";
+const displayZone = "UTC" + offsetLabel;
+const displayOffsetMs = 210 * 60 * 1000;
+const state = {
+  config: null, google: {}, enabled: new Set(), groups: {}, target: "1000",
+  mode: "count", start_date: "", end_date: "",
+  open: "", route: null, version: 0, timer: null, notice: null, busy: false,
+};
+const number = value => new Intl.NumberFormat().format(value);
+const byId = id => document.getElementById(id);
+const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+})[c]);
+const query = value => encodeURIComponent(value);
+const src = id => state.config.sources.find(source => source.id === id);
+const label = (source, id) => source?.filters.find(f => f.id === id)?.label || id;
+
+function date(ms, format) {
+  return new Intl.DateTimeFormat("en-GB", {...format, timeZone: "UTC", hourCycle: "h23"})
+    .format(new Date(ms + displayOffsetMs));
+}
+function today() {
+  return new Date(Date.now() + displayOffsetMs).toISOString().slice(0, 10);
+}
+function rangeLabel(job) {
+  const format = new Intl.DateTimeFormat("en-GB", {dateStyle: "medium", timeZone: "UTC"});
+  return format.formatRange(new Date(job.start_date + "T00:00:00Z"), new Date(job.end_date + "T00:00:00Z"));
+}
+function postTimestamp(value) {
+  // Both archived UTC and offset-aware publisher rows identify the same absolute instant.
+  const ms = typeof value === "number" ? value
+    : /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? new Date(ms + displayOffsetMs).toISOString().replace("Z", offsetLabel) : value;
+}
+function message(error) { return error instanceof Error ? error.message : "The request failed."; }
+function announce(text) {
+  clearTimeout(state.notice);
+  const el = byId("notice");
+  el.textContent = text; el.hidden = false;
+  state.notice = setTimeout(() => { el.hidden = true; }, 6500);
+}
+function failure(el, error) {
+  if (el) el.innerHTML = `<p class="error-box" role="alert">${esc(message(error))}</p>`;
+}
+async function request(path, data) {
+  if (hosted) return hosted.request(path, data);
+  const options = data === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json", "X-Wirelog": "1"}, body: JSON.stringify(data),
+  };
+  const response = await fetch(path, {cache: "no-store", ...options});
+  let result;
+  try { result = await response.json(); }
+  catch { throw new Error(`The local service returned HTTP ${response.status}.`); }
+  if (!response.ok) {
+    const details = result.detail;
+    const hint = typeof details === "string" ? details : Array.isArray(details) ? details[0]?.msg : null;
+    throw new Error(hint || `The local service returned HTTP ${response.status}.`);
+  }
+  return result;
+}
+function sheetStatus(google) {
+  state.google = google;
+  const dot = byId("google-dot");
+  const connected = hosted ? hosted.connected() : Boolean(google.connected);
+  dot.classList.toggle("on", connected);
+  dot.parentElement.title = hosted ? (connected ? "GitHub connected" : "Connect GitHub")
+    : google.connected ? "Google Sheets connected" : "Set up Google Sheets";
+}
+function route() {
+  const [path, qs = ""] = location.hash.slice(1).split("?");
+  const [section, id] = (path || "new").split("/");
+  const offset = Number(new URLSearchParams(qs).get("offset") || 0);
+  return {section, id, offset: Number.isSafeInteger(offset) && offset > 0 ? offset : 0};
+}
+function stamp(status) {
+  return `<span class="status ${esc(status)}">${esc(statusNames[status] || status)}</span>`;
+}
+function title(heading, description = "", extra = "") {
+  return `<div class="view-head"><div><h1>${esc(heading)}</h1>${description ? `<p>${esc(description)}</p>` : ""}</div>${extra}</div>`;
+}
+function pageLink(base, offset) { return `${base}${offset ? `?offset=${offset}` : ""}`; }
+function pager(base, offset, limit, total) {
+  if (!total) return "";
+  const previous = offset > 0 ? `<a href="${esc(pageLink(base, Math.max(0, offset - limit)))}">Previous</a>` : `<span class="unavailable">Previous</span>`;
+  const next = offset + limit < total ? `<a href="${esc(pageLink(base, offset + limit))}">Next</a>` : `<span class="unavailable">Next</span>`;
+  return `<div class="pager"><span class="caption">${number(Math.min(offset + 1, total))}–${number(Math.min(offset + limit, total))} of ${number(total)}</span><div class="actions">${previous}${next}</div></div>`;
+}
+function poll(version, fn, delay = 3500) {
+  clearTimeout(state.timer);
+  state.timer = setTimeout(() => {
+    if (version === state.version) fn();
+  }, delay);
+}
+function headerNav(section) {
+  for (const link of document.querySelectorAll("[data-nav]")) {
+    if (link.dataset.nav === (section === "job" ? "history" : section)) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+}
+function emptyHistory() {
+  return `<div class="history-empty"><span class="empty-icon" aria-hidden="true">≡</span><div><h3>No jobs yet</h3><p class="caption">Start a job to see its progress and saved results here.</p></div></div>`;
+}
+function accessLink() {
+  return `<a class="text-link" href="#google?next=${encodeURIComponent(location.hash.slice(1) || "new")}">Connect GitHub</a>`;
+}
+function jobLabel(id) { return /^\d+$/.test(id) ? id : id.slice(0, 8); }
+function jobsTable(data, base, offset, limit, pagination) {
+  if (!data.jobs.length) return emptyHistory();
+  let rows = "";
+  for (const job of data.jobs) {
+    const href = `#job/${query(job.id)}`;
+    const sources = Object.keys(job.filters).map(id => src(id)?.name || id).join(", ");
+    const reason = job.reason ? `<small class="history-reason" title="${esc(job.reason)}">${esc(job.reason)}</small>` : "";
+    const messages = job.start_date
+      ? `${job.ready ? number(job.result_count) : "—"}<span class="subtime">${esc(rangeLabel(job))}</span>`
+      : job.target == null ? "—" : number(job.target);
+    rows += `<tr><td><a href="${href}">${esc(jobLabel(job.id))}</a></td><td>${esc(date(job.created, {day: "numeric", month: "short", year: "numeric"}))}<span class="subtime">${esc(date(job.created, {hour: "2-digit", minute: "2-digit"}))}</span></td><td>${esc(sources) || "—"}</td><td>${messages}</td><td>${stamp(job.status)}${reason}</td><td><a class="job-open" aria-label="Open job ${esc(jobLabel(job.id))}" href="${href}">Open</a></td></tr>`;
+  }
+  return `<div class="table-wrap"><table class="history-table"><thead><tr><th>Job ID</th><th>Created (${displayZone})</th><th>Sources</th><th>Messages</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${pagination ? pager(base, offset, limit, data.total) : ""}`;
+}
+async function loadHistory(version, compact = false) {
+  if (hosted && !hosted.connected()) {
+    byId("jobs-table").innerHTML = `<p class="caption">${accessLink()} to view your saved jobs.</p>`;
+    return;
+  }
+  const offset = compact ? 0 : state.route.offset;
+  const limit = compact ? 4 : 20;
+  try {
+    const data = await request(`/api/jobs?offset=${offset}&limit=${limit}`);
+    if (version !== state.version) return;
+    if (!data.jobs.length && offset > 0) { location.hash = "history"; return; }
+    byId("jobs-table").innerHTML = jobsTable(data, "#history", offset, limit, !compact);
+    if (!compact) byId("history-count").textContent = `${number(data.total)} ${data.total === 1 ? "job" : "jobs"}`;
+    poll(version, () => loadHistory(version, compact), data.jobs.some(j => active.has(j.status)) ? (hosted ? 10000 : 3500) : 15000);
+  } catch (error) {
+    if (version === state.version) {
+      failure(byId("jobs-table"), error);
+      poll(version, () => loadHistory(version, compact), 7000);
+    }
+  }
+}
+
+function sourceRow(source) {
+  const chosen = state.groups[source.id], enabled = state.enabled.has(source.id);
+  const names = chosen.map(id => label(source, id)).join(", ");
+  const open = state.open === source.id && enabled;
+  const options = source.filters.map(f => `<label class="choice"><input type="checkbox" data-choice="${esc(source.id)}" value="${esc(f.id)}" ${chosen.includes(f.id) ? "checked" : ""}>${esc(f.label)}</label>`).join("");
+  const selection = chosen.length > 1 ? `${chosen.length} selected` : names;
+  const shortcuts = source.id === "blockbeats" ? `<div class="filter-shortcuts"><button type="button" class="filter-action" data-tabs="all" ${chosen.length === source.filters.length ? "disabled" : ""}>Select all tabs</button><button type="button" class="filter-action" data-tabs="crypto" ${chosen.length === 1 && chosen[0] === "crypto" ? "disabled" : ""}>Reset to Crypto</button></div>` : "";
+  const scope = source.filters.length === 1
+    ? `<span class="scope-static">${esc(names)}</span>`
+    : `<button class="scope-button" type="button" data-expand="${esc(source.id)}" id="toggle-${esc(source.id)}" aria-expanded="${open}" aria-controls="group-${esc(source.id)}" aria-label="Publisher filters for ${esc(source.name)}: ${esc(names)}" ${enabled ? "" : "disabled"}>${esc(selection)}<span class="edit-label" aria-hidden="true">${open ? "Close" : "Edit"}</span></button>`;
+  return `<div class="source ${enabled ? "" : "off"}"><div class="source-line"><label class="source-toggle"><input data-source="${esc(source.id)}" type="checkbox" ${enabled ? "checked" : ""}><span class="brand-tile ${esc(source.id)}" aria-hidden="true">${esc(tiles[source.id] || source.name[0])}</span><strong>${esc(source.name)}</strong></label>${scope}</div>
+    ${open ? `<div class="filter-set" id="group-${esc(source.id)}" role="group" aria-label="${esc(source.name)} publisher filters"><div class="choices">${options}</div>${shortcuts}</div>` : ""}
+    ${enabled && source.id === "blockbeats" && (open || chosen.includes("pro")) ? `<p class="filter-note" style="margin:0 0 12px 30px">BlockBeats provides only the public preview for subscriber-only posts in any tab.</p>` : ""}</div>`;
+}
+function syncSources() {
+  byId("sources").innerHTML = state.config.sources.map(sourceRow).join("");
+  byId("selected-count").textContent = `${state.enabled.size} selected`;
+  byId("start-job").disabled = !state.enabled.size || state.busy;
+}
+function collectionFields() {
+  if (state.mode === "count") {
+    return `<label class="field-name" for="target">Message count</label><div class="number-box"><input type="number" id="target" name="target" min="1" step="1" required value="${esc(state.target)}" aria-describedby="target-desc"><span>messages</span></div>
+      <p class="caption" id="target-desc">Combined total across selected sources.</p>`;
+  }
+  const max = today();
+  return `<div class="date-fields">
+      <label class="field-name" for="start-date">Start date<input type="date" id="start-date" name="start_date" required max="${max}" value="${esc(state.start_date)}" aria-describedby="date-desc"></label>
+      <label class="field-name" for="end-date">End date<input type="date" id="end-date" name="end_date" required min="${esc(state.start_date)}" max="${max}" value="${esc(state.end_date)}" aria-describedby="date-desc"></label>
+    </div><p class="caption" id="date-desc">Includes both dates in ${displayZone}. Today ends when you start the job.</p>`;
+}
+function newJob(version) {
+  main.innerHTML = title("New job", "Collect messages across your selected news feeds.") +
+    `<form id="job-form"><div class="layout"><section class="panel"><div class="panel-head"><h2>News sources</h2><span class="counter" id="selected-count"></span></div><div id="sources"></div></section>
+    <aside class="panel settings"><h2>Job settings</h2>
+    <fieldset class="collection-mode"><legend class="field-name">Collect by</legend>
+      <label><input type="radio" name="mode" value="count" ${state.mode === "count" ? "checked" : ""}> Message count</label>
+      <label><input type="radio" name="mode" value="range" ${state.mode === "range" ? "checked" : ""} ${state.config.date_range === true ? "" : 'disabled aria-describedby="range-unavailable"'}> Date range</label>
+    </fieldset>${state.config.date_range === true ? "" : '<p class="caption range-unavailable" id="range-unavailable">Restart Wirelog to enable date ranges.</p>'}<div id="collection-fields">${collectionFields()}</div>
+    <div class="deliverables"><div><span>Sort order</span><strong>Newest first</strong></div><div><span>Output</span><strong>Google Sheet + raw files</strong></div></div>
+    ${hosted && !hosted.connected() ? `<p class="caption">${accessLink()} to start a collection.</p>` : ""}<button class="primary wide" type="submit" id="start-job">Start job</button><div id="job-error"></div></aside></div></form>
+    <div class="section-head"><h2>Recent jobs</h2><a class="text-link" href="#history">View history</a></div><section class="panel" id="jobs-table" aria-label="Recent jobs"><p class="loading">Loading jobs…</p></section>`;
+  syncSources();
+  loadHistory(version, true);
+}
+function historyPage(version) {
+  main.innerHTML = title("Job history", "Open a collection to inspect its progress, messages and downloads.",
+    `<a class="button primary" href="#new">New job</a>`) +
+    `<section class="panel"><div class="panel-head"><h2>All jobs</h2><span class="counter" id="history-count"></span></div><div id="jobs-table" class="history-list"><p class="loading">Loading jobs…</p></div></section>`;
+  loadHistory(version);
+}
+function external(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) ? url : null;
+  } catch { return null; }
+}
+function tableCell(value, index) {
+  if (value === null || value === undefined || value === "") return `<span class="subtle" aria-label="No value">—</span>`;
+  if (index === 1) return esc(postTimestamp(value));
+  if (index === 0) {
+    const text = String(value);
+    if (text.length <= 320) return `<div class="post-text">${esc(text)}</div>`;
+    return `<div class="post-text">${esc(text.slice(0, 320))}<details><summary>Read more</summary>${esc(text.slice(320))}</details></div>`;
+  }
+  if (index === 3 || index === 4) {
+    const url = external(value);
+    if (url) return `<a class="text-link result-link" target="_blank" rel="noopener noreferrer" href="${esc(url.href)}" title="${esc(url.href)}">${esc(value)}</a>`;
+  }
+  return esc(value);
+}
+async function loadRows(version, job) {
+  const offset = state.route.offset, limit = 25;
+  try {
+    const result = await request(`/api/jobs/${query(job.id)}/rows?offset=${offset}&limit=${limit}`);
+    if (version !== state.version) return;
+    const renderRows = result.rows.map(row => `<tr>${state.config.headers.map((_, i) => `<td>${tableCell(row[i], i)}</td>`).join("")}</tr>`).join("");
+    if (!result.rows.length && offset > 0) { location.hash = `job/${job.id}`; return; }
+    byId("result-count").textContent = `${number(result.total)} messages`;
+    if (!result.total) {
+      byId("results").innerHTML = '<p class="empty-results">No messages matched this date range and the selected filters.</p>';
+      return;
+    }
+    const headers = state.config.headers.map((h, i) => i === 1 ? `Post timestamp (${displayZone})` : h);
+    byId("results").innerHTML = `<div class="table-wrap results-scroll" role="region" aria-label="Job messages" tabindex="0"><table class="rows-table"><thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${renderRows}</tbody></table></div>${pager(`#job/${query(job.id)}`, offset, limit, result.total)}`;
+  } catch (error) { if (version === state.version) failure(byId("results"), error); }
+}
+function detailBody(job) {
+  const progress = job.progress || {}, sources = Object.keys(job.filters);
+  const showSelected = job.ready || (job.start_date && progress.sources);
+  let scanned = 0, selected = 0;
+  let sourceRows = "";
+  for (const id of sources) {
+    const p = progress.sources?.[id] || {}, source = src(id);
+    scanned += Number(p.seen || 0); selected += Number(p.selected || 0);
+    sourceRows += `<tr><td><strong>${esc(source?.name || id)}</strong><small>${job.filters[id].map(group => esc(label(source, group))).join(", ")}</small></td><td>${number(p.seen || 0)}</td><td>${showSelected ? number(p.selected || 0) : "—"}</td></tr>`;
+  }
+  const created = date(job.created, {year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+  const activities = {
+    queued: "Waiting for the background worker.",
+    export_queued: "The collection is saved and waiting to export.",
+    exporting: "Exporting the collection to Google Sheets.",
+    waiting_google: "The collection is saved and waiting for Google authorization.",
+    completed: "Collection and Google Sheets export completed.",
+    interrupted: "The local service stopped before this job finished.",
+    failed: job.ready ? "The collection is saved. Google Sheets export failed." : "Collection failed.",
+  };
+  const activity = activities[job.status] || progress.activity || statusNames[job.status] || job.status;
+  const retryable = job.ready && ["failed", "interrupted", "waiting_google"].includes(job.status);
+  const retry = retryable && (hosted ? /^\d+$/.test(job.id) : state.google.connected) ? `<button type="button" class="secondary" data-action="export">Retry export</button>` : "";
+  const rerun = !active.has(job.status) && sources.length ? `<button class="secondary" type="button" data-action="rerun">Run again</button>` : "";
+  const sheet = job.sheet_id ? `<a target="_blank" rel="noopener noreferrer" class="button primary" href="https://docs.google.com/spreadsheets/d/${query(job.sheet_id)}/edit">Open Google Sheet</a>` : "";
+  const google = !hosted && job.ready && !state.google.connected ? `<a class="button secondary" href="#google">Connect Google Sheets</a>` : "";
+  const outputs = job.ready ? `<div class="raw-files"><h3>Raw source files</h3>${sources.map(id => {
+    const text = `${esc(id)}.txt <span class="download-label">Download</span>`;
+    return hosted ? `<button class="raw-button" type="button" data-raw="${esc(id)}">${text}</button>`
+      : `<a href="/api/jobs/${query(job.id)}/raw/${query(id)}" download="${esc(id)}.txt">${text}</a>`;
+  }).join("")}</div>` : "";
+  const runLink = hosted && /^\d+$/.test(job.id) ? `<a class="text-link" href="https://github.com/${esc(state.config.repository)}/actions/runs/${query(job.id)}" target="_blank" rel="noopener noreferrer">Open workflow run</a>` : "";
+  const description = job.ready ? "The collection is saved in this workspace." : "Downloads appear when collection finishes.";
+  const banner = job.reason ? `<p class="${job.status === "waiting_google" ? "info-box" : "error-box"} banner" role="status">${esc(job.reason)}</p>` : "";
+  return `<a class="text-link back" href="#history">Job history</a>` +
+    title(`Job ${jobLabel(job.id)}`, `Created ${created} ${displayZone}`, `<div class="actions">${runLink}${stamp(job.status)}${rerun}</div>`) + banner +
+    `<div class="layout"><section class="panel"><div class="panel-head"><h2>Collection progress</h2><span class="counter">${number(progress.retries || 0)} ${(progress.retries || 0) === 1 ? "retry" : "retries"}</span></div>
+    <dl class="job-facts"><div>${job.start_date ? `<dt>Date range (${displayZone})</dt><dd class="range-value">${esc(rangeLabel(job))}</dd>` : `<dt>Requested</dt><dd>${job.target == null ? "—" : number(job.target)}</dd>`}</div><div><dt>Examined</dt><dd>${number(scanned)}</dd></div><div><dt>Selected</dt><dd>${showSelected ? number(job.result_count ?? selected) : "—"}</dd></div></dl>
+    <p class="activity">${esc(activity)}</p><table class="channel-progress"><thead><tr><th>Source / filters</th><th>Examined</th><th>Selected</th></tr></thead><tbody>${sourceRows}</tbody></table></section>
+    <aside class="panel output-card"><h2>Job output</h2><p class="caption">${esc(description)}</p><div class="actions">${sheet}${google}${retry}</div>${outputs}<div id="action-error"></div></aside></div>`;
+}
+async function detail(version) {
+  const {id} = state.route;
+  if (!id) { location.hash = "history"; return; }
+  if (hosted && !hosted.connected()) {
+    main.innerHTML = title("Job details") + `<section class="panel">${accessLink()} to open this private job.</section>`;
+    return;
+  }
+  let rowsLoaded = false;
+  main.innerHTML = `<div id="detail-view"><p class="loading">Opening job…</p></div><div id="messages-area" hidden><div class="section-head"><h2>Messages</h2><span class="counter" id="result-count"></span></div><p class="caption" id="preview-note" hidden>Subscriber-only BlockBeats posts show their public preview.</p><section class="panel" id="results"></section></div>`;
+  async function refresh() {
+    try {
+      const job = await request(`/api/jobs/${query(id)}`);
+      if (version !== state.version) return;
+      byId("detail-view").innerHTML = detailBody(job);
+      if (job.ready && !rowsLoaded) {
+        rowsLoaded = true;
+        byId("messages-area").hidden = false;
+        if (job.filters.blockbeats) byId("preview-note").hidden = false;
+        await loadRows(version, job);
+      }
+      if (version === state.version && (active.has(job.status) || job.status === "waiting_google")) poll(version, refresh, active.has(job.status) && !hosted ? 2500 : 10000);
+    } catch (error) {
+      if (version === state.version) {
+        failure(byId("detail-view"), error);
+        poll(version, refresh, 7000);
+      }
+    }
+  }
+  await refresh();
+}
+function googleSteps() {
+  const g = state.google;
+  main.innerHTML = title("Google Sheets", "Connect your Google account to export each collection to a spreadsheet.") +
+    `<div class="google-steps"><section class="panel google-step"><h2>Desktop app client</h2><p class="caption">Enable the Google Sheets and Google Drive APIs in your Google Cloud project, then download a Desktop app OAuth client from <a target="_blank" rel="noopener noreferrer" class="text-link" href="https://console.cloud.google.com/apis/credentials">Google Cloud credentials</a>.</p><div class="state">${g.configured ? "Client configured" : "Client JSON required"}</div><input id="client-file" class="file-input" type="file" accept=".json,application/json"><button type="button" class="secondary" data-action="upload">${g.configured ? "Replace client JSON" : "Choose client JSON"}</button></section>
+    <section class="panel google-step"><h2>Account connection</h2><p class="caption">${g.connected ? "New jobs will export their results to your connected Google account." : "Sign in with the account that should own your sheets. Completed collections waiting for Google will export after you connect."}</p><div class="state">${g.connected ? "Account connected" : "Account disconnected"}</div><button type="button" class="primary" data-action="connect" ${g.configured ? "" : "disabled"}>${g.connected ? "Reconnect account" : "Connect Google"}</button></section></div><div id="google-error"></div>`;
+}
+function githubAccessPage() {
+  const {repository, archive} = state.config;
+  const connected = hosted.connected();
+  const tokenUrl = new URL("https://github.com/settings/personal-access-tokens/new");
+  tokenUrl.search = new URLSearchParams({name: "Wirelog panel", target_name: repository.split("/")[0], actions: "write", contents: "read"});
+  const create = `<a class="text-link" href="${esc(tokenUrl.href)}" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a>`;
+  const controls = connected ? `<p>You can start jobs and open the saved reports in your private archive.</p><button class="secondary" type="button" data-action="github-disconnect">Disconnect</button>` :
+    `<p>${create} for <strong>${esc(repository)}</strong> and <strong>${esc(archive)}</strong>. Select both repositories, allow read and write for Actions, and read access for Contents.</p>
+    <form id="github-access"><label class="field-name" for="github-token">GitHub access token</label>
+    <input id="github-token" name="token" class="github-token" type="password" spellcheck="false" autocapitalize="off" autocomplete="off" required>
+    <p class="caption">The token stays in this tab until you refresh, disconnect, or close it.</p><button class="primary" type="submit">Connect GitHub</button></form>`;
+  main.innerHTML = title("GitHub access", "Connect to start collections and read private job results.") +
+    `<section class="panel access-panel"><h2>${connected ? "Connected" : "Connect this tab"}</h2>${controls}<div id="google-error"></div></section>`;
+}
+async function googlePage(version) {
+  if (hosted) { githubAccessPage(); return; }
+  try {
+    const data = await request("/api/google");
+    if (version !== state.version) return;
+    sheetStatus(data); googleSteps();
+  } catch (error) { if (version === state.version) failure(main, error); }
+}
+async function followPanelMove() {
+  if (!["localhost", "127.0.0.1"].includes(location.hostname)) return false;
+  const move = await request("/static/panel-move.json").catch(() => null);
+  const url = new URL(location.href);
+  const validPort = value => Number.isInteger(value) && value >= 1 && value <= 65535;
+  if (!move || move.enabled === false || !validPort(move.from_port) || !validPort(move.to_port) ||
+      move.from_port !== Number(url.port) || move.from_port === move.to_port) return false;
+  url.port = String(move.to_port);
+  location.replace(url.href);
+  return true;
+}
+
+async function navigate() {
+  const version = ++state.version;
+  clearTimeout(state.timer);
+  state.route = route();
+  try {
+    if (!state.config) {
+      const [config, odaily] = hosted ? [await hosted.initialize(), null]
+        : await Promise.all([request("/api/config"), request("/static/odaily-filters.json")]);
+      if (version !== state.version) return;
+      if (config.date_range !== true && await followPanelMove()) return;
+      if (version !== state.version) return;
+      if (odaily) Object.assign(config.sources.find(source => source.id === "odaily"), odaily);
+      state.config = config; sheetStatus(config.google);
+      for (const source of config.sources) {
+        state.enabled.add(source.id); state.groups[source.id] = [...source.defaults];
+      }
+    }
+    const section = state.route.section;
+    headerNav(section);
+    if (section === "history") historyPage(version);
+    else if (section === "google") await googlePage(version);
+    else if (section === "job") await detail(version);
+    else newJob(version);
+    if (version !== state.version) return;
+    const names = {new: "New job", history: "Job history", job: "Job detail", google: hosted ? "GitHub access" : "Google Sheets"};
+    document.title = `${names[section] || "New job"} · Wirelog`;
+  } catch (error) {
+    if (version === state.version) { failure(main, error); poll(version, navigate, 5000); }
+  }
+}
+function choose(input) {
+  const id = input.dataset.choice, value = input.value;
+  const selected = new Set(state.groups[id]);
+  if (input.checked) {
+    if (value === "all") selected.clear(); else selected.delete("all");
+    selected.add(value);
+  } else {
+    selected.delete(value);
+    if (!selected.size) {
+      selected.add(value);
+      announce("Keep one publisher filter selected, or deselect the source.");
+    }
+  }
+  state.groups[id] = src(id).filters.map(f => f.id).filter(k => selected.has(k));
+  syncSources();
+  document.querySelector(`[data-choice="${CSS.escape(id)}"][value="${CSS.escape(value)}"]`)?.focus();
+}
+async function upload(file) {
+  if (!file) return;
+  const version = state.version;
+  try {
+    let config;
+    try { config = JSON.parse(await file.text()); } catch { throw new Error("Choose a valid Desktop app client JSON file."); }
+    if (!config || typeof config !== "object" || !config.installed) throw new Error("Choose a Google Desktop app OAuth client JSON file.");
+    const google = await request("/api/google/client", {config});
+    sheetStatus(google);
+    if (version === state.version) googleSteps();
+    announce("Google client configured.");
+  } catch (error) {
+    if (version === state.version) {
+      failure(byId("google-error"), error);
+      if (byId("client-file")) byId("client-file").value = "";
+    }
+  }
+}
+document.addEventListener("change", event => {
+  const input = event.target;
+  if (input.name === "mode") {
+    state.mode = input.value;
+    byId("collection-fields").innerHTML = collectionFields();
+    byId("job-error").textContent = "";
+  } else if (input.dataset.source) {
+    if (input.checked) state.enabled.add(input.dataset.source);
+    else { state.enabled.delete(input.dataset.source); if (state.open === input.dataset.source) state.open = ""; }
+    syncSources();
+    document.querySelector(`[data-source="${CSS.escape(input.dataset.source)}"]`)?.focus();
+  } else if (input.dataset.choice) choose(input);
+  else if (input.id === "client-file") upload(input.files[0]);
+});
+document.addEventListener("input", event => {
+  const input = event.target;
+  if (input.id === "target") state.target = input.value;
+  if (input.id === "start-date") {
+    state.start_date = input.value;
+    byId("end-date").min = input.value;
+  }
+  if (input.id === "end-date") state.end_date = input.value;
+});
+document.addEventListener("submit", async event => {
+  if (hosted && event.target.id === "github-access") {
+    event.preventDefault();
+    const field = byId("github-token"), button = event.target.querySelector("button");
+    const next = new URLSearchParams(location.hash.split("?")[1]).get("next") || "new";
+    const token = field.value;
+    field.value = ""; button.disabled = true;
+    try {
+      await hosted.connect(token); sheetStatus({});
+      if (state.route.section === "google") location.hash = /^(new|history|job\/[a-f0-9]+)(\?offset=\d+)?$/.test(next) ? next : "new";
+      else await navigate();
+    } catch (error) {
+      failure(byId("google-error"), error); button.disabled = false;
+    }
+    return;
+  }
+  if (event.target.id !== "job-form") return;
+  event.preventDefault();
+  if (state.busy || !state.enabled.size) return;
+  if (hosted && !hosted.connected()) { location.hash = "google?next=new"; return; }
+  let selection;
+  if (state.mode === "range") {
+    const start = byId("start-date").value, end = byId("end-date").value;
+    if (!start || !end || start > end || end > today()) {
+      failure(byId("job-error"), new Error("Choose a start date and an end date between the start date and today."));
+      return;
+    }
+    selection = {start_date: start, end_date: end};
+  } else {
+    const target = Number(byId("target").value);
+    if (!Number.isSafeInteger(target) || target < 1) { failure(byId("job-error"), new Error("Enter a positive whole number.")); return; }
+    selection = {target};
+  }
+  const filters = Object.fromEntries(state.config.sources.filter(s => state.enabled.has(s.id)).map(s => [s.id, [...state.groups[s.id]]]));
+  const version = state.version;
+  state.busy = true; byId("start-job").disabled = true;
+  try {
+    const result = await request("/api/jobs", {...selection, filters});
+    if (version === state.version) location.hash = `job/${result.id}`;
+    else announce("Job started. Open Job history to follow it.");
+  } catch (error) { if (version === state.version) failure(byId("job-error"), error); }
+  finally { state.busy = false; if (byId("start-job")) byId("start-job").disabled = !state.enabled.size; }
+});
+document.addEventListener("click", async event => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  if (hosted && button.dataset.raw) {
+    button.disabled = true;
+    try { await hosted.download(state.route.id, button.dataset.raw); }
+    catch (error) { failure(byId("action-error"), error); }
+    finally { button.disabled = false; }
+    return;
+  }
+  if (hosted && button.dataset.action === "github-disconnect") {
+    hosted.disconnect(); sheetStatus({}); githubAccessPage(); return;
+  }
+  if (button.dataset.expand) {
+    const id = button.dataset.expand;
+    state.open = state.open === id ? "" : id;
+    syncSources(); byId(`toggle-${id}`)?.focus(); return;
+  }
+  if (button.dataset.tabs) {
+    const source = src("blockbeats");
+    state.groups.blockbeats = button.dataset.tabs === "all" ? source.filters.map(f => f.id) : ["crypto"];
+    syncSources();
+    document.querySelector(".filter-shortcuts button:not(:disabled)")?.focus();
+    return;
+  }
+  const action = button.dataset.action;
+  if (!action) return;
+  if (action === "upload") { byId("client-file").click(); return; }
+  button.disabled = true;
+  const version = state.version;
+  try {
+    if (action === "connect") {
+      const result = await request("/api/google/connect", {});
+      const url = external(result.url);
+      if (!url || url.protocol !== "https:" || url.hostname !== "accounts.google.com") throw new Error("The service returned an invalid Google sign-in URL.");
+      if (version === state.version) location.assign(url.href);
+    } else if (action === "rerun" || action === "export") {
+      const result = await request(`/api/jobs/${query(state.route.id)}/${action}`, {});
+      if (version !== state.version) return;
+      if (action === "rerun") location.hash = `job/${result.id}`;
+      else { announce("Google export queued."); await navigate(); }
+    }
+  } catch (error) { if (version === state.version) failure(byId("google-error") || byId("action-error"), error); }
+  finally { button.disabled = false; }
+});
+window.addEventListener("hashchange", () => { window.scrollTo(0, 0); navigate(); });
+navigate();

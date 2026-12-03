@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+news_panel/static/panel-move.json
+dist/
+google-token.json
+google-client.json
+*.sqlite3*
+*.pem

@@ -1,0 +1,1 @@
+"""Publisher-owned history adapters."""
