@@ -115,7 +115,7 @@ test("a denied workflow dispatch is never retried without credentials", async ()
     return json({message: "Insufficient permission"}, 403);
   });
   await app.initialize();
-  await assert.rejects(app.request("/api/jobs", {target: 1}), /GitHub returned 403/);
+  await assert.rejects(app.request("/api/jobs", {target: 1}), /GitHub returned 403.*token can run GitHub Actions/);
   assert.equal(calls, 1);
 });
 

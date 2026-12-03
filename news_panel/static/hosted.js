@@ -38,7 +38,11 @@ window.wirelogHosted = (() => {
       if (response.status === 401) disconnect();
       const body = await response.json().catch(() => ({}));
       const detail = response.status === 401 ? "Your GitHub token is invalid or expired." : body?.message;
-      const error = new Error(`GitHub returned ${response.status}. ${detail || "The request failed."}`);
+      const needsWrite = method === "POST" && response.status === 403
+        && response.headers.get("X-RateLimit-Remaining") !== "0" && !response.headers.has("Retry-After")
+        && !/rate limit/i.test(detail || "");
+      const hint = needsWrite ? " Check that you have repository write access and that your token can run GitHub Actions. See Token setup on the sign-in page." : "";
+      const error = new Error(`GitHub returned ${response.status}. ${detail || "The request failed."}${hint}`);
       error.status = response.status;
       throw error;
     }
