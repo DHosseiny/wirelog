@@ -5,7 +5,7 @@ const {join} = require("node:path");
 const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "../news_panel/static/hosted.js"), "utf8");
-const config = {repository: "owner/panel", archive: "owner/results", sources: [{id: "tree"}]};
+const config = {repository: "owner/panel", sources: [{id: "tree"}]};
 const json = (body, status = 200) => Response.json(body, {status});
 
 function panel(mock) {
@@ -13,10 +13,14 @@ function panel(mock) {
     window: {}, URL, location: {origin: "https://owner.github.io"},
     fetch: async (url, options) => {
       if (url === "./wirelog.json") return json(config);
-      assert.equal(new URL(url).origin, "https://api.github.com");
+      const parsed = new URL(url);
+      assert.equal(parsed.origin, "https://api.github.com");
+      assert.ok(parsed.pathname.startsWith("/repos/owner/panel/"));
+      if (parsed.pathname.includes("/contents/")) assert.equal(parsed.search, "?ref=archive");
       assert.equal(options.redirect, "error");
-      assert.equal(options.headers.Authorization, "Bearer test-value");
-      if (url.endsWith("/contents/?ref=main") || url.endsWith("/actions/workflows/collect.yml")) return json({});
+      if (options.headers.Authorization) assert.equal(options.headers.Authorization, "Bearer test-value");
+      else assert.equal(options.method, "GET");
+      if (url.endsWith("/actions/workflows/collect.yml")) return json({});
       return mock(url, options);
     },
   };
@@ -43,15 +47,18 @@ test("authenticated dispatch uses the actual run ID and preserves the date-range
   assert.equal(queued.start_date, spec.start_date);
   assert.equal(queued.status, "queued");
   app.disconnect();
-  await assert.rejects(app.request("/api/jobs/123"), /Connect GitHub/);
+  assert.equal((await app.request("/api/jobs/123")).status, "queued");
+  await assert.rejects(app.request("/api/jobs", spec), /Connect GitHub/);
 });
 
-test("retains old jobs, shows a runner failure, and pages private rows", async () => {
+test("reads migrated history, failures and paginated rows without a GitHub token", async () => {
   const old = {id: "1".repeat(32), created: 1, filters: {}, status: "completed"};
   const newer = {id: "234", created: 2, filters: {}, status: "fetching"};
   let rowRequests = 0;
   const app = panel((url, options) => {
+    assert.equal(options.headers.Authorization, undefined);
     if (url.includes("/contents/index.json")) return json([old, newer]);
+    if (url.includes(`/contents/jobs/${old.id}/job.json`)) return json(old);
     if (url.includes("/collect.yml/runs")) return json({workflow_runs: [{id: 234, status: "completed", conclusion: "timed_out"}]});
     if (url.includes("/rows.json")) {
       rowRequests++;
@@ -60,7 +67,8 @@ test("retains old jobs, shows a runner failure, and pages private rows", async (
     }
     throw new Error(url);
   });
-  await app.initialize(); await app.connect("test-value");
+  await app.initialize();
+  assert.equal((await app.request(`/api/jobs/${old.id}`)).id, old.id);
   const history = await app.request("/api/jobs?limit=1&offset=0");
   assert.equal(history.total, 2);
   assert.equal(history.jobs[0].status, "failed");

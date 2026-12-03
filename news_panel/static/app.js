@@ -98,6 +98,8 @@ function pager(base, offset, limit, total) {
 }
 function poll(version, fn, delay = 3500) {
   clearTimeout(state.timer);
+  // Anonymous GitHub reads share a smaller hourly limit than authenticated reads.
+  if (hosted && !hosted.connected()) delay = Math.max(delay, 180000);
   state.timer = setTimeout(() => {
     if (version === state.version) fn();
   }, delay);
@@ -130,10 +132,6 @@ function jobsTable(data, base, offset, limit, pagination) {
   return `<div class="table-wrap"><table class="history-table"><thead><tr><th>Job ID</th><th>Created (${displayZone})</th><th>Sources</th><th>Messages</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${pagination ? pager(base, offset, limit, data.total) : ""}`;
 }
 async function loadHistory(version, compact = false) {
-  if (hosted && !hosted.connected()) {
-    byId("jobs-table").innerHTML = `<p class="caption">${accessLink()} to view your saved jobs.</p>`;
-    return;
-  }
   const offset = compact ? 0 : state.route.offset;
   const limit = compact ? 4 : 20;
   try {
@@ -282,10 +280,6 @@ function detailBody(job) {
 async function detail(version) {
   const {id} = state.route;
   if (!id) { location.hash = "history"; return; }
-  if (hosted && !hosted.connected()) {
-    main.innerHTML = title("Job details") + `<section class="panel">${accessLink()} to open this private job.</section>`;
-    return;
-  }
   let rowsLoaded = false;
   main.innerHTML = `<div id="detail-view"><p class="loading">Opening job…</p></div><div id="messages-area" hidden><div class="section-head"><h2>Messages</h2><span class="counter" id="result-count"></span></div><p class="caption" id="preview-note" hidden>Subscriber-only BlockBeats posts show their public preview.</p><section class="panel" id="results"></section></div>`;
   async function refresh() {
@@ -316,17 +310,17 @@ function googleSteps() {
     <section class="panel google-step"><h2>Account connection</h2><p class="caption">${g.connected ? "New jobs will export their results to your connected Google account." : "Sign in with the account that should own your sheets. Completed collections waiting for Google will export after you connect."}</p><div class="state">${g.connected ? "Account connected" : "Account disconnected"}</div><button type="button" class="primary" data-action="connect" ${g.configured ? "" : "disabled"}>${g.connected ? "Reconnect account" : "Connect Google"}</button></section></div><div id="google-error"></div>`;
 }
 function githubAccessPage() {
-  const {repository, archive} = state.config;
+  const {repository} = state.config;
   const connected = hosted.connected();
   const tokenUrl = new URL("https://github.com/settings/personal-access-tokens/new");
   tokenUrl.search = new URLSearchParams({name: "Wirelog panel", target_name: repository.split("/")[0], actions: "write", contents: "read"});
   const create = `<a class="text-link" href="${esc(tokenUrl.href)}" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a>`;
-  const controls = connected ? `<p>You can start jobs and open the saved reports in your private archive.</p><button class="secondary" type="button" data-action="github-disconnect">Disconnect</button>` :
-    `<p>${create} for <strong>${esc(repository)}</strong> and <strong>${esc(archive)}</strong>. Select both repositories, allow read and write for Actions, and read access for Contents.</p>
+  const controls = connected ? `<p>You can start collections and candle lookups.</p><button class="secondary" type="button" data-action="github-disconnect">Disconnect</button>` :
+    `<p>${create} for <strong>${esc(repository)}</strong> with read and write access for Actions and read access for Contents.</p>
     <form id="github-access"><label class="field-name" for="github-token">GitHub access token</label>
     <input id="github-token" name="token" class="github-token" type="password" spellcheck="false" autocapitalize="off" autocomplete="off" required>
     <p class="caption">The token stays in this tab until you refresh, disconnect, or close it.</p><button class="primary" type="submit">Connect GitHub</button></form>`;
-  main.innerHTML = title("GitHub access", "Connect to start collections and read private job results.") +
+  main.innerHTML = title("GitHub access", "Connect to start collections and candle lookups.") +
     `<section class="panel access-panel"><h2>${connected ? "Connected" : "Connect this tab"}</h2>${controls}<div id="google-error"></div></section>`;
 }
 async function googlePage(version) {
@@ -513,6 +507,10 @@ document.addEventListener("click", async event => {
   }
   const action = button.dataset.action;
   if (!action) return;
+  if (hosted && !hosted.connected() && (action === "rerun" || action === "export")) {
+    location.hash = `google?next=${encodeURIComponent(location.hash.slice(1))}`;
+    return;
+  }
   if (action === "upload") { byId("client-file").click(); return; }
   button.disabled = true;
   const version = state.version;

@@ -20,11 +20,10 @@ class Reply:
 class GithubArchive:
     def __init__(self):
         self.head = "initial"
-        self.trees = {"base": {"notes.md": b"preserve"}}
+        self.trees = {"base": {"candles/567.json": b'{"candles":[]}'}}
         self.commits = {"initial": "base"}
         self.blobs = {}
         self.race = False
-        self.private = True
         self.status_once = None
 
     @property
@@ -33,14 +32,12 @@ class GithubArchive:
 
     def request(self, method, url, *, timeout, allow_redirects, **options):
         assert timeout and allow_redirects is False
-        path = url.removeprefix("https://api.github.com/repos/example/archive")
+        path = url.removeprefix("https://api.github.com/repos/example/wirelog")
         body = options.get("json")
         if self.status_once:
             status, self.status_once = self.status_once, None
             return Reply(status=status)
-        if not path:
-            return Reply({"private": self.private})
-        if path == "/git/ref/heads/main":
+        if path == "/git/ref/heads/archive":
             return Reply({"object": {"sha": self.head}})
         if path.startswith("/contents/"):
             assert options["headers"]["Accept"] == "application/vnd.github.raw+json"
@@ -66,7 +63,7 @@ class GithubArchive:
             key = f"commit{len(self.commits)}"
             self.commits[key] = body["tree"]
             return Reply({"sha": key}, 201)
-        if path == "/git/refs/heads/main":
+        if path == "/git/refs/heads/archive":
             assert method == "PATCH" and body["force"] is False
             if self.race:
                 self.race = False
@@ -83,10 +80,11 @@ class GithubArchive:
 
 @pytest.fixture
 def archive(monkeypatch):
-    monkeypatch.setenv("WIRELOG_ARCHIVE_REPOSITORY", "example/archive")
-    monkeypatch.setenv("WIRELOG_ARCHIVE_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/wirelog")
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     monkeypatch.setattr("news_panel.archive_sync.time.sleep", lambda _: None)
     publisher = ArchivePublisher()
+    assert publisher.session.headers["Authorization"] == "Bearer test-token"
     publisher.session = GithubArchive()
     return publisher
 
@@ -109,7 +107,7 @@ def test_concurrent_commits_keep_both_jobs_and_restore_every_file(archive, tmp_p
     archive.session.race = True
     archive.publish(root, "123", results=True)
     files = archive.session.files
-    assert files["notes.md"] == b"preserve"
+    assert files["candles/567.json"] == b'{"candles":[]}'
     assert [job["id"] for job in json.loads(files["index.json"])] == ["456", "123"]
     assert archive.restore(restored, "123") is True
     for name in ("job.json", "rows.json", "raw/tree.txt"):
@@ -150,38 +148,16 @@ def test_invalid_dispatch_can_save_its_failure_without_sources(archive, tmp_path
     assert json.loads(archive.session.files["index.json"]) == [meta]
 
 
-def test_long_run_renews_only_its_archive_permission(archive, monkeypatch):
-    archive.session.headers = {}
-    archive.installation = "73"
-    archive.renew_at = 0
-    monkeypatch.setenv("WIRELOG_APP_PRIVATE_KEY", "test pem")
-    monkeypatch.setenv("WIRELOG_APP_ID", "891")
-    monkeypatch.setattr("news_panel.archive_sync.crypt.RSASigner.from_string", lambda key: object())
-    monkeypatch.setattr("news_panel.archive_sync.jwt.encode", lambda signer, claims: b"signed-test-jwt")
-    previous_request = archive.session.request
-    calls = []
-
-    def request(method, url, **kwargs):
-        if url == "https://api.github.com/app/installations/73/access_tokens":
-            assert method == "POST"
-            assert kwargs["headers"]["Authorization"] == "Bearer signed-test-jwt"
-            assert kwargs["json"] == {"repositories": ["archive"], "permissions": {"contents": "write"}}
-            calls.append(url)
-            return Reply({"token": "new-archive-token"}, 201)
-        return previous_request(method, url, **kwargs)
-
-    archive.session.request = request
-    assert archive._head() == "initial"
-    assert len(calls) == 1
-    assert archive.session.headers["Authorization"] == "Bearer new-archive-token"
-
-
-def test_rejects_public_archive_and_invalid_paths(archive, tmp_path):
+def test_missing_archive_branch_never_falls_back_to_main(archive, tmp_path):
     save_job(tmp_path)
-    archive.session.private = False
-    with pytest.raises(ArchiveError, match="private repository"):
+    archive.session.status_once = 404
+    with pytest.raises(ArchiveError, match="archive branch is missing"):
         archive.publish(tmp_path, "123", results=True)
     assert not archive.session.blobs
+
+
+def test_rejects_invalid_paths(archive, tmp_path):
+    save_job(tmp_path)
     with pytest.raises(ValueError, match="job ID"):
         archive.restore(tmp_path, "../tokens")
     path = tmp_path / "jobs/123/job.json"

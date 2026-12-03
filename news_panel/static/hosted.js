@@ -9,14 +9,15 @@ window.wirelogHosted = (() => {
   const validId = id => numericId(id) || /^[a-f0-9]{32}$/.test(id);
   const workflow = "actions/workflows/collect.yml";
 
-  async function github(repository, path, {method = "GET", data, raw = false, credential = token, signal} = {}) {
-    if (!credential) throw new Error("Connect GitHub to access this workspace.");
+  async function github(path, {method = "GET", data, raw = false, credential = token, signal} = {}) {
+    if (!credential && method !== "GET") throw new Error("Connect GitHub to run this action.");
     const headers = {
       Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
-      Authorization: `Bearer ${credential}`, "X-GitHub-Api-Version": "2026-03-10",
+      "X-GitHub-Api-Version": "2026-03-10",
     };
+    if (credential) headers.Authorization = `Bearer ${credential}`;
     if (data !== undefined) headers["Content-Type"] = "application/json";
-    const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
+    const response = await fetch(`https://api.github.com/repos/${config.repository}/${path}`, {
       method, headers, body: JSON.stringify(data), cache: "no-store", credentials: "omit", redirect: "error",
       referrerPolicy: "no-referrer", signal,
     });
@@ -31,7 +32,7 @@ window.wirelogHosted = (() => {
   }
   async function archive(path, allowMissing = false, signal) {
     try {
-      return await github(config.archive, `contents/${path}?ref=main`, {raw: true, signal});
+      return await github(`contents/${path}?ref=archive`, {raw: true, signal});
     } catch (error) {
       if (allowMissing && error.status === 404) return null;
       throw error;
@@ -44,17 +45,14 @@ window.wirelogHosted = (() => {
   async function connect(value) {
     const candidate = value.trim();
     if (!candidate) throw new Error("Enter a fine-grained GitHub token.");
-    await Promise.all([
-      github(config.repository, workflow, {credential: candidate}),
-      github(config.archive, "contents/?ref=main", {credential: candidate}),
-    ]);
+    await github(workflow, {credential: candidate});
     disconnect(); token = candidate;
   }
   async function initialize() {
     const response = await fetch("./wirelog.json", {cache: "no-store"});
     if (!response.ok) throw new Error("Could not load the published panel configuration.");
     config = await response.json();
-    if (![config.repository, config.archive].every(name => /^[a-z\d-]+\/[a-z\d_.-]+$/i.test(name))) {
+    if (!/^[a-z\d-]+\/[a-z\d_.-]+$/i.test(config.repository)) {
       throw new Error("Invalid GitHub repository configuration.");
     }
     return {...config, google: {}};
@@ -74,7 +72,7 @@ window.wirelogHosted = (() => {
   async function list(offset, limit) {
     const [index, recent] = await Promise.all([
       archive("index.json", true),
-      github(config.repository, workflow + "/runs?event=workflow_dispatch&branch=main&per_page=100"),
+      github(workflow + "/runs?event=workflow_dispatch&branch=main&per_page=100"),
     ]);
     const jobs = new Map((index ? await index.json() : []).map(job => [String(job.id), job]));
     for (const [id, job] of pending) if (!jobs.has(id)) jobs.set(id, job);
@@ -94,7 +92,7 @@ window.wirelogHosted = (() => {
     }
     if (job && !openStates.has(job.status) && !pending.has(id)) return job;
     try {
-      const run = await (await github(config.repository, `actions/runs/${id}`)).json();
+      const run = await (await github(`actions/runs/${id}`)).json();
       if (run.status === "completed" && job && !openStates.has(job.status)) pending.delete(id);
       return overlayRun(run, job);
     } catch (error) {
@@ -103,7 +101,7 @@ window.wirelogHosted = (() => {
     }
   }
   async function dispatchRun(workflowPath, spec, missingIdMessage, signal) {
-    const response = await github(config.repository, workflowPath + "/dispatches", {
+    const response = await github(workflowPath + "/dispatches", {
       method: "POST", data: {ref: "main", inputs: {request: JSON.stringify(spec)}}, signal,
     });
     const run = await response.json().catch(() => null);
@@ -137,13 +135,13 @@ window.wirelogHosted = (() => {
         interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"};
       const id = await dispatchRun("actions/workflows/candles.yml", spec, "GitHub accepted the candle lookup but returned no run ID.", signal);
       for (;;) {
-        const run = await (await github(config.repository, `actions/runs/${id}`, {signal})).json();
+        const run = await (await github(`actions/runs/${id}`, {signal})).json();
         if (run.status === "completed") {
           const file = await archive(`candles/${id}.json`, true, signal);
           const result = file && await file.json();
           if (typeof result?.error === "string") throw new Error(result.error);
           if (run.conclusion !== "success") throw new Error(`The GitHub candle lookup ended with ${run.conclusion || "a failure"}.`);
-          if (!Array.isArray(result?.candles)) throw new Error("The candle lookup finished without a chart in your private archive.");
+          if (!Array.isArray(result?.candles)) throw new Error("The candle lookup finished without a chart in the archive.");
           return result;
         }
         await nextPoll(signal);
@@ -176,7 +174,7 @@ window.wirelogHosted = (() => {
     }
     if (action === "export" && numericId(id)) {
       const old = await detail(id);
-      await github(config.repository, `actions/runs/${id}/rerun-failed-jobs`, {method: "POST"});
+      await github(`actions/runs/${id}/rerun-failed-jobs`, {method: "POST"});
       pending.set(id, {...old, status: "export_queued"});
       return {id};
     }

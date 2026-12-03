@@ -1,4 +1,4 @@
-"""Publish each Wirelog job and its history entry in one private archive commit."""
+"""Publish each Wirelog job and its history entry in one commit on the archive branch."""
 
 import base64
 import json
@@ -9,7 +9,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import requests
-from google.auth import crypt, jwt
 
 from .sources.base import CHANNELS
 
@@ -57,46 +56,20 @@ def _write(path, content):
 
 class ArchivePublisher:
     def __init__(self):
-        repo = os.environ.get("WIRELOG_ARCHIVE_REPOSITORY", "")
+        repo = os.environ.get("GITHUB_REPOSITORY", "")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*", repo):
-            raise ArchiveError("Configure WIRELOG_ARCHIVE_REPOSITORY as owner/repository.")
-        token = os.environ.get("WIRELOG_ARCHIVE_TOKEN")
+            raise ArchiveError("Expected GITHUB_REPOSITORY in owner/repository format.")
+        token = os.environ.get("GITHUB_TOKEN")
         if not token:
-            raise ArchiveError("Configure WIRELOG_ARCHIVE_TOKEN for the private job archive.")
+            raise ArchiveError("GITHUB_TOKEN is required to update the archive branch.")
         self.api = f"https://api.github.com/repos/{repo}"
         self.session = requests.Session()
         self.session.headers.update({"Authorization": f"Bearer {token}",
                                      "Accept": "application/vnd.github+json",
                                      "X-GitHub-Api-Version": "2022-11-28"})
-        self.private_checked = False
-        self.installation = os.environ.get("WIRELOG_APP_INSTALLATION_ID")
-        if self.installation and not re.fullmatch(r"[1-9][0-9]*", self.installation):
-            raise ArchiveError("Invalid archive App installation ID.")
-        self.renew_at = time.monotonic() + 50 * 60
-
-    def _renew(self):
-        # GitHub App installation tokens expire after one hour. Long reports must
-        # still save to the exact same repository with the same limited permission.
-        now = int(time.time())
-        try:
-            signer = crypt.RSASigner.from_string(os.environ["WIRELOG_APP_PRIVATE_KEY"])
-            signed = jwt.encode(signer, {"iss": os.environ["WIRELOG_APP_ID"], "iat": now - 60,
-                                         "exp": now + 480}).decode("ascii")
-        except (ValueError, KeyError):
-            raise ArchiveError("Could not sign the archive App token renewal.") from None
-        token = self._send("POST", f"https://api.github.com/app/installations/{self.installation}/access_tokens",
-                           headers={"Authorization": f"Bearer {signed}"},
-                           json={"repositories": [self.api.rsplit("/", 1)[1]],
-                                 "permissions": {"contents": "write"}}).json()["token"]
-        self.session.headers["Authorization"] = f"Bearer {token}"
-        self.renew_at = time.monotonic() + 50 * 60
 
     def _request(self, method, path, *, allowed=(), **kwargs):
-        if self.installation and time.monotonic() >= self.renew_at:
-            self._renew()
-        return self._send(method, self.api + path, allowed=allowed, **kwargs)
-
-    def _send(self, method, url, *, allowed=(), **kwargs):
+        url = self.api + path
         for attempt in range(4):
             try:
                 response = self.session.request(method, url, timeout=(10, 90),
@@ -115,12 +88,10 @@ class ArchivePublisher:
             time.sleep(2 ** attempt)
 
     def _head(self):
-        if not self.private_checked:
-            if self._request("GET", "").json().get("private") is not True:
-                raise ArchiveError("The destination for saved jobs must be a private repository.")
-            self.private_checked = True
-        ref = self._request("GET", "/git/ref/heads/main").json()
-        return ref["object"]["sha"]
+        response = self._request("GET", "/git/ref/heads/archive", allowed=(404,))
+        if response.status_code == 404:
+            raise ArchiveError("The archive branch is missing from the Wirelog repository.")
+        return response.json()["object"]["sha"]
 
     def _read(self, path, revision, *, optional=False):
         response = self._request("GET", "/contents/" + path, params={"ref": revision},
@@ -170,7 +141,7 @@ class ArchivePublisher:
             old_index = self._read("index.json", head, optional=True)
             index = [] if old_index is None else json.loads(old_index)
             if not isinstance(index, list):
-                raise ArchiveError("The private archive index must contain a JSON array.")
+                raise ArchiveError("The archive index must contain a JSON array.")
             previous = next((item for item in index if item["id"] == job_id), None)
             if job.get("ready") and not results and not (previous and previous.get("ready")):
                 raise ArchiveError("Publish the result files before marking the job ready.")
@@ -187,11 +158,11 @@ class ArchivePublisher:
             commit = self._request("POST", "/git/commits", json={
                 "message": f"Save Wirelog job {job_id}", "tree": tree, "parents": [head],
             }).json()["sha"]
-            update = self._request("PATCH", "/git/refs/heads/main", json={"sha": commit, "force": False},
+            update = self._request("PATCH", "/git/refs/heads/archive", json={"sha": commit, "force": False},
                                    allowed=(409, 422))
             if update.status_code == 200:
                 return
-            # A different publisher may have advanced main while our blobs were uploaded.
+            # A different publisher may have advanced the archive while our blobs were uploaded.
             new_head = self._head()
             if new_head == head:
                 raise ArchiveError(f"GitHub declined the archive update (HTTP {update.status_code}).")

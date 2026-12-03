@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 from news_panel.hosted_run import HostedSheets, run_job
@@ -58,3 +59,21 @@ def test_invalid_dispatch_persists_reason_without_overwriting_other_jobs(tmp_pat
     job = run_job(tmp_path, "456", req, archive, None, adapters={})
     assert job["status"] == "failed" and "valid publisher filters" in job["reason"]
     assert json.loads((tmp_path / "index.json").read_text()) == [job, old]
+
+
+def test_hosted_export_refreshes_expired_google_credentials_outside_job_archive(tmp_path, monkeypatch):
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    sheets = HostedSheets(credentials)
+    sheets.token_file.write_text('{"token":"expired"}')
+    refreshes = []
+    credential = SimpleNamespace(valid=False, refresh=refreshes.append, to_json=lambda: '{"token":"refreshed"}')
+    monkeypatch.setattr("news_panel.google_sheets.Credentials.from_authorized_user_file", lambda *args: credential)
+    monkeypatch.setattr("news_panel.google_sheets.AuthorizedSession", nullcontext)
+    monkeypatch.setattr(sheets, "_write", lambda session, store, jid: store.update(jid, sheet_id="exported-sheet"))
+    archive = tmp_path / "archive"
+    job = run_job(archive, "123", '{"filters":{"tree":["crypto"]},"target":1}',
+                  Archive(), sheets, adapters={"tree": SimpleNamespace(streams=fixture_feed)})
+    assert job["status"] == "completed" and len(refreshes) == 1
+    assert json.loads(sheets.token_file.read_text()) == {"token": "refreshed"}
+    assert not list(archive.rglob("google-token.json"))

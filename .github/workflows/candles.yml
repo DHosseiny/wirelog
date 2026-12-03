@@ -14,6 +14,8 @@ permissions:
 jobs:
   candles:
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -28,17 +30,7 @@ jobs:
         working-directory: candle-viewer
       - name: Read public market history
         run: node candle-viewer/hosted-lookup.mjs > "$RUNNER_TEMP/candles.json"
-      - name: Authorize the private chart archive
-        id: archive-app
-        if: vars.WIRELOG_APP_ID != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: ${{ vars.WIRELOG_APP_ID }}
-          private-key: ${{ secrets.WIRELOG_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: wirelog-archive
-          permission-contents: write
       - name: Save the chart result
         env:
-          WIRELOG_ARCHIVE_TOKEN: ${{ steps.archive-app.outputs.token || secrets.WIRELOG_ARCHIVE_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: node candle-viewer/publish-candles.mjs "$RUNNER_TEMP/candles.json"

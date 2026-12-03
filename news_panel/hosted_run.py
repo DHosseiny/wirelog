@@ -20,7 +20,7 @@ def write_json(path, value):
 
 
 class HostedStore:
-    """The worker's single job, backed by an atomic private archive publication."""
+    """The worker's single job, backed by an atomic archive branch publication."""
 
     def __init__(self, root, job, publisher):
         self.root, self.job, self.publisher = root, job, publisher
@@ -117,7 +117,7 @@ def main():
         job = run_job(Path(os.environ["WIRELOG_ARCHIVE"]), os.environ["GITHUB_RUN_ID"],
                       os.environ["WIRELOG_REQUEST"], ArchivePublisher(), sheets)
     if job["status"] != "completed":
-        sys.exit("The report failed. Open its private job history entry for the reason.")
+        sys.exit("The report failed. Open its job history entry for the reason.")
 
 
 if __name__ == "__main__":

@@ -4,21 +4,21 @@ Wirelog collects the latest N posts or every post in a date range across the sou
 
 ## Candle viewer
 
-Open **Candle viewer** to chart price, volume and the 14-period Money Flow Index using fixed UTC+03:30. On GitHub Pages, connect through **GitHub access** and choose **Load chart**. GitHub Actions fetches the candles and saves the result in Wirelog’s private archive.
+Open **Candle viewer** to chart price, volume and the 14-period Money Flow Index using fixed UTC+03:30. On GitHub Pages, connect through **GitHub access** and choose **Load chart**. GitHub Actions saves the chart in the [public results branch](https://github.com/DHosseiny/wirelog/tree/archive/candles).
 
 For local use, install Node.js 24, then run `npm ci` and `npm run build` in `candle-viewer` before opening the viewer in the panel. [Intervals, sources and MFI command-line usage](candle-viewer/README.md)
 
-## Run locally
+## Hosted panel
 
-Enter the website password to open the [hosted Wirelog panel](https://dhosseiny.github.io/wirelog/) or candle viewer. Then open **GitHub access** to connect a fine-grained token for starting reports and viewing private results. Select **Actions: Read and write** and **Contents: Read-only** on the project and archive repositories. The panel holds the GitHub token in memory for the current tab.
+Enter the website password to open the [hosted Wirelog panel](https://dhosseiny.github.io/wirelog/). To start a news or candle lookup, open **GitHub access** and connect a fine-grained token for `DHosseiny/wirelog` with **Actions: Read and write** and **Contents: Read-only**. The tab holds the token in memory.
 
 GitHub Pages serves the sign-in form and an encrypted copy of each build. The password service verifies the password before releasing that build's key. Its runtime secrets are `WIRELOG_PASSWORD` and `WIRELOG_GATE_KEY`. The Pages workflow uses the same random 32-byte base64url key as an Actions secret and reads the service origin from the repository variable `WIRELOG_GATE_ORIGIN`. When changing access, rotate the password and key on the service, update the key on GitHub, and republish Pages to invalidate previous build access for the new version.
 
-Use **New job** to choose publishers, filters, and a count or date range. **Job history** shows progress, failure reasons, saved rows, Google Sheets, and the raw publisher files. The archive is private and persists independently of workflow logs. Only the repository owner can start report builds. Closing the panel leaves a submitted report running.
+Use **New job** to choose publishers, filters, and a count or date range. **Job history** shows progress, failure reasons, saved rows, Google Sheets, and the raw publisher files. The repository’s public [archive branch](https://github.com/DHosseiny/wirelog/tree/archive) holds the history index, news reports, raw downloads and candle lookups. Anyone can read these files directly on GitHub. Google Sheets keep their existing sharing settings. Only the repository owner can start new runs.
 
-The `Publish Wirelog` workflow tests and builds the Pages site when `main` changes. The separate `Generate Wirelog report` workflow runs on demand. Hosted exports use the `WIRELOG_GOOGLE_TOKEN` Actions secret (an authorized-user JSON with the `drive.file` scope). The report workflow writes to the private sibling repository `wirelog-archive`. Its GitHub App needs Contents write access only to that repository, with the app ID in `WIRELOG_APP_ID` and the private key in the `WIRELOG_APP_PRIVATE_KEY` secret. A repository-scoped `WIRELOG_ARCHIVE_TOKEN` secret also works.
+The `Publish Wirelog` workflow builds the site from `main`. News and candle workflows use the repository’s built-in `GITHUB_TOKEN` to update `archive`. Hosted Google Sheets exports use the `WIRELOG_GOOGLE_TOKEN` Actions secret with the `drive.file` scope.
 
-### Start the local service
+## Run locally
 
 Use Python 3.11 or newer. From this directory, create an environment once.
 

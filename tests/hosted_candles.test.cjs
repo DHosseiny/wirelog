@@ -5,7 +5,7 @@ const {join} = require("node:path");
 const vm = require("node:vm");
 
 const script = file => readFileSync(join(__dirname, "../news_panel/static", file), "utf8");
-const config = {repository: "owner/wirelog", archive: "owner/private", sources: [], google: {}, date_range: true};
+const config = {repository: "owner/wirelog", sources: [], google: {}, date_range: true};
 const query = new URLSearchParams({coin: "BTC", at: "2026-03-20T09:05:11", interval: "10s", sourceMode: "single"});
 const fastPoll = (fn, delay) => setTimeout(fn, delay === 5000 ? 0 : delay);
 
@@ -17,7 +17,8 @@ async function connected(mock, timer = fastPoll) {
       assert.equal(new URL(url).origin, "https://api.github.com");
       assert.equal(options.headers.Authorization, "Bearer ephemeral-test-value");
       assert.equal(options.redirect, "error");
-      if (url.endsWith("/actions/workflows/collect.yml") || url.endsWith("/contents/?ref=main")) return Response.json({});
+      if (url.endsWith("/actions/workflows/collect.yml")) return Response.json({});
+      if (url.includes("/contents/")) assert.equal(new URL(url).search, "?ref=archive");
       assert.ok(options.signal);
       return mock(new URL(url).pathname, options);
     },
@@ -28,7 +29,7 @@ async function connected(mock, timer = fastPoll) {
   return app;
 }
 
-test("the candle iframe request dispatches once, waits for its own run and reads only its private result", async () => {
+test("the candle iframe dispatches once, waits for its run and reads its result from the archive branch", async () => {
   const paths = [], chart = {coin: "BTC", candles: [], references: []};
   let polls = 0;
   const app = await connected((path, options) => {
@@ -42,7 +43,7 @@ test("the candle iframe request dispatches once, waits for its own run and reads
       polls++;
       return Response.json(polls === 1 ? {status: "queued"} : {status: "completed", conclusion: "success"});
     }
-    assert.equal(path, "/repos/owner/private/contents/candles/538.json");
+    assert.equal(path, "/repos/owner/wirelog/contents/candles/538.json");
     assert.equal(options.headers.Accept, "application/vnd.github.raw+json");
     return Response.json(chart);
   });

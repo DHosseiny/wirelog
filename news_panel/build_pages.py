@@ -28,17 +28,16 @@ def build_candle_viewer(output):
     (output / "index.html").write_text(html, encoding="utf-8")
 
 
-def build(output, repository, archive):
-    for name in (repository, archive):
-        if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", name):
-            raise ValueError(f"Invalid GitHub repository: {name}")
+def build(output, repository):
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError(f"Invalid GitHub repository: {repository}")
     output = Path(output)
     assets = output / "static"
     assets.mkdir(parents=True, exist_ok=True)
     for filename in ("app.js", "hosted.js", "style.css"):
         shutil.copyfile(STATIC / filename, assets / filename)
     config = {
-        "repository": repository, "archive": archive, "headers": HEADERS, "date_range": True,
+        "repository": repository, "headers": HEADERS, "date_range": True,
         "sources": [{"id": key, "name": CHANNELS[key], "defaults": DEFAULTS[key],
                      "filters": [{"id": value, "label": label} for value, label in adapter.FILTERS]}
                     for key, adapter in ADAPTERS.items()],
@@ -59,5 +58,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     repository = os.environ.get("GITHUB_REPOSITORY", "DHosseiny/wirelog")
-    archive = os.environ.get("WIRELOG_ARCHIVE_REPOSITORY") or f"{repository}-archive"
-    build(parser.parse_args().output, repository, archive)
+    build(parser.parse_args().output, repository)
