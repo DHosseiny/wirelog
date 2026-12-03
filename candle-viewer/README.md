@@ -4,9 +4,9 @@ Open **Candle viewer** in Wirelog to explore price, volume and the 14-period Mon
 
 ## GitHub Pages
 
-Connect to Wirelog with a GitHub token for the Wirelog repository. News and candle lookups share that connection. Choose **Candle viewer**, enter a coin and time, and select **Load chart**. Keep the tab open to see the result. Each lookup dispatches `candles.yml` to a GitHub Actions runner. It uses the exchange history available when the runner starts, which matters for recent trade snapshots.
+Choose **Sign in with GitHub** in Wirelog. News and candle lookups share the same session. Choose **Candle viewer**, enter a coin and time, and select **Load chart**. Keep the tab open to see the result. Each lookup dispatches `candles.yml` to a GitHub Actions runner. It uses the exchange history available when the runner starts, which matters for recent trade snapshots.
 
-The runner saves each result at `candles/<run_id>.json` on the Wirelog repository’s public `archive` branch. Anyone can read the archived chart, including its coin and selected time. The Pages interface checks repository membership at sign-in. The tab holds the GitHub credential in memory until you refresh, disconnect, or close it.
+The runner saves each result at `candles/<run_id>.json` on the Wirelog repository’s public `archive` branch. Anyone can read the archived chart, including its coin and selected time. The Pages interface checks repository membership at sign-in. Refreshing the tab restores your Wirelog session. Choose **Account → Sign out** to end it.
 
 ## Local use
 

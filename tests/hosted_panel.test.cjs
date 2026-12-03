@@ -32,10 +32,10 @@ function panel(mock, signedIn = true) {
 
 test("the locked adapter rejects both reads and writes before a fetch", async () => {
   const app = panel(() => assert.fail("Gate should have rejected the operation"), false);
-  await assert.rejects(app.initialize(), /Connect GitHub/);
-  await assert.rejects(app.request("/api/jobs"), /Connect GitHub/);
-  await assert.rejects(app.request("/api/jobs", {target: 10}), /Connect GitHub/);
-  await assert.rejects(app.request("/api/signals?count=1"), /Connect GitHub/);
+  await assert.rejects(app.initialize(), /Sign in with GitHub/);
+  await assert.rejects(app.request("/api/jobs"), /Sign in with GitHub/);
+  await assert.rejects(app.request("/api/jobs", {target: 10}), /Sign in with GitHub/);
+  await assert.rejects(app.request("/api/signals?count=1"), /Sign in with GitHub/);
 });
 
 test("authenticated dispatch uses the actual run ID and preserves the date-range selection", async () => {
@@ -55,8 +55,8 @@ test("authenticated dispatch uses the actual run ID and preserves the date-range
   assert.equal(queued.start_date, spec.start_date);
   assert.equal(queued.status, "queued");
   app.disconnect();
-  await assert.rejects(app.request("/api/jobs/123"), /Connect GitHub/);
-  await assert.rejects(app.request("/api/jobs", spec), /Connect GitHub/);
+  await assert.rejects(app.request("/api/jobs/123"), /Sign in with GitHub/);
+  await assert.rejects(app.request("/api/jobs", spec), /Sign in with GitHub/);
 });
 
 test("a connected collaborator can read migrated history, failures and paginated rows", async () => {
@@ -87,7 +87,7 @@ test("a connected collaborator can read migrated history, failures and paginated
   }
   assert.equal(rowRequests, 1);
   app.disconnect();
-  await assert.rejects(app.request(`/api/jobs/${old.id}/rows?limit=1`), /Connect GitHub/);
+  await assert.rejects(app.request(`/api/jobs/${old.id}/rows?limit=1`), /Sign in with GitHub/);
 });
 
 test("a metadata-only collaborator can retry a denied public read without credentials", async () => {
@@ -102,7 +102,7 @@ test("a metadata-only collaborator can retry a denied public read without creden
   assert.equal((await app.request(`/api/jobs/${job.id}`)).id, job.id);
   assert.deepEqual(attempts, ["Bearer test-value", undefined]);
   app.disconnect();
-  await assert.rejects(app.request(`/api/jobs/${job.id}`), /Connect GitHub/);
+  await assert.rejects(app.request(`/api/jobs/${job.id}`), /Sign in with GitHub/);
   assert.equal(attempts.length, 2);
 });
 
@@ -116,7 +116,7 @@ test("a denied workflow dispatch is never retried without credentials", async ()
     return json({message: "Insufficient permission"}, 403);
   });
   await app.initialize();
-  await assert.rejects(app.request("/api/jobs", {target: 1}), /GitHub returned 403.*token can run GitHub Actions/);
+  await assert.rejects(app.request("/api/jobs", {target: 1}), /GitHub returned 403.*Actions write permission/);
   assert.equal(calls, 1);
 });
 
@@ -129,9 +129,9 @@ test("an expired GitHub credential relocks the site and subsequent reads are rej
   });
   await app.initialize();
   const detail = `/api/jobs/${"b".repeat(32)}`;
-  await assert.rejects(app.request(detail), /invalid or expired/);
-  await assert.rejects(app.request(detail), /Connect GitHub/);
-  await assert.rejects(app.initialize(), /Connect GitHub/);
+  await assert.rejects(app.request(detail), /session expired/);
+  await assert.rejects(app.request(detail), /Sign in with GitHub/);
+  await assert.rejects(app.initialize(), /Sign in with GitHub/);
   assert.equal(calls, 1);
 });
 

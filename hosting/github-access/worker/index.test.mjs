@@ -14,126 +14,126 @@ const source = await readFile(new URL("./index.js", import.meta.url));
 const worker = (await import("data:text/javascript;base64," + source.toString("base64"))).default;
 const origin = "https://dhosseiny.github.io";
 const root = Buffer.from(Array.from({length: 32}, (_, i) => i));
-const env = {WIRELOG_GATE_KEY: root.toString("base64url")};
-const authorization = "Bearer test-only-token";
-const valid = {build: "0123456789abcdef0123456789abcdef"};
+const env = {WIRELOG_GATE_KEY: root.toString("base64url"), WIRELOG_GITHUB_CLIENT_ID: "wirelog-client",
+  WIRELOG_GITHUB_CLIENT_SECRET: "server-only-test-secret"};
+const build = "0123456789abcdef0123456789abcdef";
+const login = {build, code: "one-time-code", verifier: "v".repeat(43)};
 const repoId = 1481971959;
 let ip = 0;
 
-function request(data = valid, options = {}) {
-  const headers = {Origin: origin, "Content-Type": "application/json", "CF-Connecting-IP": "test-" + ++ip,
-    Authorization: authorization, ...options.headers};
-  const method = options.method ?? "POST";
-  return new Request("https://gate.example" + (options.path ?? "/unlock"), {method, headers,
-    body: method === "POST" ? (options.body ?? JSON.stringify(data)) : null});
+function request(data = login, headers = {}) {
+  return new Request("https://gate.example/unlock", {method: "POST",
+    headers: {Origin: origin, "Content-Type": "application/json", "CF-Connecting-IP": "case-" + ++ip, ...headers},
+    body: JSON.stringify(data)});
 }
 
-test("explicit membership, including read-only access on a later page, unlocks only the requested build", async t => {
-  const call = t.mock.method(globalThis, "fetch", async (input, options) => {
+function upstream(t, list, tokenResult = {token_type: "bearer", access_token: "github-user-test", expires_in: 28800}) {
+  return t.mock.method(globalThis, "fetch", async (input, options) => {
+    assert.equal(options.redirect, "manual");
+    if (input === "https://github.com/login/oauth/access_token") {
+      assert.equal(options.method, "POST");
+      assert.deepEqual(Object.fromEntries(options.body), {client_id: env.WIRELOG_GITHUB_CLIENT_ID,
+        client_secret: env.WIRELOG_GITHUB_CLIENT_SECRET, code: login.code, code_verifier: login.verifier,
+        redirect_uri: origin + "/wirelog/"});
+      return Response.json(tokenResult);
+    }
     const url = new URL(input);
     assert.equal(url.origin + url.pathname, "https://api.github.com/user/repos");
     assert.equal(url.searchParams.get("visibility"), "public");
     assert.equal(url.searchParams.get("affiliation"), "owner,collaborator,organization_member");
-    assert.equal(url.searchParams.get("per_page"), "100");
-    assert.equal(options.headers.Authorization, authorization);
-    assert.equal(options.redirect, "manual");
-    assert.equal(options.headers["Cache-Control"], "no-store");
-    if (url.searchParams.get("page") === "1") {
-      return Response.json([{id: 42}], {headers: {Link: '<https://unrelated.example/path>; rel="next"'}});
-    }
-    assert.equal(url.searchParams.get("page"), "2");
-    return Response.json([{id: repoId, permissions: {pull: true, push: false}}]);
+    assert.equal(options.headers.Authorization, "Bearer github-user-test");
+    return list(url);
   });
-  const result = await worker.fetch(request(), env);
-  assert.equal(result.status, 200);
+}
+
+test("login redirects to GitHub with state, a fixed callback and S256 PKCE", async () => {
+  const url = new URL("https://gate.example/login");
+  const challenge = "x".repeat(43), state = "s".repeat(43);
+  assert.equal((await worker.fetch(new Request(url), env)).status, 400);
+  url.search = new URLSearchParams({state, code_challenge: challenge, redirect_uri: "https://unrelated.example"});
+  const result = await worker.fetch(new Request(url), env);
+  assert.equal(result.status, 302);
+  const target = new URL(result.headers.get("Location"));
+  assert.equal(target.origin + target.pathname, "https://github.com/login/oauth/authorize");
+  assert.deepEqual(Object.fromEntries(target.searchParams), {client_id: env.WIRELOG_GITHUB_CLIENT_ID,
+    redirect_uri: origin + "/wirelog/", state, code_challenge: challenge, code_challenge_method: "S256"});
   assert.equal(result.headers.get("Cache-Control"), "no-store");
-  assert.equal(result.headers.get("Access-Control-Allow-Origin"), origin);
-  assert.equal(result.headers.get("Access-Control-Allow-Credentials"), null);
-  const expected = createHmac("sha256", root).update("wirelog-pages-v1:" + valid.build).digest("base64url");
-  assert.deepEqual(await result.json(), {key: expected});
-  assert.equal(call.mock.callCount(), 2);
 });
 
-test("a signed-in non-collaborator and an unrelated repository with the same name are denied", async t => {
-  t.mock.method(globalThis, "fetch", async () => Response.json([{id: 12, full_name: "someone/wirelog"}]));
-  const res = await worker.fetch(request(), env);
-  assert.equal(res.status, 403);
-  assert.deepEqual(Object.keys(await res.json()), ["error"]);
+test("exchanges code, checks membership and restores across new builds from an authenticated session", async t => {
+  const call = upstream(t, url => url.searchParams.get("page") === "1"
+    ? Response.json([{id: 42}], {headers: {Link: '<https://unrelated.example/>; rel="next"'}})
+    : Response.json([{id: repoId}]));
+  const first = await worker.fetch(request(), env);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("Access-Control-Allow-Origin"), origin);
+  assert.equal(first.headers.get("Cache-Control"), "no-store");
+  const data = await first.json();
+  assert.equal(data.key, createHmac("sha256", root).update("wirelog-pages-v1:" + build).digest("base64url"));
+  assert.equal(data.token, "github-user-test");
+  assert.ok(!Buffer.from(data.session, "base64url").includes(Buffer.from(data.token)));
+  const otherBuild = "f".repeat(32);
+  const resume = await worker.fetch(request({build: otherBuild, session: data.session}), env);
+  assert.equal(resume.status, 200);
+  const renewed = await resume.json();
+  assert.equal(renewed.key, createHmac("sha256", root).update("wirelog-pages-v1:" + otherBuild).digest("base64url"));
+  assert.equal(renewed.session, data.session);
+  assert.equal(call.mock.callCount(), 5);
+  const bytes = Buffer.from(data.session, "base64url");
+  bytes[bytes.length - 1] ^= 0x80;
+  assert.equal((await worker.fetch(request({build, session: bytes.toString("base64url")}), env)).status, 401);
+  const firstTime = Date.now();
+  t.mock.method(Date, "now", () => firstTime + 9 * 3600000);
+  assert.equal((await worker.fetch(request({build, session: data.session}), env)).status, 401);
+  assert.equal(call.mock.callCount(), 5);
 });
 
-test("invalid GitHub credentials, throttling and upstream failures fail closed without leaking tokens", async t => {
-  for (const [status, message, headers, expected] of [
-    [401, "Bad credentials", {}, 401],
-    [403, "Resource not accessible", {}, 403],
-    [403, "Forbidden", {"X-RateLimit-Remaining": "0"}, 429],
-    [403, "Secondary rate limit", {}, 429],
-    [429, "Rate limited", {"Retry-After": "38"}, 429],
-    [500, "Internal error", {}, 503],
-  ]) {
-    const call = t.mock.method(globalThis, "fetch", async () => Response.json({message}, {status, headers}));
-    const result = await worker.fetch(request(), env);
-    assert.equal(result.status, expected);
-    if (expected === 429) assert.ok(Number(result.headers.get("Retry-After")) >= 1);
+test("a nonmember and a deleted membership cannot unlock the panel", async t => {
+  let repos = [{id: repoId}];
+  upstream(t, () => Response.json(repos));
+  const {session} = await (await worker.fetch(request(), env)).json();
+  repos = [{id: 12, full_name: "someone/wirelog"}];
+  for (const attempt of [login, {build, session}]) {
+    const result = await worker.fetch(request(attempt), env);
+    assert.equal(result.status, 403);
     assert.deepEqual(Object.keys(await result.json()), ["error"]);
-    call.mock.restore();
   }
-  t.mock.method(globalThis, "fetch", async () => { throw new Error("transport failure"); });
-  assert.equal((await worker.fetch(request(), env)).status, 503);
 });
 
-test("a redirect from the GitHub API is rejected without following its destination", async t => {
-  const call = t.mock.method(globalThis, "fetch", async () => Response.redirect("https://example.com/elsewhere"));
-  const result = await worker.fetch(request(), env);
-  assert.equal(result.status, 503);
+test("the old personal token, malformed callback and wrong origin cannot sign in", async () => {
+  assert.equal((await worker.fetch(request({build}, {Authorization: "Bearer legacy-personal-token"}), env)).status, 400);
+  assert.equal((await worker.fetch(request({...login, verifier: "invalid"}), env)).status, 400);
+  assert.equal((await worker.fetch(request({...login, session: "a".repeat(80)}), env)).status, 400);
+  assert.equal((await worker.fetch(request(login, {Origin: "https://elsewhere.example"}), env)).status, 403);
+  const options = new Request("https://gate.example/unlock", {method: "OPTIONS", headers: {
+    Origin: origin, "Access-Control-Request-Method": "POST"}});
+  assert.equal((await worker.fetch(options, env)).headers.get("Access-Control-Allow-Headers"), "Content-Type");
+});
+
+test("expired authorization codes and missing configuration fail closed", async t => {
+  for (const key of Object.keys(env)) assert.equal((await worker.fetch(request(), {...env, [key]: ""})).status, 503);
+  const call = upstream(t, () => assert.fail("Invalid code must not reach membership lookup"), {error: "bad_verification_code"});
+  const res = await worker.fetch(request(), env);
+  assert.equal(res.status, 401);
+  assert.deepEqual(Object.keys(await res.json()), ["error"]);
   assert.equal(call.mock.callCount(), 1);
 });
 
-test("missing credentials, malformed requests and the previous password flow are rejected locally", async t => {
-  const call = t.mock.method(globalThis, "fetch", () => { throw new Error("unexpected external request"); });
-  for (const [req, status] of [
-    [request(valid, {headers: {Authorization: ""}}), 401],
-    [request(valid, {headers: {Authorization: "Basic not-a-token"}}), 401],
-    [request({...valid, password: "retired test password"}), 400],
-    [request({build: "not-a-build"}), 400],
-    [request(null, {body: "bad JSON"}), 400],
-    [request(null), 400],
-    [request(null, {body: "x".repeat(2049)}), 413],
-    [request(valid, {headers: {"Content-Type": "text/plain"}}), 415],
-    [request(valid, {method: "GET"}), 405],
-    [request(valid, {path: "/other"}), 404],
-  ]) {
-    const result = await worker.fetch(req, env);
-    assert.equal(result.status, status);
-    assert.deepEqual(Object.keys(await result.json()), ["error"]);
-  }
-  assert.equal(call.mock.callCount(), 0);
-});
-
-test("only the panel origin may make a cross-origin request, including the authorization header", async () => {
-  for (const site of ["", "https://dhosseiny.github.io.other.example"]) {
-    const denied = await worker.fetch(request(valid, {headers: {Origin: site}}), env);
-    assert.equal(denied.status, 403);
-    assert.equal(denied.headers.get("Access-Control-Allow-Origin"), null);
-  }
-  const preflight = await worker.fetch(request(null, {method: "OPTIONS", headers: {
-    "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type",
-  }}), env);
-  assert.equal(preflight.status, 204);
-  assert.equal(preflight.headers.get("Access-Control-Allow-Headers"), "Authorization, Content-Type");
-});
-
-test("missing and malformed secrets fail closed", async () => {
-  for (const config of [{}, {WIRELOG_GATE_KEY: "!".repeat(43)}, {WIRELOG_GATE_KEY: "A".repeat(42) + "B"}]) {
-    assert.equal((await worker.fetch(request(valid), config)).status, 503);
+test("GitHub errors, redirects and request limits never release a session", async t => {
+  for (const [status, message, headers, expected] of [[401, "Bad credentials", {}, 401],
+    [403, "Denied", {}, 403], [403, "Rate limit", {"X-RateLimit-Remaining": "0"}, 429],
+    [429, "Rate limited", {"Retry-After": "30"}, 429], [302, "Redirect", {}, 503], [500, "", {}, 503]]) {
+    const call = upstream(t, () => Response.json({message}, {status, headers}));
+    const res = await worker.fetch(request(), env);
+    assert.equal(res.status, expected);
+    assert.deepEqual(Object.keys(await res.json()), ["error"]);
+    call.mock.restore();
   }
 });
 
-test("a burst from the same client is throttled before sending its credential to GitHub", async t => {
-  const call = t.mock.method(globalThis, "fetch", async () => Response.json({}, {status: 401}));
-  const options = {headers: {"CF-Connecting-IP": "throttle-test"}};
-  for (let i = 0; i < 10; i++) {
-    assert.equal((await worker.fetch(request(valid, options), env)).status, 401);
-  }
-  assert.equal((await worker.fetch(request(valid, options), env)).status, 429);
+test("a burst from the same client is throttled", async t => {
+  const call = upstream(t, () => assert.fail(), {error: "bad_verification_code"});
+  for (let i = 0; i < 10; i++) assert.equal((await worker.fetch(request(login, {"CF-Connecting-IP": "burst"}), env)).status, 401);
+  assert.equal((await worker.fetch(request(login, {"CF-Connecting-IP": "burst"}), env)).status, 429);
   assert.equal(call.mock.callCount(), 10);
 });

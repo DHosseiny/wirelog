@@ -16,7 +16,7 @@ window.wirelogHosted = (() => {
 
   function credential() {
     const token = window.wirelogAccess?.credential();
-    if (!token) throw new Error("Connect GitHub to open Wirelog.");
+    if (!token) throw new Error("Sign in with GitHub to open Wirelog.");
     return token;
   }
   async function github(path, {method = "GET", data, raw = false, signal} = {}) {
@@ -42,11 +42,11 @@ window.wirelogHosted = (() => {
     if (!response.ok) {
       if (response.status === 401) disconnect();
       const body = await response.json().catch(() => ({}));
-      const detail = response.status === 401 ? "Your GitHub token is invalid or expired." : body?.message;
+      const detail = response.status === 401 ? "Your GitHub session expired. Sign in again." : body?.message;
       const needsWrite = method === "POST" && response.status === 403
         && response.headers.get("X-RateLimit-Remaining") !== "0" && !response.headers.has("Retry-After")
         && !/rate limit/i.test(detail || "");
-      const hint = needsWrite ? " Check that you have repository write access and that your token can run GitHub Actions. See Token setup on the sign-in page." : "";
+      const hint = needsWrite ? " Running jobs requires write access to the Wirelog repository and Actions write permission for the Wirelog GitHub App." : "";
       const error = new Error(`GitHub returned ${response.status}. ${detail || "The request failed."}${hint}`);
       error.status = response.status;
       throw error;

@@ -393,8 +393,8 @@ function googleSteps() {
     <section class="panel google-step"><h2>Account connection</h2><p class="caption">${g.connected ? "New jobs will export their results to your connected Google account." : "Sign in with the account that should own your sheets. Completed collections waiting for Google will export after you connect."}</p><div class="state">${g.connected ? "Account connected" : "Account disconnected"}</div><button type="button" class="primary" data-action="connect" ${g.configured ? "" : "disabled"}>${g.connected ? "Reconnect account" : "Connect Google"}</button></section></div><div id="google-error"></div>`;
 }
 function githubAccessPage() {
-  main.innerHTML = title("GitHub access", "This tab is connected to " + state.config.repository + ".") +
-    `<section class="panel access-panel"><h2>Connected</h2><button class="secondary" type="button" data-action="github-disconnect">Disconnect</button></section>`;
+  main.innerHTML = title("Account", "Signed in with GitHub for " + state.config.repository + ".") +
+    `<section class="panel access-panel"><button class="secondary" type="button" data-action="github-disconnect">Sign out</button></section>`;
 }
 async function googlePage(version) {
   if (hosted) { githubAccessPage(); return; }
@@ -451,7 +451,7 @@ async function navigate() {
     else if (section === "job") await detail(version);
     else newJob(version);
     if (version !== state.version) return;
-    const names = {new: "New job", history: "Job history", job: "Job detail", signals: "Listing Signals", candles: "Candle viewer", google: hosted ? "GitHub access" : "Google Sheets"};
+    const names = {new: "New job", history: "Job history", job: "Job detail", signals: "Listing Signals", candles: "Candle viewer", google: hosted ? "Account" : "Google Sheets"};
     document.title = `${names[section] || "New job"} · Wirelog`;
   } catch (error) {
     if (version === state.version) { failure(main, error); poll(version, navigate, 5000); }

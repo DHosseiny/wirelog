@@ -49,7 +49,7 @@ def build(output, repository):
     html = html.replace('"/static/', '"./static/').replace(
         '<script defer src="./static/app.js"></script>',
         '<script defer src="./static/hosted.js"></script>\n  <script defer src="./static/app.js"></script>',
-    ).replace('>Google Sheets<span id="google-dot"', '>GitHub access<span id="google-dot"')
+    ).replace('>Google Sheets<span id="google-dot"', '>Account<span id="google-dot"')
     (output / "index.html").write_text(html, encoding="utf-8")
     (output / ".nojekyll").touch()
 

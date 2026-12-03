@@ -5,18 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
   <meta name="referrer" content="no-referrer">
-  <title>Connect GitHub · Wirelog</title>
+  <title>Sign in · Wirelog</title>
   <link rel="icon" href="data:,">
   <style>
     * { box-sizing: border-box }
     body { margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 1.25rem; color: #202c27; background: #f5f7f5; font: 1rem/1.5 system-ui, sans-serif }
     main { width: min(100%, 24rem); padding: 2rem; background: #fff; border: 1px solid #d5ded8; border-radius: .75rem }
     h1 { margin: 0 0 1.5rem; font-size: 1.6rem; letter-spacing: -.025em }
-    label { display: block; font-weight: 600 }
-    a { color: #205b40 }
-    input,button { width: 100%; padding: .65rem .8rem; font: inherit; border-radius: .35rem }
-    input { border: 1px solid #91a399; margin: .35rem 0 1rem }
-    button { border: 0; background: #205b40; color: white; font-weight: 600; cursor: pointer }
+    button { width: 100%; padding: .65rem .8rem; font: inherit; border-radius: .35rem; border: 0; background: #205b40; color: white; font-weight: 600; cursor: pointer }
     button:disabled { opacity: .7; cursor: wait }
     #error { color: #922f23; margin: .75rem 0 0 }
   </style>
@@ -24,20 +20,15 @@
 </head>
 <body>
   <main>
-    <h1>Connect GitHub</h1>
-    <noscript>Enable JavaScript to connect to Wirelog.</noscript>
-    <form id="unlock" method="dialog" autocomplete="off">
-      <label for="credential">GitHub access token</label>
-      <input id="credential" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required>
-      <button type="submit" disabled>Connect GitHub</button>
-      <p>Use a GitHub token from the Wirelog repository owner or a collaborator. Wirelog verifies it with GitHub and keeps it in memory for this tab.</p>
-      <details>
-        <summary>Token setup</summary>
-        <p><strong>Repository owner</strong> · <a href="https://github.com/settings/personal-access-tokens/new?name=Wirelog+panel&amp;target_name=DHosseiny&amp;actions=write" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a> for <strong>DHosseiny/wirelog</strong> with Actions write access.</p>
-        <p><strong>Invited collaborators</strong> · After accepting the invitation, use your own <a href="https://github.com/settings/tokens/new" target="_blank" rel="noopener noreferrer">classic token</a> to start news jobs and candle lookups. GitHub documents the <code>repo</code> scope for workflow runs. This also grants the token access to private repositories your account can access.</p>
-      </details>
+    <h1>Sign in to Wirelog</h1>
+    <noscript>Enable JavaScript to sign in.</noscript>
+    <p role="status" id="restoring" hidden>Signing in…</p>
+    <form id="unlock" method="dialog" hidden>
+      <p>Use the GitHub account you use for the Wirelog repository.</p>
+      <button type="submit" disabled>Sign in with GitHub</button>
     </form>
     <p role="alert" id="error" hidden></p>
+    <button type="button" id="retry-connection" hidden>Retry sign-in</button>
   </main>
 </body>
 </html>

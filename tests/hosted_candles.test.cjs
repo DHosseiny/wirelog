@@ -151,5 +151,5 @@ test("the gate opens the candle route directly and disconnect relocks the panel"
   assert.match(main.innerHTML, /data-action="github-disconnect"/);
   await handlers.click({target: {closest: () => ({dataset: {action: "github-disconnect"}})}});
   assert.equal(token, "");
-  await assert.rejects(window.wirelogHosted.request("/api/jobs"), /Connect GitHub/);
+  await assert.rejects(window.wirelogHosted.request("/api/jobs"), /Sign in with GitHub/);
 });
