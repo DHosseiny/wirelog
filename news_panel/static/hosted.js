@@ -2,14 +2,14 @@
 
 // Only the Pages build loads this adapter. Credentials live in this tab's memory.
 window.wirelogHosted = (() => {
-  let token = "", config, cachedRows;
+  let token = "", config, cachedRows, candleLookup;
   const pending = new Map();
   const openStates = new Set(["queued", "fetching", "export_queued", "exporting"]);
   const numericId = id => /^[1-9]\d*$/.test(id);
   const validId = id => numericId(id) || /^[a-f0-9]{32}$/.test(id);
   const workflow = "actions/workflows/collect.yml";
 
-  async function github(repository, path, {method = "GET", data, raw = false, credential = token} = {}) {
+  async function github(repository, path, {method = "GET", data, raw = false, credential = token, signal} = {}) {
     if (!credential) throw new Error("Connect GitHub to access this workspace.");
     const headers = {
       Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
@@ -18,26 +18,27 @@ window.wirelogHosted = (() => {
     if (data !== undefined) headers["Content-Type"] = "application/json";
     const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
       method, headers, body: JSON.stringify(data), cache: "no-store", credentials: "omit", redirect: "error",
-      referrerPolicy: "no-referrer",
+      referrerPolicy: "no-referrer", signal,
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      const detail = response.status === 401 ? "Your GitHub token is invalid or expired." : body.message;
+      const detail = response.status === 401 ? "Your GitHub token is invalid or expired." : body?.message;
       const error = new Error(`GitHub returned ${response.status}. ${detail || "The request failed."}`);
       error.status = response.status;
       throw error;
     }
     return response;
   }
-  async function archive(path, allowMissing = false) {
+  async function archive(path, allowMissing = false, signal) {
     try {
-      return await github(config.archive, `contents/${path}?ref=main`, {raw: true});
+      return await github(config.archive, `contents/${path}?ref=main`, {raw: true, signal});
     } catch (error) {
       if (allowMissing && error.status === 404) return null;
       throw error;
     }
   }
   function disconnect() {
+    cancelCandles();
     token = ""; cachedRows = null; pending.clear();
   }
   async function connect(value) {
@@ -101,15 +102,56 @@ window.wirelogHosted = (() => {
       throw error;
     }
   }
-  async function dispatch(spec) {
-    const response = await github(config.repository, workflow + "/dispatches", {
-      method: "POST", data: {ref: "main", inputs: {request: JSON.stringify(spec)}},
+  async function dispatchRun(workflowPath, spec, missingIdMessage, signal) {
+    const response = await github(config.repository, workflowPath + "/dispatches", {
+      method: "POST", data: {ref: "main", inputs: {request: JSON.stringify(spec)}}, signal,
     });
-    const run = await response.json();
-    const id = String(run.workflow_run_id);
-    if (!numericId(id)) throw new Error("GitHub accepted the job. Open Job history to check its status.");
+    const run = await response.json().catch(() => null);
+    const id = String(run?.workflow_run_id);
+    if (!numericId(id)) throw new Error(missingIdMessage);
+    return id;
+  }
+  async function dispatch(spec) {
+    const id = await dispatchRun(workflow, spec, "GitHub accepted the job. Open Job history to check its status.");
     pending.set(id, {...spec, id, created: Date.now(), status: "queued", ready: 0});
     return {id};
+  }
+  function cancelCandles() { candleLookup?.abort(); }
+  function nextPoll(signal) {
+    return new Promise((resolve, reject) => {
+      signal.throwIfAborted();
+      const timer = setTimeout(() => { signal.removeEventListener("abort", cancel); resolve(); }, 5000);
+      function cancel() { clearTimeout(timer); reject(signal.reason); }
+      signal.addEventListener("abort", cancel, {once: true});
+    });
+  }
+  async function candles(query, callerSignal) {
+    cancelCandles();
+    const controller = new AbortController();
+    candleLookup = controller;
+    const signal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
+    const timer = setTimeout(() => controller.abort(new Error("Timed out waiting for the GitHub candle lookup.")), 600_000);
+    try {
+      signal.throwIfAborted();
+      const spec = {coin: query.get("coin"), at: query.get("at"),
+        interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"};
+      const id = await dispatchRun("actions/workflows/candles.yml", spec, "GitHub accepted the candle lookup but returned no run ID.", signal);
+      for (;;) {
+        const run = await (await github(config.repository, `actions/runs/${id}`, {signal})).json();
+        if (run.status === "completed") {
+          const file = await archive(`candles/${id}.json`, true, signal);
+          const result = file && await file.json();
+          if (typeof result?.error === "string") throw new Error(result.error);
+          if (run.conclusion !== "success") throw new Error(`The GitHub candle lookup ended with ${run.conclusion || "a failure"}.`);
+          if (!Array.isArray(result?.candles)) throw new Error("The candle lookup finished without a chart in your private archive.");
+          return result;
+        }
+        await nextPoll(signal);
+      }
+    } finally {
+      clearTimeout(timer);
+      if (candleLookup === controller) candleLookup = null;
+    }
   }
   async function request(path, data) {
     const url = new URL(path, location.origin);
@@ -149,5 +191,5 @@ window.wirelogHosted = (() => {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(href), 10_000);
   }
-  return {initialize, request, connect, disconnect, download, connected: () => Boolean(token)};
+  return {initialize, request, connect, disconnect, download, candles, cancelCandles, connected: () => Boolean(token)};
 })();

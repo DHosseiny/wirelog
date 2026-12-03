@@ -12,6 +12,7 @@ from platformdirs import user_data_path
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .candle_viewer import CandleViewer
 from .google_sheets import GoogleSheets
 from .sources import bitget, blockbeats, odaily, tree
 from .sources.base import CHANNELS, DISPLAY_ZONE, HEADERS
@@ -62,6 +63,7 @@ def create_app(root=None, sheets=None, adapters=None):
     store = Store(root)
     sheets = sheets or GoogleSheets(store.root)
     worker = Worker(store, sheets, adapters or ADAPTERS)
+    viewer = CandleViewer()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -74,6 +76,7 @@ def create_app(root=None, sheets=None, adapters=None):
             worker.start()
             yield
         finally:
+            await viewer.stop()
             worker.stop()
             lock.release()
 
@@ -83,7 +86,8 @@ def create_app(root=None, sheets=None, adapters=None):
 
     @app.middleware("http")
     async def local_requests(request: Request, call_next):
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("x-wirelog") != "1":
+        viewer_login = request.method == "POST" and request.url.path == "/candles/login"
+        if not viewer_login and request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("x-wirelog") != "1":
             return JSONResponse({"detail": "Open the local panel to make this change."}, status_code=403)
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -185,6 +189,7 @@ def create_app(root=None, sheets=None, adapters=None):
         return RedirectResponse("/#google")
 
     app.mount("/static", StaticFiles(directory=STATIC), name="assets")
+    app.add_api_route("/candles/{path:path}", viewer.proxy, methods=["GET", "POST"], include_in_schema=False)
 
     @app.get("/")
     def index():

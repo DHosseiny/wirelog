@@ -37,6 +37,9 @@ button:disabled, input:disabled, .button.disabled { cursor: default; opacity: .4
 .connection-dot, .state-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #d4ae71; }
 .connection-dot.on { background: var(--accent); }
 main { padding: 45px 0 56px; } main:focus { outline: none; }
+body.show-candles { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+.show-candles main { flex: 1; width: 100%; padding: 0; min-height: 0; }
+.candle-viewer { display: block; width: 100%; height: 100%; border: 0; }
 .view-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 26px; }
 h1, h2, h3, p { margin: 0; }
 h1, h2 { font-family: var(--serif); font-weight: 500; letter-spacing: -.052em; }

@@ -2,6 +2,12 @@
 
 Wirelog collects the latest N posts or every post in a date range across the sources and publisher filters you choose. Both dates are included, using fixed UTC+03:30. When the end date is today, collection stops at the time you start the job. Each run keeps its history entry, nine-column web table, raw UTF-8 text file per source, and native Google Sheet. Results are ordered newest first. An empty date range produces a Google Sheet with the column headers.
 
+## Candle viewer
+
+Open **Candle viewer** to chart price, volume and the 14-period Money Flow Index using fixed UTC+03:30. On GitHub Pages, connect through **GitHub access** and choose **Load chart**. GitHub Actions fetches the candles and saves the result in Wirelog’s private archive.
+
+For local use, install Node.js 24, then run `npm ci` and `npm run build` in `candle-viewer` before opening the viewer in the panel. [Intervals, sources and MFI command-line usage](candle-viewer/README.md)
+
 ## Run locally
 
 The [hosted Wirelog panel](https://dhosseiny.github.io/wirelog/) runs report builds on a standard GitHub-hosted runner. Open **GitHub access** in the panel to connect a fine-grained token for the public project and its private archive. Select **Actions: Read and write** and **Contents: Read-only** on those two repositories. The panel holds the token in memory for the current tab.

@@ -352,6 +352,7 @@ async function followPanelMove() {
 async function navigate() {
   const version = ++state.version;
   clearTimeout(state.timer);
+  hosted?.cancelCandles();
   state.route = route();
   try {
     if (!state.config) {
@@ -368,12 +369,17 @@ async function navigate() {
     }
     const section = state.route.section;
     headerNav(section);
+    document.body.classList.toggle("show-candles", Boolean(hosted && section === "candles" && hosted.connected()));
     if (section === "history") historyPage(version);
     else if (section === "google") await googlePage(version);
+    else if (hosted && section === "candles") {
+      if (!hosted.connected()) { location.replace("#google?next=candles"); return; }
+      main.innerHTML = '<iframe class="candle-viewer" title="Candle viewer" src="./candles/"></iframe>';
+    }
     else if (section === "job") await detail(version);
     else newJob(version);
     if (version !== state.version) return;
-    const names = {new: "New job", history: "Job history", job: "Job detail", google: hosted ? "GitHub access" : "Google Sheets"};
+    const names = {new: "New job", history: "Job history", job: "Job detail", candles: "Candle viewer", google: hosted ? "GitHub access" : "Google Sheets"};
     document.title = `${names[section] || "New job"} · Wirelog`;
   } catch (error) {
     if (version === state.version) { failure(main, error); poll(version, navigate, 5000); }
@@ -446,7 +452,7 @@ document.addEventListener("submit", async event => {
     field.value = ""; button.disabled = true;
     try {
       await hosted.connect(token); sheetStatus({});
-      if (state.route.section === "google") location.hash = /^(new|history|job\/[a-f0-9]+)(\?offset=\d+)?$/.test(next) ? next : "new";
+      if (state.route.section === "google") location.hash = /^(new|history|candles|job\/[a-f0-9]+)(\?offset=\d+)?$/.test(next) ? next : "new";
       else await navigate();
     } catch (error) {
       failure(byId("google-error"), error); button.disabled = false;
