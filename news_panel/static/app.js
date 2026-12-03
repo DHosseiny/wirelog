@@ -72,9 +72,9 @@ async function request(path, data) {
 function sheetStatus(google) {
   state.google = google;
   const dot = byId("google-dot");
-  const connected = hosted ? hosted.connected() : Boolean(google.connected);
+  const connected = Boolean(hosted || google.connected);
   dot.classList.toggle("on", connected);
-  dot.parentElement.title = hosted ? (connected ? "GitHub connected" : "Connect GitHub")
+  dot.parentElement.title = hosted ? "GitHub connected"
     : google.connected ? "Google Sheets connected" : "Set up Google Sheets";
 }
 function route() {
@@ -98,8 +98,6 @@ function pager(base, offset, limit, total) {
 }
 function poll(version, fn, delay = 3500) {
   clearTimeout(state.timer);
-  // Anonymous GitHub reads share a smaller hourly limit than authenticated reads.
-  if (hosted && !hosted.connected()) delay = Math.max(delay, 180000);
   state.timer = setTimeout(() => {
     if (version === state.version) fn();
   }, delay);
@@ -112,9 +110,6 @@ function headerNav(section) {
 }
 function emptyHistory() {
   return `<div class="history-empty"><span class="empty-icon" aria-hidden="true">≡</span><div><h3>No jobs yet</h3><p class="caption">Start a job to see its progress and saved results here.</p></div></div>`;
-}
-function accessLink() {
-  return `<a class="text-link" href="#google?next=${encodeURIComponent(location.hash.slice(1) || "new")}">Connect GitHub</a>`;
 }
 function jobLabel(id) { return /^\d+$/.test(id) ? id : id.slice(0, 8); }
 function jobsTable(data, base, offset, limit, pagination) {
@@ -188,7 +183,7 @@ function newJob(version) {
       <label><input type="radio" name="mode" value="range" ${state.mode === "range" ? "checked" : ""} ${state.config.date_range === true ? "" : 'disabled aria-describedby="range-unavailable"'}> Date range</label>
     </fieldset>${state.config.date_range === true ? "" : '<p class="caption range-unavailable" id="range-unavailable">Restart Wirelog to enable date ranges.</p>'}<div id="collection-fields">${collectionFields()}</div>
     <div class="deliverables"><div><span>Sort order</span><strong>Newest first</strong></div><div><span>Output</span><strong>Google Sheet + raw files</strong></div></div>
-    ${hosted && !hosted.connected() ? `<p class="caption">${accessLink()} to start a collection.</p>` : ""}<button class="primary wide" type="submit" id="start-job">Start job</button><div id="job-error"></div></aside></div></form>
+    <button class="primary wide" type="submit" id="start-job">Start job</button><div id="job-error"></div></aside></div></form>
     <div class="section-head"><h2>Recent jobs</h2><a class="text-link" href="#history">View history</a></div><section class="panel" id="jobs-table" aria-label="Recent jobs"><p class="loading">Loading jobs…</p></section>`;
   syncSources();
   loadHistory(version, true);
@@ -310,18 +305,8 @@ function googleSteps() {
     <section class="panel google-step"><h2>Account connection</h2><p class="caption">${g.connected ? "New jobs will export their results to your connected Google account." : "Sign in with the account that should own your sheets. Completed collections waiting for Google will export after you connect."}</p><div class="state">${g.connected ? "Account connected" : "Account disconnected"}</div><button type="button" class="primary" data-action="connect" ${g.configured ? "" : "disabled"}>${g.connected ? "Reconnect account" : "Connect Google"}</button></section></div><div id="google-error"></div>`;
 }
 function githubAccessPage() {
-  const {repository} = state.config;
-  const connected = hosted.connected();
-  const tokenUrl = new URL("https://github.com/settings/personal-access-tokens/new");
-  tokenUrl.search = new URLSearchParams({name: "Wirelog panel", target_name: repository.split("/")[0], actions: "write", contents: "read"});
-  const create = `<a class="text-link" href="${esc(tokenUrl.href)}" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a>`;
-  const controls = connected ? `<p>You can start collections and candle lookups.</p><button class="secondary" type="button" data-action="github-disconnect">Disconnect</button>` :
-    `<p>${create} for <strong>${esc(repository)}</strong> with read and write access for Actions and read access for Contents.</p>
-    <form id="github-access"><label class="field-name" for="github-token">GitHub access token</label>
-    <input id="github-token" name="token" class="github-token" type="password" spellcheck="false" autocapitalize="off" autocomplete="off" required>
-    <p class="caption">The token stays in this tab until you refresh, disconnect, or close it.</p><button class="primary" type="submit">Connect GitHub</button></form>`;
-  main.innerHTML = title("GitHub access", "Connect to start collections and candle lookups.") +
-    `<section class="panel access-panel"><h2>${connected ? "Connected" : "Connect this tab"}</h2>${controls}<div id="google-error"></div></section>`;
+  main.innerHTML = title("GitHub access", "This tab is connected to " + state.config.repository + ".") +
+    `<section class="panel access-panel"><h2>Connected</h2><button class="secondary" type="button" data-action="github-disconnect">Disconnect</button></section>`;
 }
 async function googlePage(version) {
   if (hosted) { githubAccessPage(); return; }
@@ -363,11 +348,10 @@ async function navigate() {
     }
     const section = state.route.section;
     headerNav(section);
-    document.body.classList.toggle("show-candles", Boolean(hosted && section === "candles" && hosted.connected()));
+    document.body.classList.toggle("show-candles", Boolean(hosted && section === "candles"));
     if (section === "history") historyPage(version);
     else if (section === "google") await googlePage(version);
     else if (hosted && section === "candles") {
-      if (!hosted.connected()) { location.replace("#google?next=candles"); return; }
       main.innerHTML = '<iframe class="candle-viewer" title="Candle viewer" src="./candles/"></iframe>';
     }
     else if (section === "job") await detail(version);
@@ -438,25 +422,9 @@ document.addEventListener("input", event => {
   if (input.id === "end-date") state.end_date = input.value;
 });
 document.addEventListener("submit", async event => {
-  if (hosted && event.target.id === "github-access") {
-    event.preventDefault();
-    const field = byId("github-token"), button = event.target.querySelector("button");
-    const next = new URLSearchParams(location.hash.split("?")[1]).get("next") || "new";
-    const token = field.value;
-    field.value = ""; button.disabled = true;
-    try {
-      await hosted.connect(token); sheetStatus({});
-      if (state.route.section === "google") location.hash = /^(new|history|candles|job\/[a-f0-9]+)(\?offset=\d+)?$/.test(next) ? next : "new";
-      else await navigate();
-    } catch (error) {
-      failure(byId("google-error"), error); button.disabled = false;
-    }
-    return;
-  }
   if (event.target.id !== "job-form") return;
   event.preventDefault();
   if (state.busy || !state.enabled.size) return;
-  if (hosted && !hosted.connected()) { location.hash = "google?next=new"; return; }
   let selection;
   if (state.mode === "range") {
     const start = byId("start-date").value, end = byId("end-date").value;
@@ -491,7 +459,7 @@ document.addEventListener("click", async event => {
     return;
   }
   if (hosted && button.dataset.action === "github-disconnect") {
-    hosted.disconnect(); sheetStatus({}); githubAccessPage(); return;
+    hosted.disconnect(); return;
   }
   if (button.dataset.expand) {
     const id = button.dataset.expand;
@@ -507,10 +475,6 @@ document.addEventListener("click", async event => {
   }
   const action = button.dataset.action;
   if (!action) return;
-  if (hosted && !hosted.connected() && (action === "rerun" || action === "export")) {
-    location.hash = `google?next=${encodeURIComponent(location.hash.slice(1))}`;
-    return;
-  }
   if (action === "upload") { byId("client-file").click(); return; }
   button.disabled = true;
   const version = state.version;

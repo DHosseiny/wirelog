@@ -40,6 +40,11 @@ def test_published_site_only_contains_shells_and_authenticated_ciphertext(paths)
         assert encoded.encode() not in contents
         assert all(data not in contents for data in files.values())
     assert 'src="../wirelog-entry.js"' in (locked / "candles/index.html").read_text()
+    for login in ("index.html", "candles/index.html"):
+        page = (locked / login).read_text(encoding="utf-8")
+        assert "GitHub access token" in page and "Connect GitHub" in page
+        assert "DHosseiny/wirelog" in page and "actions=write" in page
+        assert "Website password" not in page
 
     cipher = AESGCM(hmac.digest(root, f"wirelog-pages-v1:{build}".encode(), hashlib.sha256))
     for name, original in files.items():

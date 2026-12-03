@@ -8,10 +8,13 @@ const source = readFileSync(join(__dirname, "../news_panel/static/hosted.js"), "
 const config = {repository: "owner/panel", sources: [{id: "tree"}]};
 const json = (body, status = 200) => Response.json(body, {status});
 
-function panel(mock) {
+function panel(mock, signedIn = true) {
+  let token = signedIn ? "test-value" : "";
   const context = {
-    window: {}, URL, location: {origin: "https://owner.github.io"},
+    window: {wirelogAccess: {credential: () => token, disconnect: () => { token = ""; }}},
+    URL, location: {origin: "https://owner.github.io"},
     fetch: async (url, options) => {
+      assert.equal(token, "test-value", "A locked adapter must not fetch public or authenticated resources");
       if (url === "./wirelog.json") return json(config);
       const parsed = new URL(url);
       assert.equal(parsed.origin, "https://api.github.com");
@@ -20,13 +23,19 @@ function panel(mock) {
       assert.equal(options.redirect, "error");
       if (options.headers.Authorization) assert.equal(options.headers.Authorization, "Bearer test-value");
       else assert.equal(options.method, "GET");
-      if (url.endsWith("/actions/workflows/collect.yml")) return json({});
       return mock(url, options);
     },
   };
   vm.runInNewContext(source, context);
   return context.window.wirelogHosted;
 }
+
+test("the locked adapter rejects both reads and writes before a fetch", async () => {
+  const app = panel(() => assert.fail("Gate should have rejected the operation"), false);
+  await assert.rejects(app.initialize(), /Connect GitHub/);
+  await assert.rejects(app.request("/api/jobs"), /Connect GitHub/);
+  await assert.rejects(app.request("/api/jobs", {target: 10}), /Connect GitHub/);
+});
 
 test("authenticated dispatch uses the actual run ID and preserves the date-range selection", async () => {
   const spec = {start_date: "2026-11-27", end_date: "2026-11-29", filters: {tree: ["crypto"]}};
@@ -40,23 +49,21 @@ test("authenticated dispatch uses the actual run ID and preserves the date-range
     throw new Error(url);
   });
   await app.initialize();
-  await assert.rejects(app.request("/api/jobs", spec), /Connect GitHub/);
-  await app.connect("test-value");
   assert.equal((await app.request("/api/jobs", spec)).id, "123");
   const queued = await app.request("/api/jobs/123");
   assert.equal(queued.start_date, spec.start_date);
   assert.equal(queued.status, "queued");
   app.disconnect();
-  assert.equal((await app.request("/api/jobs/123")).status, "queued");
+  await assert.rejects(app.request("/api/jobs/123"), /Connect GitHub/);
   await assert.rejects(app.request("/api/jobs", spec), /Connect GitHub/);
 });
 
-test("reads migrated history, failures and paginated rows without a GitHub token", async () => {
+test("a connected collaborator can read migrated history, failures and paginated rows", async () => {
   const old = {id: "1".repeat(32), created: 1, filters: {}, status: "completed"};
   const newer = {id: "234", created: 2, filters: {}, status: "fetching"};
   let rowRequests = 0;
   const app = panel((url, options) => {
-    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(options.headers.Authorization, "Bearer test-value");
     if (url.includes("/contents/index.json")) return json([old, newer]);
     if (url.includes(`/contents/jobs/${old.id}/job.json`)) return json(old);
     if (url.includes("/collect.yml/runs")) return json({workflow_runs: [{id: 234, status: "completed", conclusion: "timed_out"}]});
@@ -78,6 +85,53 @@ test("reads migrated history, failures and paginated rows without a GitHub token
     assert.equal(result.rows[0][0], expected);
   }
   assert.equal(rowRequests, 1);
+  app.disconnect();
+  await assert.rejects(app.request(`/api/jobs/${old.id}/rows?limit=1`), /Connect GitHub/);
+});
+
+test("a metadata-only collaborator can retry a denied public read without credentials", async () => {
+  const job = {id: "a".repeat(32), status: "completed"};
+  const attempts = [];
+  const app = panel((url, options) => {
+    assert.ok(url.includes(`/contents/jobs/${job.id}/job.json`));
+    attempts.push(options.headers.Authorization);
+    return options.headers.Authorization ? json({message: "Insufficient permission"}, 403) : json(job);
+  });
+  await app.initialize();
+  assert.equal((await app.request(`/api/jobs/${job.id}`)).id, job.id);
+  assert.deepEqual(attempts, ["Bearer test-value", undefined]);
+  app.disconnect();
+  await assert.rejects(app.request(`/api/jobs/${job.id}`), /Connect GitHub/);
+  assert.equal(attempts.length, 2);
+});
+
+test("a denied workflow dispatch is never retried without credentials", async () => {
+  let calls = 0;
+  const app = panel((url, options) => {
+    assert.ok(url.endsWith("/dispatches"));
+    assert.equal(options.method, "POST");
+    assert.equal(options.headers.Authorization, "Bearer test-value");
+    calls++;
+    return json({message: "Insufficient permission"}, 403);
+  });
+  await app.initialize();
+  await assert.rejects(app.request("/api/jobs", {target: 1}), /GitHub returned 403/);
+  assert.equal(calls, 1);
+});
+
+test("an expired GitHub credential relocks the site and subsequent reads are rejected", async () => {
+  let calls = 0;
+  const app = panel((_url, options) => {
+    assert.equal(options.headers.Authorization, "Bearer test-value");
+    calls++;
+    return json({message: "Bad credentials"}, 401);
+  });
+  await app.initialize();
+  const detail = `/api/jobs/${"b".repeat(32)}`;
+  await assert.rejects(app.request(detail), /invalid or expired/);
+  await assert.rejects(app.request(detail), /Connect GitHub/);
+  await assert.rejects(app.initialize(), /Connect GitHub/);
+  assert.equal(calls, 1);
 });
 
 test("export retry reruns the same workflow and preserves its archived job", async () => {
@@ -93,7 +147,7 @@ test("export retry reruns the same workflow and preserves its archived job", asy
     if (url.endsWith("/actions/runs/234")) return json({id: 234, status: "queued"});
     throw new Error(url);
   });
-  await app.initialize(); await app.connect("test-value");
+  await app.initialize();
   assert.equal((await app.request("/api/jobs/234/export", {})).id, "234");
   const job = await app.request("/api/jobs/234");
   assert.equal(job.sheet_id, saved.sheet_id);

@@ -10,14 +10,15 @@ const query = new URLSearchParams({coin: "BTC", at: "2026-03-20T09:05:11", inter
 const fastPoll = (fn, delay) => setTimeout(fn, delay === 5000 ? 0 : delay);
 
 async function connected(mock, timer = fastPoll) {
+  let token = "ephemeral-test-value";
   const context = {
-    window: {}, AbortController, AbortSignal, setTimeout: timer, clearTimeout,
+    window: {wirelogAccess: {credential: () => token, disconnect: () => { token = ""; }}},
+    AbortController, AbortSignal, setTimeout: timer, clearTimeout,
     fetch: async (url, options) => {
       if (url === "./wirelog.json") return Response.json(config);
       assert.equal(new URL(url).origin, "https://api.github.com");
       assert.equal(options.headers.Authorization, "Bearer ephemeral-test-value");
       assert.equal(options.redirect, "error");
-      if (url.endsWith("/actions/workflows/collect.yml")) return Response.json({});
       if (url.includes("/contents/")) assert.equal(new URL(url).search, "?ref=archive");
       assert.ok(options.signal);
       return mock(new URL(url).pathname, options);
@@ -25,7 +26,7 @@ async function connected(mock, timer = fastPoll) {
   };
   vm.runInNewContext(script("hosted.js"), context);
   const app = context.window.wirelogHosted;
-  await app.initialize(); await app.connect("ephemeral-test-value");
+  await app.initialize();
   return app;
 }
 
@@ -86,28 +87,32 @@ test("caller, navigation, disconnect and queue timeout cancel pending lookups", 
   }
 });
 
-test("opens GitHub access for a disconnected candle route and returns to a same-origin frame", async () => {
-  const handlers = {}, main = {}, field = {value: "test"}, button = {}, nav = {dataset: {nav: "candles"}};
+test("the gate opens the candle route directly and disconnect relocks the panel", async () => {
+  const handlers = {}, main = {}, nav = {dataset: {nav: "candles"}};
   nav.setAttribute = (name, value) => { nav[name] = value; };
   nav.removeAttribute = name => { delete nav[name]; };
   const dot = {classList: {toggle() {}}, parentElement: {}};
-  const location = {hash: "#candles", replace(hash) { this.hash = hash; }};
-  let connected = false, navigations = 0;
-  const adapter = {initialize: async () => config, connected: () => connected,
-    connect: async () => { connected = true; }, cancelCandles() { navigations++; }};
+  const location = {hash: "#candles", origin: "https://owner.github.io"};
+  let token = "ephemeral-test-value";
   const document = {querySelector: () => main, querySelectorAll: () => [nav],
     addEventListener(type, fn) { handlers[type] = fn; },
-    getElementById: id => id === "github-token" ? field : dot, body: {classList: {toggle() {}}}};
-  vm.runInNewContext(script("app.js"), {document, location, URL, URLSearchParams, clearTimeout,
-    window: {wirelogHosted: adapter, scrollTo() {}, addEventListener(type, fn) { handlers[type] = fn; }}});
+    getElementById: () => dot, body: {classList: {toggle() {}}}};
+  const window = {wirelogAccess: {credential: () => token, disconnect: () => { token = ""; }},
+    scrollTo() {}, addEventListener(type, fn) { handlers[type] = fn; }};
+  const context = vm.createContext({document, window, location, URL, URLSearchParams, clearTimeout,
+    fetch: async url => { assert.equal(url, "./wirelog.json"); return Response.json(config); }});
+  vm.runInContext(script("hosted.js"), context);
+  vm.runInContext(script("app.js"), context);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(location.hash, "#google?next=candles");
-  handlers.hashchange();
-  await handlers.submit({preventDefault() {}, target: {id: "github-access", querySelector: () => button}});
-  assert.equal(location.hash, "candles"); // The browser prepends "#" when assigning location.hash.
-  location.hash = "#candles"; handlers.hashchange();
+  assert.equal(location.hash, "#candles");
   assert.match(main.innerHTML, /<iframe[^>]+src="\.\/candles\/"/);
   assert.equal(nav["aria-current"], "page");
   assert.equal(document.title, "Candle viewer · Wirelog");
-  assert.equal(navigations, 3);
+  location.hash = "#google";
+  handlers.hashchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(main.innerHTML, /data-action="github-disconnect"/);
+  await handlers.click({target: {closest: () => ({dataset: {action: "github-disconnect"}})}});
+  assert.equal(token, "");
+  await assert.rejects(window.wirelogHosted.request("/api/jobs"), /Connect GitHub/);
 });

@@ -2,26 +2,40 @@
 
 // Only the Pages build loads this adapter. Credentials live in this tab's memory.
 window.wirelogHosted = (() => {
-  let token = "", config, cachedRows, candleLookup;
+  let config, cachedRows, candleLookup;
   const pending = new Map();
   const openStates = new Set(["queued", "fetching", "export_queued", "exporting"]);
   const numericId = id => /^[1-9]\d*$/.test(id);
   const validId = id => numericId(id) || /^[a-f0-9]{32}$/.test(id);
   const workflow = "actions/workflows/collect.yml";
 
-  async function github(path, {method = "GET", data, raw = false, credential = token, signal} = {}) {
-    if (!credential && method !== "GET") throw new Error("Connect GitHub to run this action.");
+  function credential() {
+    const token = window.wirelogAccess?.credential();
+    if (!token) throw new Error("Connect GitHub to open Wirelog.");
+    return token;
+  }
+  async function github(path, {method = "GET", data, raw = false, signal} = {}) {
     const headers = {
       Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
       "X-GitHub-Api-Version": "2026-03-10",
+      Authorization: `Bearer ${credential()}`,
     };
-    if (credential) headers.Authorization = `Bearer ${credential}`;
     if (data !== undefined) headers["Content-Type"] = "application/json";
-    const response = await fetch(`https://api.github.com/repos/${config.repository}/${path}`, {
+    const url = `https://api.github.com/repos/${config.repository}/${path}`;
+    const options = {
       method, headers, body: JSON.stringify(data), cache: "no-store", credentials: "omit", redirect: "error",
       referrerPolicy: "no-referrer", signal,
-    });
+    };
+    let response = await fetch(url, options);
+    if (method === "GET" && response.status === 403 && response.headers.get("X-RateLimit-Remaining") !== "0"
+        && !response.headers.has("Retry-After")) {
+      // The archive and workflow status are public. A signed-in collaborator
+      // with only Metadata permission can still read these public resources.
+      delete headers.Authorization;
+      response = await fetch(url, options);
+    }
     if (!response.ok) {
+      if (response.status === 401) disconnect();
       const body = await response.json().catch(() => ({}));
       const detail = response.status === 401 ? "Your GitHub token is invalid or expired." : body?.message;
       const error = new Error(`GitHub returned ${response.status}. ${detail || "The request failed."}`);
@@ -40,15 +54,11 @@ window.wirelogHosted = (() => {
   }
   function disconnect() {
     cancelCandles();
-    token = ""; cachedRows = null; pending.clear();
-  }
-  async function connect(value) {
-    const candidate = value.trim();
-    if (!candidate) throw new Error("Enter a fine-grained GitHub token.");
-    await github(workflow, {credential: candidate});
-    disconnect(); token = candidate;
+    cachedRows = null; pending.clear();
+    window.wirelogAccess?.disconnect();
   }
   async function initialize() {
+    credential();
     const response = await fetch("./wirelog.json", {cache: "no-store"});
     if (!response.ok) throw new Error("Could not load the published panel configuration.");
     config = await response.json();
@@ -152,6 +162,7 @@ window.wirelogHosted = (() => {
     }
   }
   async function request(path, data) {
+    credential();
     const url = new URL(path, location.origin);
     if (url.pathname === "/api/jobs") {
       if (data !== undefined) return dispatch(data);
@@ -189,5 +200,5 @@ window.wirelogHosted = (() => {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(href), 10_000);
   }
-  return {initialize, request, connect, disconnect, download, candles, cancelCandles, connected: () => Boolean(token)};
+  return {initialize, request, disconnect, download, candles, cancelCandles};
 })();

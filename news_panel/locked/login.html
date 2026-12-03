@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
   <meta name="referrer" content="no-referrer">
-  <title>Sign in · Wirelog</title>
+  <title>Connect GitHub · Wirelog</title>
   <link rel="icon" href="data:,">
   <style>
     * { box-sizing: border-box }
@@ -13,6 +13,7 @@
     main { width: min(100%, 24rem); padding: 2rem; background: #fff; border: 1px solid #d5ded8; border-radius: .75rem }
     h1 { margin: 0 0 1.5rem; font-size: 1.6rem; letter-spacing: -.025em }
     label { display: block; font-weight: 600 }
+    a { color: #205b40 }
     input,button { width: 100%; padding: .65rem .8rem; font: inherit; border-radius: .35rem }
     input { border: 1px solid #91a399; margin: .35rem 0 1rem }
     button { border: 0; background: #205b40; color: white; font-weight: 600; cursor: pointer }
@@ -23,14 +24,19 @@
 </head>
 <body>
   <main>
-    <h1>Sign in to Wirelog</h1>
-    <noscript>Enable JavaScript to sign in.</noscript>
-    <form id="unlock" method="dialog">
-      <label for="password">Website password</label>
-      <input id="password" type="password" autocomplete="current-password" required>
-      <button type="submit" disabled>Sign in</button>
-      <p role="alert" id="error" hidden></p>
+    <h1>Connect GitHub</h1>
+    <noscript>Enable JavaScript to connect to Wirelog.</noscript>
+    <form id="unlock" method="dialog" autocomplete="off">
+      <label for="credential">GitHub access token</label>
+      <input id="credential" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required>
+      <button type="submit" disabled>Connect GitHub</button>
+      <p>Use a GitHub token from the Wirelog repository owner or a collaborator. Wirelog verifies it with GitHub and keeps it in memory for this tab.</p>
+      <details>
+        <summary>Token setup</summary>
+        <p>For the repository owner, <a href="https://github.com/settings/personal-access-tokens/new?name=Wirelog+panel&amp;target_name=DHosseiny&amp;actions=write" target="_blank" rel="noopener noreferrer">create a fine-grained token</a> and select <strong>DHosseiny/wirelog</strong>. Allow Actions write access to start jobs.</p>
+      </details>
     </form>
+    <p role="alert" id="error" hidden></p>
   </main>
 </body>
 </html>

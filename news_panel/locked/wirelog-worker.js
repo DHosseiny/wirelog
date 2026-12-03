@@ -18,14 +18,14 @@ async function sessionFor(id) {
     const finish = value => { channel.port1.close(); resolve(value); };
     const timeout = setTimeout(() => finish(null), 5000);
     channel.port1.onmessage = event => { clearTimeout(timeout); finish(event.data); };
-    client.postMessage("wirelog-session", [channel.port2]);
+    client.postMessage("wirelog-github-session", [channel.port2]);
   });
 }
 async function serve(event, path) {
   const headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"};
   try {
     const session = await sessionFor(event.clientId);
-    if (!session || session.expires <= Date.now() || !/^[a-f0-9]{32}$/.test(session.build)) {
+    if (!session?.key || !/^[a-f0-9]{32}$/.test(session.build)) {
       return new Response(null, {status: 401, headers});
     }
     const file = new URL("locked/" + session.build + "/" + path + ".bin", scope);

@@ -35,8 +35,8 @@ test("the worker decrypts only for the document that holds an active session", a
   const encrypted = await webcrypto.subtle.encrypt({name: "AES-GCM", iv,
     additionalData: new TextEncoder().encode(asset)}, key, new TextEncoder().encode(code));
   const clients = {open: {url: origin, postMessage(request, ports) {
-    assert.equal(request, "wirelog-session");
-    ports[0].postMessage({build, key, expires: Date.now() + 10000});
+    assert.equal(request, "wirelog-github-session");
+    ports[0].postMessage({build, key});
     ports[0].close();
   }}};
   const request = worker(clients, async url => {

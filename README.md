@@ -4,15 +4,15 @@ Wirelog collects the latest N posts or every post in a date range across the sou
 
 ## Candle viewer
 
-Open **Candle viewer** to chart price, volume and the 14-period Money Flow Index using fixed UTC+03:30. On GitHub Pages, connect through **GitHub access** and choose **Load chart**. GitHub Actions saves the chart in the [public results branch](https://github.com/DHosseiny/wirelog/tree/archive/candles).
+Open **Candle viewer** to chart price, volume and the 14-period Money Flow Index using fixed UTC+03:30. On GitHub Pages, sign in and choose **Load chart**. GitHub Actions saves the chart in the [public results branch](https://github.com/DHosseiny/wirelog/tree/archive/candles).
 
 For local use, install Node.js 24, then run `npm ci` and `npm run build` in `candle-viewer` before opening the viewer in the panel. [Intervals, sources and MFI command-line usage](candle-viewer/README.md)
 
 ## Hosted panel
 
-Enter the website password to open the [hosted Wirelog panel](https://dhosseiny.github.io/wirelog/). To start a news or candle lookup, open **GitHub access** and connect a fine-grained token for `DHosseiny/wirelog` with **Actions: Read and write** and **Contents: Read-only**. The tab holds the token in memory.
+Connect with a GitHub access token to open the [hosted Wirelog panel](https://dhosseiny.github.io/wirelog/). GitHub must list `DHosseiny/wirelog` among the repositories your account owns or collaborates on. The same connection opens news, job history and candles. The repository owner can start jobs with a token granting **Actions write**. The tab keeps the token in memory until you refresh, disconnect, or close it.
 
-GitHub Pages serves the sign-in form and an encrypted copy of each build. The password service verifies the password before releasing that build's key. Its runtime secrets are `WIRELOG_PASSWORD` and `WIRELOG_GATE_KEY`. The Pages workflow uses the same random 32-byte base64url key as an Actions secret and reads the service origin from the repository variable `WIRELOG_GATE_ORIGIN`. When changing access, rotate the password and key on the service, update the key on GitHub, and republish Pages to invalidate previous build access for the new version.
+GitHub Pages serves the connection form and an encrypted copy of each build. The access service checks membership with the GitHub API before releasing the build key. The service and the Pages workflow share the random 32-byte secret `WIRELOG_GATE_KEY`. The workflow reads the service origin from the repository variable `WIRELOG_GATE_ORIGIN`.
 
 Use **New job** to choose publishers, filters, and a count or date range. **Job history** shows progress, failure reasons, saved rows, Google Sheets, and the raw publisher files. The repository’s public [archive branch](https://github.com/DHosseiny/wirelog/tree/archive) holds the history index, news reports, raw downloads and candle lookups. Anyone can read these files directly on GitHub. Google Sheets keep their existing sharing settings. Only the repository owner can start new runs.
 

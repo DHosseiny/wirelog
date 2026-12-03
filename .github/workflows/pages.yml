@@ -31,7 +31,7 @@ jobs:
       - run: npm ci && npm test
         working-directory: candle-viewer
       - run: python -m pytest -q -m "not live"
-      - run: node --test tests/*.test.cjs hosting/password-gate/worker/index.test.mjs
+      - run: node --test tests/*.test.cjs hosting/github-access/worker/index.test.mjs
       - run: python -m news_panel.build_pages dist
       - name: Protect the published site
         env:
