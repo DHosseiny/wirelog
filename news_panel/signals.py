@@ -14,6 +14,7 @@ NOTICES = {
     "live on Binance Alpha 2.0": ("Binance", "Listing", "Alpha"),
     "listed on Binance futures": ("Binance", "Listing", "Futures"),
     "listed on Binance spot": ("Binance", "Listing", "Spot"),
+    "listed on Bithumb spot": ("Bithumb", "Listing", "Spot"),
     "listed on Coinbase spot": ("Coinbase", "Listing", "Spot"),
     "added to Coinbase roadmap": ("Coinbase", "Listing (roadmap)", None),
 }

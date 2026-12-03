@@ -14,6 +14,8 @@ from news_panel.app import create_app
     ("\n$AXIS live on Binance Alpha 2.0・\n$OTHER listed on Upbit spot", "AXIS", "Binance", "Listing", "Alpha"),
     ("$哈基米, $PONS listed on Binance futures", "哈基米", "Binance", "Listing", "Futures"),
     ("$A\u0301,\t$9A, $A\u0301 listed on Binance spot", "A\u0301", "Binance", "Listing", "Spot"),
+    ("$FIGHT listed on Bithumb spot・", "FIGHT", "Bithumb", "Listing", "Spot"),
+    ("$ON, $SANC, $SQD listed on Bithumb spot", "ON", "Bithumb", "Listing", "Spot"),
     ("$ONE listed on Coinbase spot ・", "ONE", "Coinbase", "Listing", "Spot"),
     ("$AXIS, $PEARL added to Coinbase roadmap・", "AXIS", "Coinbase", "Listing (roadmap)", None),
     ("$REZ listed on Upbit spot", "REZ", "Upbit", "Listing", "Spot"),
@@ -21,7 +23,7 @@ from news_panel.app import create_app
     ("\ufeff$REZ listed on Upbit spot\r\nLater update", "REZ", "Upbit", "Listing", "Spot"),
     ("$PYUSD, $JPYC listed on Upbit spot (KRW, BTC,USDT)・", "PYUSD", "Upbit", "Listing", "Spot"),
 ])
-def test_bot_headlines_and_first_ticker(headline, ticker, exchange, action, market):
+def test_listing_headlines_and_first_ticker(headline, ticker, exchange, action, market):
     assert signals.parse_signal(headline) == {
         "exchange": exchange, "action": action, "market": market, "ticker": ticker,
     }
@@ -31,6 +33,7 @@ def test_bot_headlines_and_first_ticker(headline, ticker, exchange, action, mark
     "$SANC listed on Upbit spot (USD)", "$CLEAR live on Binance alpha", "$INX listed on Coinbase International futures",
     "$SANC listed on Upbit spot (BTC, EUR)", "$SANC listed on Upbit spot KRW", "$PREDICT listed on Binance pre-market・",
     "$XDC live on Robinhood spot・", "$ONE listed on Bybit perps", "$ONE delisted on Binance spot",
+    "$ONE listed on Bithumb futures", "$ONE delisted on Bithumb spot",
     "$ONE listed on Binance futures and alpha", "$ONE listed on Binance spot: tomorrow", "$ONE listed on binance spot",
     "Token ($ONE) listed on Coinbase spot", "$ONE, TWO listed on Coinbase spot", "$ONE, $TW_O listed on Coinbase spot",
     "$\u0301A listed on Binance futures", "$ONE! listed on Binance spot", "$ONE added to Coinbase roadmap・・",
@@ -71,13 +74,14 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     multi = message(42, "<a><b>$A</b>, <b>$B</b> listed on <b>Upbit</b> spot (KRW)</a><a>・</a><br>$B more",
                     "2026-11-13T08:16:42+03:30")
     cursors = telegram(monkeypatch, {
-        None: page(message(40, "Service"), message(41, "$SKIP listed on Bithumb spot"), multi, multi, before=40),
+        None: page(message(40, "Service"), message(41, "$FIGHT listed on Bithumb spot"), multi, multi, before=40),
         40: page(message(37, "$OLD added to Robinhood assets"), message(38, "$NEW listed on Binance spot"),
                  multi, before=37),
     })
-    rows = signals.collect_signals(2)["rows"]
+    rows = signals.collect_signals(3)["rows"]
     assert cursors == [None, 40]
-    assert [row["id"] for row in rows] == [42, 38]
+    assert [row["id"] for row in rows] == [42, 41, 38]
+    assert rows[1]["exchange"] == "Bithumb" and rows[1]["ticker"] == "FIGHT"
     assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
                        "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "exchange": "Upbit",
                        "action": "Listing", "market": "Spot"}
@@ -85,7 +89,7 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
 
 def test_exhaustion_and_no_match_pages(monkeypatch):
     cursors = telegram(monkeypatch, {
-        None: page(message(8, "$MISS listed on Bithumb spot"), before=8),
+        None: page(message(8, "$MISS delisted on Bithumb spot"), before=8),
         8: page(message(2, "$HIT added to Coinbase roadmap"), message(3, "$MISS listed on Bybit spot")),
     })
     assert [row["id"] for row in signals.collect_signals(20)["rows"]] == [2]
