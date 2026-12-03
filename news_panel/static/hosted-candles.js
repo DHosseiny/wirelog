@@ -2,7 +2,7 @@
 
 // Keep GitHub access in the open Wirelog tab when switching between news and charts.
 if (window.parent === window) {
-  location.replace("../#candles");
+  location.replace("../#candles" + location.search);
 } else {
   const lifetime = new AbortController();
   window.addEventListener("pagehide", () => lifetime.abort(), {once: true});

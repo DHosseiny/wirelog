@@ -393,7 +393,7 @@ $("search-form").addEventListener("submit", async event => {
       render(await hostedLookup(query));
     } else {
       const response = await fetch(`./api/candles?${query}`, { signal: AbortSignal.timeout(90_000) });
-      if (response.status === 401) { window.location.assign("./login"); return; }
+      if (response.status === 401) { window.location.assign("./login" + document.location.search); return; }
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Unable to load candles.");
       render(data);
@@ -409,3 +409,25 @@ $("search-form").addEventListener("submit", async event => {
   }
 });
 $("load-button").disabled = false;
+
+const linked = new URLSearchParams(document.location?.search);
+if (linked.has("coin") || linked.has("at") || linked.has("interval")) {
+  const coin = (linked.get("coin") || "").normalize("NFC");
+  const at = linked.get("at") || "";
+  const interval = linked.get("interval");
+  const wallTime = new Date(at + "Z");
+  if (/^[\p{L}\p{N}][\p{L}\p{M}\p{N}]{0,39}$/u.test(coin) &&
+      [...coin.toUpperCase().normalize("NFC")].length <= 40 && Object.hasOwn(intervals, interval) &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(at) && Number.isFinite(wallTime.getTime()) &&
+      wallTime.toISOString().slice(0, 19) === at && at >= "1970-01-01") {
+    $("coin").value = coin;
+    $("date").value = at.slice(0, 10);
+    $("time").value = at.slice(11);
+    $("interval").value = interval;
+    $("wirelog-home").hash = "signals";
+    $("wirelog-home").setAttribute("aria-label", "Back to listing signals");
+    $("search-form").requestSubmit();
+  } else {
+    showMessage("This chart link has an invalid ticker, time, or candle interval.", true);
+  }
+}

@@ -91,7 +91,7 @@ test("password gate protects candles and assets, accepts a secure cookie and exp
   await once(server, "listening");
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const api = `${base}/api/candles?coin=BTC&at=2026-11-09T13:30`;
-  const login = (password: string) => fetch(`${base}/login`, {
+  const login = (password: string, search = "") => fetch(`${base}/login${search}`, {
     method: "POST", body: new URLSearchParams({ password }), redirect: "manual",
   });
   try {
@@ -108,18 +108,23 @@ test("password gate protects candles and assets, accepts a secure cookie and exp
     assert.equal((await gate.json()).error, "Sign in to load candles.");
     assert.equal(requests, 0);
     for (const path of ["/healthz", "/style.css", "/login"]) assert.equal((await fetch(`${base}${path}`)).status, 200);
-    const form = await (await fetch(`${base}/login`)).text();
+    const search = "?coin=DNA&at=2026-11-08T23%3A00%3A17&interval=10s";
+    const linked = await fetch(base + "/" + search, { redirect: "manual" });
+    assert.equal(linked.headers.get("location"), "login" + search);
+    const form = await (await fetch(`${base}/login${search}`)).text();
     assert.match(form, /type="password"/);
+    assert.doesNotMatch(form.match(/<form[^>]*>/)![0], /action=/);
     assert.doesNotMatch(form, /synthetic-viewer-password|CANDLE_VIEWER_PASSWORD_HASH/);
     const incorrect = await login("wrong-synthetic-password");
     assert.equal(incorrect.status, 401);
     assert.equal(incorrect.headers.get("set-cookie"), null);
     assert.doesNotMatch(await incorrect.text(), /wrong-synthetic-password/);
-    const success = await login(testPassword);
+    const success = await login(testPassword, search);
     assert.equal(success.status, 303);
     const location = success.headers.get("location")!;
     for (const mount of ["/", "/candles/"]) {
       assert.equal(new URL(location, base + mount + "login").pathname, mount);
+      assert.equal(new URL(location, base + mount + "login").search, search);
     }
     const setCookie = success.headers.get("set-cookie")!;
     assert.match(setCookie, /; HttpOnly; SameSite=Strict; Max-Age=43200; Secure$/);

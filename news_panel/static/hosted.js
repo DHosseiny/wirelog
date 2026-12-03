@@ -2,7 +2,12 @@
 
 // Only the Pages build loads this adapter. Credentials live in this tab's memory.
 window.wirelogHosted = (() => {
-  let config, cachedRows, candleLookup;
+  let config, cachedRows;
+  const lookups = new Map();
+  const lookupTypes = {
+    candles: {name: "candle", field: "candles", result: "a chart", timeout: 600_000},
+    signals: {name: "signals", field: "rows", result: "a signals table", timeout: 3_900_000},
+  };
   const pending = new Map();
   const openStates = new Set(["queued", "fetching", "export_queued", "exporting"]);
   const numericId = id => /^[1-9]\d*$/.test(id);
@@ -57,7 +62,7 @@ window.wirelogHosted = (() => {
     }
   }
   function disconnect() {
-    cancelCandles();
+    for (const controller of lookups.values()) controller.abort();
     cachedRows = null; pending.clear();
     window.wirelogAccess?.disconnect();
   }
@@ -128,7 +133,7 @@ window.wirelogHosted = (() => {
     pending.set(id, {...spec, id, created: Date.now(), status: "queued", ready: 0});
     return {id};
   }
-  function cancelCandles() { candleLookup?.abort(); }
+  function cancelCandles() { lookups.get("candles")?.abort(); }
   function nextPoll(signal) {
     return new Promise((resolve, reject) => {
       signal.throwIfAborted();
@@ -137,37 +142,45 @@ window.wirelogHosted = (() => {
       signal.addEventListener("abort", cancel, {once: true});
     });
   }
-  async function candles(query, callerSignal) {
-    cancelCandles();
+  async function lookup(kind, spec, callerSignal) {
+    lookups.get(kind)?.abort();
     const controller = new AbortController();
-    candleLookup = controller;
+    lookups.set(kind, controller);
+    const type = lookupTypes[kind];
     const signal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
-    const timer = setTimeout(() => controller.abort(new Error("Timed out waiting for the GitHub candle lookup.")), 600_000);
+    const timer = setTimeout(() => controller.abort(new Error(`Timed out waiting for the GitHub ${type.name} lookup.`)), type.timeout);
     try {
       signal.throwIfAborted();
-      const spec = {coin: query.get("coin"), at: query.get("at"),
-        interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"};
-      const id = await dispatchRun("actions/workflows/candles.yml", spec, "GitHub accepted the candle lookup but returned no run ID.", signal);
+      const id = await dispatchRun(`actions/workflows/${kind}.yml`, spec, `GitHub accepted the ${type.name} lookup but returned no run ID.`, signal);
       for (;;) {
         const run = await (await github(`actions/runs/${id}`, {signal})).json();
         if (run.status === "completed") {
-          const file = await archive(`candles/${id}.json`, true, signal);
+          const file = await archive(`${kind}/${id}.json`, true, signal);
           const result = file && await file.json();
           if (typeof result?.error === "string") throw new Error(result.error);
-          if (run.conclusion !== "success") throw new Error(`The GitHub candle lookup ended with ${run.conclusion || "a failure"}.`);
-          if (!Array.isArray(result?.candles)) throw new Error("The candle lookup finished without a chart in the archive.");
+          if (run.conclusion !== "success") throw new Error(`The GitHub ${type.name} lookup ended with ${run.conclusion || "a failure"}.`);
+          if (!Array.isArray(result?.[type.field])) throw new Error(`The ${type.name} lookup finished without ${type.result} in the archive.`);
           return result;
         }
         await nextPoll(signal);
       }
     } finally {
       clearTimeout(timer);
-      if (candleLookup === controller) candleLookup = null;
+      if (lookups.get(kind) === controller) lookups.delete(kind);
     }
+  }
+  function candles(query, callerSignal) {
+    return lookup("candles", {coin: query.get("coin"), at: query.get("at"),
+      interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"}, callerSignal);
   }
   async function request(path, data) {
     credential();
     const url = new URL(path, location.origin);
+    if (url.pathname === "/api/signals" && data === undefined) {
+      const count = Number(url.searchParams.get("count") ?? 20);
+      if (!Number.isSafeInteger(count) || count < 1) throw new Error("Enter a positive whole number of signals.");
+      return lookup("signals", {count});
+    }
     if (url.pathname === "/api/jobs") {
       if (data !== undefined) return dispatch(data);
       return list(Number(url.searchParams.get("offset") || 0), Number(url.searchParams.get("limit") || 25));

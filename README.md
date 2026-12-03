@@ -2,6 +2,12 @@
 
 Wirelog collects the latest N posts or every post in a date range across the sources and publisher filters you choose. Both dates are included, using fixed UTC+03:30. When the end date is today, collection stops at the time you start the job. Each run keeps its history entry, nine-column web table, raw UTF-8 text file per source, and native Google Sheet. Results are ordered newest first. An empty date range produces a Google Sheet with the column headers.
 
+## Listing signals
+
+Open **Listing Signals**, enter a count (default **20**), and choose **Load signals**. Wirelog reads the newest matching posts from the [public Telegram feed](https://t.me/s/NewListingsFeed). It uses the Listing Trader bot’s headline rules for Binance spot, futures and Alpha 2.0, Coinbase spot and roadmap, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.
+
+Select any cell to open the existing candle viewer at the post’s publication second in UTC+03:30 with **10-second candles**. Return to Listing Signals to see the loaded table again. On GitHub Pages, each signal lookup runs in GitHub Actions and saves its result under `signals/` on the public archive branch.
+
 ## Candle viewer
 
 Open **Candle viewer** to chart price, volume and the 14-period Money Flow Index using fixed UTC+03:30. On GitHub Pages, sign in and choose **Load chart**. GitHub Actions saves the chart in the [public results branch](https://github.com/DHosseiny/wirelog/tree/archive/candles).

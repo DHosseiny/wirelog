@@ -17,7 +17,7 @@
   // Discard the previous website-password session when upgrading an existing tab.
   try { sessionStorage.removeItem("wirelog.unlock:" + scope.pathname); } catch { /* Storage is optional. */ }
   if (!embedded && entry === "candles/index.html") {
-    location.replace(new URL("./#candles", scope).href);
+    location.replace(new URL("./#candles" + location.search, scope).href);
     return;
   }
 

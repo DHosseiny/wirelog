@@ -33,7 +33,7 @@ export function createApp(
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/login" && (req.method === "GET" || req.method === "POST")) {
-        if (!auth) { redirect("./"); return; }
+        if (!auth) { redirect("./" + url.search); return; }
         if (req.method === "GET") { login(); return; }
         if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) {
           json(403, { error: "Submit the login form from this website." }); return;
@@ -50,7 +50,7 @@ export function createApp(
           throw error;
         }
         res.setHeader("Set-Cookie", auth.cookie());
-        redirect("./"); return;
+        redirect("./" + url.search); return;
       }
       if (req.method !== "GET") { res.setHeader("Allow", "GET"); json(405, { error: "Use GET for this endpoint." }); return; }
       if (url.pathname === "/healthz") { json(200, { status: "ok" }); return; }
@@ -59,7 +59,7 @@ export function createApp(
         else {
           // A relative redirect also stays inside a proxy's mount point.
           const depth = url.pathname.split("/").length - 2;
-          redirect(`${"../".repeat(depth)}login`);
+          redirect(`${"../".repeat(depth)}login${url.pathname === "/" ? url.search : ""}`);
         }
         return;
       }

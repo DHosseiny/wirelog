@@ -1,0 +1,142 @@
+from html import escape
+from types import SimpleNamespace
+
+import pytest
+import requests
+from fastapi.testclient import TestClient
+
+from news_panel import signals
+from news_panel.app import create_app
+
+
+@pytest.mark.parametrize("headline,ticker,exchange,action,market", [
+    ("$ORBIO added to Robinhood assets・", "ORBIO", "Robinhood", "Listing", None),
+    ("\n$AXIS live on Binance Alpha 2.0・\n$OTHER listed on Upbit spot", "AXIS", "Binance", "Listing", "Alpha"),
+    ("$哈基米, $PONS listed on Binance futures", "哈基米", "Binance", "Listing", "Futures"),
+    ("$A\u0301,\t$9A, $A\u0301 listed on Binance spot", "A\u0301", "Binance", "Listing", "Spot"),
+    ("$ONE listed on Coinbase spot ・", "ONE", "Coinbase", "Listing", "Spot"),
+    ("$AXIS, $PEARL added to Coinbase roadmap・", "AXIS", "Coinbase", "Listing (roadmap)", None),
+    ("$REZ listed on Upbit spot", "REZ", "Upbit", "Listing", "Spot"),
+    ("$PYUSD listed on Upbit spot (KRW)・", "PYUSD", "Upbit", "Listing", "Spot"),
+    ("\ufeff$REZ listed on Upbit spot\r\nLater update", "REZ", "Upbit", "Listing", "Spot"),
+    ("$PYUSD, $JPYC listed on Upbit spot (KRW, BTC,USDT)・", "PYUSD", "Upbit", "Listing", "Spot"),
+])
+def test_bot_headlines_and_first_ticker(headline, ticker, exchange, action, market):
+    assert signals.parse_signal(headline) == {
+        "exchange": exchange, "action": action, "market": market, "ticker": ticker,
+    }
+
+
+@pytest.mark.parametrize("headline", [
+    "$SANC listed on Upbit spot (USD)", "$CLEAR live on Binance alpha", "$INX listed on Coinbase International futures",
+    "$SANC listed on Upbit spot (BTC, EUR)", "$SANC listed on Upbit spot KRW", "$PREDICT listed on Binance pre-market・",
+    "$XDC live on Robinhood spot・", "$ONE listed on Bybit perps", "$ONE delisted on Binance spot",
+    "$ONE listed on Binance futures and alpha", "$ONE listed on Binance spot: tomorrow", "$ONE listed on binance spot",
+    "Token ($ONE) listed on Coinbase spot", "$ONE, TWO listed on Coinbase spot", "$ONE, $TW_O listed on Coinbase spot",
+    "$\u0301A listed on Binance futures", "$ONE! listed on Binance spot", "$ONE added to Coinbase roadmap・・",
+    "Other news\n$ONE listed on Coinbase spot", "\x1f$ONE listed on Binance spot",
+])
+def test_unsupported_or_malformed_headlines(headline):
+    assert signals.parse_signal(headline) is None
+
+
+def message(message_id, body, timestamp="2026-11-13T04:46:42+00:00"):
+    return (f'<div class="tgme_widget_message" data-post="NewListingsFeed/{message_id}">'
+            f'<div class="tgme_widget_message_text">{body}</div><span>100 views</span>edited '
+            f'<a class="tgme_widget_message_date"><time datetime="{escape(timestamp)}">04:46</time></a></div>')
+
+
+def page(*messages, before=None):
+    more = "" if before is None else f'<a class="tme_messages_more" data-before="{before}"></a>'
+    return f'<section class="tgme_channel_history">{more}{"".join(messages)}</section>'
+
+
+def telegram(monkeypatch, pages):
+    cursors = []
+
+    def get(self, url, params):
+        assert url == "https://t.me/s/NewListingsFeed"
+        cursor = params.get("before")
+        cursors.append(cursor)
+        result = pages[cursor]
+        if isinstance(result, Exception):
+            raise result
+        return SimpleNamespace(content=result.encode("utf-8"))
+
+    monkeypatch.setattr(signals.HTTP, "get", get)
+    return cursors
+
+
+def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
+    multi = message(42, "<a><b>$A</b>, <b>$B</b> listed on <b>Upbit</b> spot (KRW)</a><a>・</a><br>$B more",
+                    "2026-11-13T08:16:42+03:30")
+    cursors = telegram(monkeypatch, {
+        None: page(message(40, "Service"), message(41, "$SKIP listed on Bithumb spot"), multi, multi, before=40),
+        40: page(message(37, "$OLD added to Robinhood assets"), message(38, "$NEW listed on Binance spot"),
+                 multi, before=37),
+    })
+    rows = signals.collect_signals(2)["rows"]
+    assert cursors == [None, 40]
+    assert [row["id"] for row in rows] == [42, 38]
+    assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
+                       "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "exchange": "Upbit",
+                       "action": "Listing", "market": "Spot"}
+
+
+def test_exhaustion_and_no_match_pages(monkeypatch):
+    cursors = telegram(monkeypatch, {
+        None: page(message(8, "$MISS listed on Bithumb spot"), before=8),
+        8: page(message(2, "$HIT added to Coinbase roadmap"), message(3, "$MISS listed on Bybit spot")),
+    })
+    assert [row["id"] for row in signals.collect_signals(20)["rows"]] == [2]
+    assert cursors == [None, 8]
+
+
+def test_empty_history(monkeypatch):
+    telegram(monkeypatch, {None: page('<div class="tme_no_messages_found">No posts found</div>')})
+    assert signals.collect_signals(1) == {"rows": []}
+
+
+def test_telegram_rate_limit(monkeypatch):
+    response = requests.Response()
+    response.status_code = 429
+    telegram(monkeypatch, {None: requests.HTTPError(response=response)})
+    with pytest.raises(signals.SignalFeedError, match="rate limiting"):
+        signals.collect_signals(3)
+
+
+@pytest.mark.parametrize("pages,error", [
+    ({None: "<p>Channel unavailable</p>"}, "history"),
+    ({None: page()}, "unrecognized"),
+    ({None: page(message(5, "$ONE listed on Binance spot", "yesterday"))}, "timestamp"),
+    ({None: page(message(5, "Non-signal"), before="oops")}, "cursor"),
+    ({None: page(message(8, "skip"), before=8), 8: page(message(7, "skip"), before=8)}, "advancing"),
+    ({None: requests.Timeout()}, "timed out"),
+])
+def test_bad_upstream_is_reported(monkeypatch, pages, error):
+    telegram(monkeypatch, pages)
+    with pytest.raises(signals.SignalFeedError, match=error):
+        signals.collect_signals(3)
+
+
+def test_api_default_count_validation_and_upstream_error(tmp_path, monkeypatch):
+    counts = []
+
+    def collect(count):
+        counts.append(count)
+        if count == 7:
+            raise signals.SignalFeedError("Telegram is rate limiting requests. Try again later.")
+        return {"rows": []}
+
+    monkeypatch.setattr("news_panel.app.collect_signals", collect)
+    client = TestClient(create_app(tmp_path), base_url="http://127.0.0.1")
+    try:
+        assert client.get("/api/signals").json() == {"rows": []}
+        assert client.get("/api/signals?count=1234").status_code == 200
+        for invalid in ("0", "-1", "1.5", "word"):
+            assert client.get("/api/signals", params={"count": invalid}).status_code == 422
+        failure = client.get("/api/signals?count=7")
+        assert failure.status_code == 502 and "rate limiting" in failure.json()["detail"]
+        assert counts == [20, 1234, 7]
+    finally:
+        client.close()

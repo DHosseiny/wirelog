@@ -35,6 +35,7 @@ test("the locked adapter rejects both reads and writes before a fetch", async ()
   await assert.rejects(app.initialize(), /Connect GitHub/);
   await assert.rejects(app.request("/api/jobs"), /Connect GitHub/);
   await assert.rejects(app.request("/api/jobs", {target: 10}), /Connect GitHub/);
+  await assert.rejects(app.request("/api/signals?count=1"), /Connect GitHub/);
 });
 
 test("authenticated dispatch uses the actual run ID and preserves the date-range selection", async () => {

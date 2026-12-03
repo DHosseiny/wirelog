@@ -14,6 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .candle_viewer import CandleViewer
 from .google_sheets import GoogleSheets
+from .signals import SignalFeedError, collect_signals
 from .sources import bitget, blockbeats, odaily, tree
 from .sources.base import CHANNELS, DISPLAY_ZONE, HEADERS
 from .store import Store
@@ -113,6 +114,13 @@ def create_app(root=None, sheets=None, adapters=None):
         return {"sources": [{"id": c, "name": CHANNELS[c], "defaults": DEFAULTS[c],
                     "filters": [{"id": k, "label": v} for k, v in a.FILTERS]}
                 for c, a in ADAPTERS.items()], "headers": HEADERS, "google": sheets.status(), "date_range": True}
+
+    @app.get("/api/signals")
+    def signals(count: int = Query(20, ge=1)):
+        try:
+            return collect_signals(count)
+        except SignalFeedError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
     @app.post("/api/jobs", status_code=202)
     def start(spec: JobInput):

@@ -36,7 +36,11 @@ test("coin input accepts tickers and USDT pairs without altering multiplier pref
   for (const input of ["btc", " BTC ", "BTCUSDT", "BTC/USDT", "btc_usdt", "$BTC"]) assert.equal(normalizeCoin(input), "BTC");
   assert.equal(normalizeCoin("1000SATS"), "1000SATS");
   assert.equal(normalizeCoin("币安人生"), "币安人生");
-  for (const input of ["", "USDT", "BTC?symbol=ETH", "<script>"]) assert.throws(() => normalizeCoin(input));
+  assert.equal(normalizeCoin("$A\u0301भारत/USDT"), "Áभारत");
+  assert.equal(normalizeCoin("𐐀".repeat(40)), "𐐀".repeat(40));
+  for (const input of ["", "USDT", "BTC?symbol=ETH", "<script>", "\u0345ABC", "A".repeat(41), "ß".repeat(21)]) {
+    assert.throws(() => normalizeCoin(input));
+  }
 });
 
 test("resolve native bundled futures, exact symbols, aliases and absent historical symbols", () => {

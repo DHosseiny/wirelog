@@ -70,5 +70,5 @@ export function loginPage(error = ""): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Sign in · Wirelog candle viewer</title><link rel="stylesheet" href="./style.css"></head>
 <body><main class="shell login-shell"><section class="intro"><p class="eyebrow">WIRELOG CANDLE VIEWER</p><h1>Enter your password.</h1><p class="subtitle">Sign in to explore the candle history.</p></section>
-<form class="login-panel" action="./login" method="post"><div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" autofocus required></div>${error ? `<p class="message error" role="alert">${error}</p>` : ""}<button id="load-button" type="submit">Sign in</button></form></main></body></html>`;
+<form class="login-panel" method="post"><div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" autofocus required></div>${error ? `<p class="message error" role="alert">${error}</p>` : ""}<button id="load-button" type="submit">Sign in</button></form></main></body></html>`;
 }

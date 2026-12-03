@@ -96,9 +96,11 @@ function requiredString(value: unknown, context: string): string {
 }
 
 export function normalizeCoin(value: string): string {
-  let coin = value.trim().toUpperCase().replace(/^\$/, "");
-  coin = coin.replace(/[\/_-]?USDT$/, "");
-  if (!/^[\p{L}\p{N}]{1,40}$/u.test(coin)) throw new AppError("Enter a coin ticker, such as BTC or BABYDOGE.", 400);
+  const ticker = value.trim().replace(/^\$/, "").replace(/[\/_-]?USDT$/i, "").normalize("NFC");
+  const coin = ticker.toUpperCase().normalize("NFC");
+  if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N}]{0,39}$/u.test(ticker) || [...coin].length > 40) {
+    throw new AppError("Enter a coin ticker of up to 40 characters, such as BTC or BABYDOGE.", 400);
+  }
   return coin;
 }
 

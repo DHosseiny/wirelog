@@ -26,7 +26,7 @@
       </section>
 
       <form id="search-form" class="search-panel">
-        <div class="field coin-field"><label for="coin">Coin</label><div class="input-wrap"><input id="coin" name="coin" placeholder="BTC" value="BTC" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="48" required><span class="input-suffix">/ USDT</span></div></div>
+        <div class="field coin-field"><label for="coin">Coin</label><div class="input-wrap"><input id="coin" name="coin" placeholder="BTC" value="BTC" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="86" required><span class="input-suffix">/ USDT</span></div></div>
         <div class="field"><label for="date">Date <span class="label-note">Gregorian</span></label><input id="date" name="date" type="date" value="{{localDate}}" min="1970-01-01" required></div>
         <div class="field"><label for="time">Time <span class="label-note">UTC+03:30</span></label><input id="time" name="time" type="time" value="{{localTime}}" step="1" required></div>
         <div class="field interval-field"><label for="interval">Candle interval</label><select id="interval" name="interval"><option value="1s">1 second</option><option value="10s">10 seconds</option><option value="1m" selected>1 minute</option><option value="5m">5 minutes</option><option value="15m">15 minutes</option><option value="1h">1 hour</option></select></div>

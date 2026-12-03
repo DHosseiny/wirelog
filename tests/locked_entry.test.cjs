@@ -12,14 +12,14 @@ const build = "ab".repeat(16);
 
 // Model just the gate shell. The browser smoke test also exercises a real
 // service worker, independent tabs, and the embedded candle viewer.
-async function tab(fetch, entry = "index.html", parentWindow) {
+async function tab(fetch, entry = "index.html", parentWindow, search = "") {
   const events = {}, workerEvents = {}, formEvents = {};
   const button = {disabled: true}, field = {value: ""}, error = {hidden: true};
   const form = {
     querySelector: () => button,
     addEventListener(name, fn) { formEvents[name] = fn; },
   };
-  const location = new URL(home + (entry === "index.html" ? "#job/123" : "candles/"));
+  const location = new URL(home + (entry === "index.html" ? "#job/123" : "candles/" + search));
   let reloaded = 0, replaced = "";
   location.reload = () => { reloaded++; };
   location.replace = url => { replaced = url; };
@@ -114,6 +114,9 @@ test("direct candles returns to the main tab and an unrelated embedding cannot p
   const neverFetch = () => { throw new Error("An unauthenticated navigation tried to fetch an asset."); };
   const direct = await tab(neverFetch, "candles/index.html");
   assert.equal(direct.replaced, home + "#candles");
+  const query = "?coin=DNA&at=2026-11-08T23%3A00%3A17&interval=10s";
+  const linked = await tab(neverFetch, "candles/index.html", undefined, query);
+  assert.equal(linked.replaced, home + "#candles" + query);
   const unrelated = await tab(neverFetch, "candles/index.html", {location: new URL("https://elsewhere.example/")});
   assert.equal(unrelated.form.hidden, true);
   assert.match(unrelated.error.textContent, /its own tab/);

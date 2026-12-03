@@ -12,6 +12,7 @@ class Element {
   hidden = false;
   inert = false;
   href = "";
+  hash = "";
   submit?: (event: { preventDefault(): void }) => Promise<void>;
   children: Element[] = [];
   classList = { toggle() {} };
@@ -22,9 +23,10 @@ class Element {
   addEventListener(event: string, handler: Element["submit"]) {
     if (event === "submit") this.submit = handler;
   }
+  requestSubmit() { void this.submit?.({ preventDefault() {} }); }
 }
 
-function loadUi() {
+function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknown>) {
   const elements = new Map<string, Element>();
   const element = (id: string) => {
     if (!elements.has(id)) elements.set(id, new Element());
@@ -39,7 +41,8 @@ function loadUi() {
   let tickLabel: (time: number) => string;
   const context = createContext({
     URLSearchParams, AbortSignal, performance, setInterval, clearInterval,
-    document: { getElementById: element, createElement: () => new Element() },
+    document: { location: { search }, getElementById: element, createElement: () => new Element() },
+    wirelogCandleLookup: lookup,
     createChart: (_element: Element, options: { timeScale: { tickMarkFormatter: typeof tickLabel } }) => {
       tickLabel = options.timeScale.tickMarkFormatter;
       return {
@@ -73,6 +76,33 @@ function loadUi() {
   return { context, element, quote, plotted: () => plotted, volumes: () => volumes, mfiLines, hover: (time?: number) => crosshairMove({ time }),
     tick: (time: number) => tickLabel(time), secondsVisible: () => secondsVisible, markers: () => markers };
 }
+
+test("signal links fill the form and load the ticker at the exact second once", async () => {
+  const requests: URLSearchParams[] = [];
+  const lookup = async (query: URLSearchParams) => { requests.push(query); throw new Error("Missing history"); };
+  const ui = loadUi("?coin=1000CAT&at=2026-11-10T00%3A01%3A07&interval=10s", lookup);
+  assert.equal(ui.element("date").value, "2026-11-10");
+  assert.equal(ui.element("time").value, "00:01:07");
+  assert.equal(ui.element("interval").value, "10s");
+  assert.equal(ui.element("wirelog-home").hash, "signals");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]!.get("coin"), "1000CAT");
+  assert.equal(requests[0]!.get("at"), "2026-11-10T00:01:07");
+  assert.equal(requests[0]!.get("interval"), "10s");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.element("message").textContent, /Missing history/);
+  loadUi("", lookup);
+  const invalid = loadUi("?coin=BTC&at=2026-02-31T12:00:00&interval=10s", lookup);
+  assert.match(invalid.element("message").textContent, /invalid/);
+  assert.equal(requests.length, 1);
+  const query = new URLSearchParams({ coin: "A\u0301भारत", at: "2026-11-10T00:01:07", interval: "10s" });
+  const unicode = loadUi("?" + query, lookup);
+  assert.equal(unicode.element("coin").value, "Áभारत");
+  assert.equal(requests[1]!.get("coin"), "Áभारत");
+  query.set("coin", "\u0345ABC");
+  assert.match(loadUi("?" + query, lookup).element("message").textContent, /invalid/);
+  assert.equal(requests.length, 2);
+});
 
 test("viewer shows signed open-to-close changes for gains, losses, flat and tiny prices", () => {
   const { context } = loadUi();

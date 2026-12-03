@@ -13,7 +13,7 @@ async function connected(mock, timer = fastPoll) {
   let token = "ephemeral-test-value";
   const context = {
     window: {wirelogAccess: {credential: () => token, disconnect: () => { token = ""; }}},
-    AbortController, AbortSignal, setTimeout: timer, clearTimeout,
+    URL, location: {origin: "https://owner.github.io"}, AbortController, AbortSignal, setTimeout: timer, clearTimeout,
     fetch: async (url, options) => {
       if (url === "./wirelog.json") return Response.json(config);
       assert.equal(new URL(url).origin, "https://api.github.com");
@@ -85,6 +85,43 @@ test("caller, navigation, disconnect and queue timeout cancel pending lookups", 
     await assert.rejects(result, action === "timeout" ? /Timed out/ : {name: "AbortError"});
     assert.equal(polls, 1);
   }
+});
+
+test("the signals tab requests the entered count and reads that run's rows from its own archive", async () => {
+  const rows = [{ticker: "XYZ", exchange: "Upbit"}];
+  let polls = 0;
+  const app = await connected((path, options) => {
+    if (path.endsWith("signals.yml/dispatches")) {
+      assert.deepEqual(JSON.parse(options.body), {ref: "main", inputs: {request: '{"count":37}'}});
+      return Response.json({workflow_run_id: 902});
+    }
+    if (path.endsWith("actions/runs/902")) {
+      polls++;
+      return Response.json(polls === 1 ? {status: "queued"} : {status: "completed", conclusion: "success"});
+    }
+    assert.equal(path, "/repos/owner/wirelog/contents/signals/902.json");
+    return Response.json({rows});
+  });
+  const lookup = app.request("/api/signals?count=37");
+  app.cancelCandles();
+  assert.deepEqual(await lookup, {rows});
+  assert.equal(polls, 2);
+});
+
+test("signals lookup rejects invalid counts before dispatch and surfaces archived feed errors", async () => {
+  const app = await connected((path, options) => {
+    if (path.endsWith("signals.yml/dispatches")) {
+      assert.deepEqual(JSON.parse(options.body), {ref: "main", inputs: {request: '{"count":20}'}});
+      return Response.json({workflow_run_id: 902});
+    }
+    if (path.endsWith("actions/runs/902")) return Response.json({status: "completed", conclusion: "success"});
+    assert.equal(path, "/repos/owner/wirelog/contents/signals/902.json");
+    return Response.json({error: "Telegram is unavailable."});
+  });
+  for (const invalid of ["0", "-2", "1.5", "nan"]) {
+    await assert.rejects(app.request(`/api/signals?count=${invalid}`), /positive whole number/);
+  }
+  await assert.rejects(app.request("/api/signals"), /Telegram is unavailable/);
 });
 
 test("the gate opens the candle route directly and disconnect relocks the panel", async () => {

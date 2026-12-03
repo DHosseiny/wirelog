@@ -37,3 +37,18 @@ test("retries a conflicting chart update with the current archive blob", async (
   });
   assert.deepEqual(revisions, ["original", "changed"]);
 });
+
+test("writes signals to their own archive and rejects unexpected collection names", async () => {
+  const {publish} = await import("../candle-viewer/publish-candles.mjs");
+  const request = {...settings, collection: "signals"};
+  const content = Buffer.from('{"rows":[]}');
+  await publish(content, request, async (url, options) => {
+    assert.equal(url, file.replace("/candles/", "/signals/") + (options.method ? "" : "?ref=archive"));
+    if (!options.method) return new Response(null, {status: 404});
+    assert.deepEqual(JSON.parse(options.body), {
+      message: "Save Wirelog signals 123", branch: "archive", content: content.toString("base64"),
+    });
+    return new Response(null, {status: 201});
+  });
+  await assert.rejects(publish(content, {...request, collection: "jobs"}, assert.fail), /Invalid lookup archive/);
+});

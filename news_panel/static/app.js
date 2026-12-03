@@ -80,8 +80,9 @@ function sheetStatus(google) {
 function route() {
   const [path, qs = ""] = location.hash.slice(1).split("?");
   const [section, id] = (path || "new").split("/");
-  const offset = Number(new URLSearchParams(qs).get("offset") || 0);
-  return {section, id, offset: Number.isSafeInteger(offset) && offset > 0 ? offset : 0};
+  const params = new URLSearchParams(qs);
+  const offset = Number(params.get("offset") || 0);
+  return {section, id, params, offset: Number.isSafeInteger(offset) && offset > 0 ? offset : 0};
 }
 function stamp(status) {
   return `<span class="status ${esc(status)}">${esc(statusNames[status] || status)}</span>`;
@@ -194,6 +195,93 @@ function historyPage(version) {
     `<section class="panel"><div class="panel-head"><h2>All jobs</h2><span class="counter" id="history-count"></span></div><div id="jobs-table" class="history-list"><p class="loading">Loading jobs…</p></div></section>`;
   loadHistory(version);
 }
+
+const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market"];
+const signals = {count: "20", result: null, loading: false, error: ""};
+// The local chart is a separate document. Keep the table in this browser tab for the trip back.
+const signalCacheKey = "wirelog.listingSignals";
+if (!hosted) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(signalCacheKey));
+    if (Number.isSafeInteger(saved?.requested) && saved.requested > 0 && Array.isArray(saved.rows)) {
+      signals.result = saved;
+      signals.count = String(saved.requested);
+    }
+  } catch { /* Storage is optional. */ }
+}
+
+function signalRow(row) {
+  const at = postTimestamp(row.timestamp).slice(0, 19);
+  const params = new URLSearchParams({coin: row.ticker, at, interval: "10s"});
+  const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
+  const cells = [row.text, at.replace("T", " "), row.exchange, row.ticker, row.action, row.market || "—"];
+  return "<tr>" + cells.map((value, i) => {
+    const access = i === 3 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1"';
+    return `<td><a href="${href}" ${access}>${esc(value)}</a></td>`;
+  }).join("") + "</tr>";
+}
+
+function signalTable(rows) {
+  if (!rows.length) return "";
+  return `<div class="table-wrap results-scroll panel" role="region" aria-label="Listing signals" tabindex="0">
+    <table class="signals-table"><thead><tr>${signalHeaders.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
+    <tbody>${rows.map(signalRow).join("")}</tbody></table></div>`;
+}
+
+function updateSignalStatus() {
+  const button = byId("load-signals");
+  button.disabled = signals.loading;
+  button.textContent = signals.loading ? "Loading…" : signals.error ? "Retry" : "Load signals";
+  byId("signal-count").disabled = signals.loading;
+  const status = byId("signals-status");
+  status.classList.toggle("error-box", Boolean(signals.error));
+  if (signals.error) status.textContent = signals.error;
+  else if (signals.loading) status.textContent = hosted ? "Collecting signals through GitHub Actions…" : "Collecting signals from Telegram…";
+  else if (signals.result) {
+    const {rows, requested} = signals.result;
+    status.textContent = rows.length < requested
+      ? `Found ${number(rows.length)} of ${number(requested)} requested signals. Reached the start of the available history.`
+      : `${number(rows.length)} ${rows.length === 1 ? "signal" : "signals"} · Newest first`;
+  } else status.textContent = "";
+}
+
+function signalsPage() {
+  main.innerHTML = title("Listing Signals", "View matching posts from @NewListingsFeed. Select a row to open its 10-second chart.") +
+    `<form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
+    <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
+    <button class="primary" id="load-signals" type="submit">Load signals</button></form>
+    <p id="signals-status" class="caption" role="status"></p><div id="signals-results">${signals.result ? signalTable(signals.result.rows) : ""}</div>`;
+  updateSignalStatus();
+}
+
+async function loadSignals() {
+  if (signals.loading) return;
+  const count = Number(byId("signal-count").value);
+  if (!Number.isSafeInteger(count) || count < 1) {
+    signals.error = "Enter a positive whole number.";
+    updateSignalStatus();
+    return;
+  }
+  signals.count = String(count);
+  signals.error = "";
+  signals.loading = true;
+  updateSignalStatus();
+  try {
+    const {rows} = await request(`/api/signals?count=${count}`);
+    signals.result = {requested: count, rows};
+    if (!hosted) {
+      try { sessionStorage.setItem(signalCacheKey, JSON.stringify(signals.result)); }
+      catch { /* The in-memory table remains available if storage is full. */ }
+    }
+    if (byId("signals-results")) byId("signals-results").innerHTML = signalTable(rows);
+  } catch (error) {
+    signals.error = message(error);
+  } finally {
+    signals.loading = false;
+    if (byId("load-signals")) updateSignalStatus();
+  }
+}
+
 function external(value) {
   if (!value) return null;
   try {
@@ -350,14 +438,20 @@ async function navigate() {
     headerNav(section);
     document.body.classList.toggle("show-candles", Boolean(hosted && section === "candles"));
     if (section === "history") historyPage(version);
+    else if (section === "signals") signalsPage();
     else if (section === "google") await googlePage(version);
     else if (hosted && section === "candles") {
-      main.innerHTML = '<iframe class="candle-viewer" title="Candle viewer" src="./candles/"></iframe>';
+      const chart = new URLSearchParams();
+      for (const key of ["coin", "at", "interval"]) {
+        if (state.route.params.has(key)) chart.set(key, state.route.params.get(key));
+      }
+      const src = chart.size ? `./candles/?${chart}` : "./candles/";
+      main.innerHTML = `<iframe class="candle-viewer" title="Candle viewer" src="${esc(src)}"></iframe>`;
     }
     else if (section === "job") await detail(version);
     else newJob(version);
     if (version !== state.version) return;
-    const names = {new: "New job", history: "Job history", job: "Job detail", candles: "Candle viewer", google: hosted ? "GitHub access" : "Google Sheets"};
+    const names = {new: "New job", history: "Job history", job: "Job detail", signals: "Listing Signals", candles: "Candle viewer", google: hosted ? "GitHub access" : "Google Sheets"};
     document.title = `${names[section] || "New job"} · Wirelog`;
   } catch (error) {
     if (version === state.version) { failure(main, error); poll(version, navigate, 5000); }
@@ -415,6 +509,7 @@ document.addEventListener("change", event => {
 document.addEventListener("input", event => {
   const input = event.target;
   if (input.id === "target") state.target = input.value;
+  if (input.id === "signal-count") signals.count = input.value;
   if (input.id === "start-date") {
     state.start_date = input.value;
     byId("end-date").min = input.value;
@@ -422,6 +517,11 @@ document.addEventListener("input", event => {
   if (input.id === "end-date") state.end_date = input.value;
 });
 document.addEventListener("submit", async event => {
+  if (event.target.id === "signals-form") {
+    event.preventDefault();
+    await loadSignals();
+    return;
+  }
   if (event.target.id !== "job-form") return;
   event.preventDefault();
   if (state.busy || !state.enabled.size) return;
