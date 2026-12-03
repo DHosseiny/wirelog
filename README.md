@@ -10,7 +10,9 @@ For local use, install Node.js 24, then run `npm ci` and `npm run build` in `can
 
 ## Run locally
 
-The [hosted Wirelog panel](https://dhosseiny.github.io/wirelog/) runs report builds on a standard GitHub-hosted runner. Open **GitHub access** in the panel to connect a fine-grained token for the public project and its private archive. Select **Actions: Read and write** and **Contents: Read-only** on those two repositories. The panel holds the token in memory for the current tab.
+Enter the website password to open the [hosted Wirelog panel](https://dhosseiny.github.io/wirelog/) or candle viewer. Then open **GitHub access** to connect a fine-grained token for starting reports and viewing private results. Select **Actions: Read and write** and **Contents: Read-only** on the project and archive repositories. The panel holds the GitHub token in memory for the current tab.
+
+GitHub Pages serves the sign-in form and an encrypted copy of each build. The password service verifies the password before releasing that build's key. Its runtime secrets are `WIRELOG_PASSWORD` and `WIRELOG_GATE_KEY`. The Pages workflow uses the same random 32-byte base64url key as an Actions secret and reads the service origin from the repository variable `WIRELOG_GATE_ORIGIN`. When changing access, rotate the password and key on the service, update the key on GitHub, and republish Pages to invalidate previous build access for the new version.
 
 Use **New job** to choose publishers, filters, and a count or date range. **Job history** shows progress, failure reasons, saved rows, Google Sheets, and the raw publisher files. The archive is private and persists independently of workflow logs. Only the repository owner can start report builds. Closing the panel leaves a submitted report running.
 

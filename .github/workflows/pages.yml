@@ -31,11 +31,16 @@ jobs:
       - run: npm ci && npm test
         working-directory: candle-viewer
       - run: python -m pytest -q -m "not live"
-      - run: node --test tests/*.test.cjs
+      - run: node --test tests/*.test.cjs hosting/password-gate/worker/index.test.mjs
       - run: python -m news_panel.build_pages dist
+      - name: Protect the published site
+        env:
+          WIRELOG_GATE_KEY: ${{ secrets.WIRELOG_GATE_KEY }}
+          WIRELOG_GATE_ORIGIN: ${{ vars.WIRELOG_GATE_ORIGIN }}
+        run: python -m news_panel.lock_pages dist locked-dist
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: dist
+          path: locked-dist
 
   deploy:
     needs: build

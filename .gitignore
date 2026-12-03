@@ -5,6 +5,7 @@ __pycache__/
 .env
 news_panel/static/panel-move.json
 dist/
+locked-dist/
 google-token.json
 google-client.json
 *.sqlite3*
