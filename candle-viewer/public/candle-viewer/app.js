@@ -408,3 +408,4 @@ $("search-form").addEventListener("submit", async event => {
     $("chart").setAttribute("aria-busy", "false");
   }
 });
+$("load-button").disabled = false;
