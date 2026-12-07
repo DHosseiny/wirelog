@@ -10,7 +10,7 @@ const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timest
   ticker: "甲", exchange: "Upbit", action: "Listing", market: "Spot"};
 
 async function openPanel(isHosted, storage, request) {
-  const handlers = {}, main = {}, fields = new Map();
+  const handlers = {}, main = {}, fields = new Map(), copied = [];
   const location = {hash: "#signals"};
   const document = {
     querySelector: () => main, querySelectorAll: () => [],
@@ -21,21 +21,23 @@ async function openPanel(isHosted, storage, request) {
     },
     body: {classList: {toggle() {}}},
   };
-  const window = {addEventListener() {}};
+  const window = {addEventListener() {}, getSelection: () => ({isCollapsed: true})};
   if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request};
-  const context = vm.createContext({document, window, location, URLSearchParams, clearTimeout,
+  const context = vm.createContext({document, window, location, URLSearchParams, clearTimeout, setTimeout: () => 0,
+    navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
     sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val)},
     fetch: async path => Response.json(path === "/api/config" ? config :
       path === "/static/odaily-filters.json" ? null : await request(path)),
   });
   vm.runInContext(script, context);
   await new Promise(resolve => setImmediate(resolve));
-  return {main, document, location, navigate: () => vm.runInContext("navigate()", context),
+  return {main, document, location, copied, navigate: () => vm.runInContext("navigate()", context),
+    click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
 }
 
 for (const isHosted of [false, true]) {
-  test(`${isHosted ? "hosted" : "local"} signals keep the count and link every cell to the same exact-second chart`, async () => {
+  test(`${isHosted ? "hosted" : "local"} signals copy each field and keep the count when returning from the chart`, async () => {
     const storage = new Map();
     let requests = 0;
     const request = async path => {
@@ -53,12 +55,25 @@ for (const isHosted of [false, true]) {
     await panel.submit();
     assert.match(field("signals-status").textContent, /Found 1 of 3/);
     const table = field("signals-results").innerHTML;
-    assert.match(table, /\$甲, \$B listed on Upbit spot・\n&lt;details&gt;/);
-    assert.match(table, /2026-12-03 00:45:07/);
-    const links = [...table.matchAll(/<td><a href="([^"]+)" ([^>]+)>/g)];
+    const cells = [...table.matchAll(/<td>(.*?)<\/td>/gs)].map(match => match[1]);
+    const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));
     assert.equal(links.length, 6);
-    assert.equal(new Set(links.map(cell => cell[1])).size, 1);
-    assert.match(links[3][2], /aria-label="Open 10-second chart/);
+    assert.ok(links.every(Boolean), "Every cell has a separate chart link for its empty space");
+    assert.equal(new Set(links.map(link => link[1])).size, 1);
+    assert.match(links[3][0], /aria-label="Open 10-second chart/);
+    assert.match(cells[0], /&lt;details&gt;/);
+    for (const cell of cells) {
+      const span = cell.match(/<span\b([^>]*)>(.*?)<\/span>/s);
+      assert.ok(span, "Each displayed field has a copy control");
+      assert.match(span[1], /class="signal-copy"/);
+      assert.match(span[1], /role="button"/);
+      assert.match(span[1], /tabindex="0"/);
+      const control = {textContent: span[2].replaceAll("&lt;", "<").replaceAll("&gt;", ">"),
+        closest: selector => selector === ".signal-copy" ? control : null};
+      await panel.click(control);
+    }
+    assert.deepEqual(panel.copied, [row.text, "2026-12-03 00:45:07", row.exchange, row.ticker, row.action, row.market]);
+    assert.equal(panel.location.hash, "#signals");
     const target = links[0][1].replaceAll("&amp;", "&");
     const [path, params] = target.split("?");
     assert.equal(path, isHosted ? "#candles" : "./candles/");

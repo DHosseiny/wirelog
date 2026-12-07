@@ -216,8 +216,8 @@ function signalRow(row) {
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
   const cells = [row.text, at.replace("T", " "), row.exchange, row.ticker, row.action, row.market || "—"];
   return "<tr>" + cells.map((value, i) => {
-    const access = i === 3 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1"';
-    return `<td><a href="${href}" ${access}>${esc(value)}</a></td>`;
+    const access = i === 3 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
+    return `<td><a href="${href}" ${access}></a><span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span></td>`;
   }).join("") + "</tr>";
 }
 
@@ -246,7 +246,7 @@ function updateSignalStatus() {
 }
 
 function signalsPage() {
-  main.innerHTML = title("Listing Signals", "View matching posts from @NewListingsFeed. Select a row to open its 10-second chart.") +
+  main.innerHTML = title("Listing Signals", "Posts from @NewListingsFeed. Click text to copy it. Click empty space in a row to open its 10-second chart.") +
     `<form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
@@ -548,7 +548,24 @@ document.addEventListener("submit", async event => {
   } catch (error) { if (version === state.version) failure(byId("job-error"), error); }
   finally { state.busy = false; if (byId("start-job")) byId("start-job").disabled = !state.enabled.size; }
 });
+document.addEventListener("keydown", event => {
+  if ((event.key === "Enter" || event.key === " ") && event.target.matches(".signal-copy")) {
+    event.preventDefault();
+    if (!event.repeat) event.target.click();
+  }
+});
 document.addEventListener("click", async event => {
+  const copy = event.target.closest(".signal-copy");
+  if (copy) {
+    if (event.detail > 0 && window.getSelection()?.isCollapsed === false) return;
+    try {
+      await navigator.clipboard.writeText(copy.textContent);
+      announce("Copied.");
+    } catch {
+      announce("Copy failed. Select the text and copy it manually.");
+    }
+    return;
+  }
   const button = event.target.closest("button");
   if (!button) return;
   if (hosted && button.dataset.raw) {

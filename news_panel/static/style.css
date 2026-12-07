@@ -174,8 +174,8 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .signals-table td:first-child { width: 38%; white-space: pre-wrap; overflow-wrap: anywhere; }
 .signals-table td:nth-child(2) { white-space: nowrap; font: 13px var(--mono); }
 .signals-table td:nth-child(4) { font: 600 14px var(--mono); color: var(--green); }
-.signals-table a { text-decoration: none; }
-.signals-table a::after { content: ""; position: absolute; inset: 0; }
+.signals-table td > a { position: absolute; inset: 0; outline-offset: -3px; }
+.signal-copy { position: relative; cursor: copy; }
 .signals-table tr:hover td, .signals-table tr:focus-within td { background: var(--soft); }
 .google-steps { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 20px; }
 .google-step { padding: 24px; } .google-step h2 { margin-bottom: 10px; } .google-step p { margin-bottom: 18px; }
