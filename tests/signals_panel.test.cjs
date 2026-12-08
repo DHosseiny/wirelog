@@ -13,20 +13,35 @@ const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timest
   announcement_url: "https://upbit.com/service_center/notice?id=1234",
   newlistings_url: "https://newlistings.pro/listings/upbit/one-F7Qr29"};
 
-async function openPanel(isHosted, storage, request, mountChart) {
-  const handlers = {}, main = {}, fields = new Map(), copied = [];
+async function openPanel(isHosted, storage, request, mountChart = () => {}) {
+  const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [];
   const location = {hash: "#signals"};
   const document = {
     querySelector: () => main, querySelectorAll: () => [],
     addEventListener(type, fn) { handlers[type] = fn; },
     getElementById(id) {
-      if (!fields.has(id)) fields.set(id, {id, dataset: {}, classList: {toggle() {}}, parentElement: {}});
+      if (!fields.has(id)) {
+        const element = {id, dataset: {}, classList: {toggle() {}}, parentElement: {}};
+        if (id.startsWith("signal-chart-")) {
+          const container = {dataset: {}, replaceChildren() {}};
+          Object.assign(element, {hidden: true, querySelector: () => container});
+        } else if (id === "signals-results") {
+          Object.defineProperty(element, "innerHTML", {
+            get() { return this.markup; },
+            set(value) {
+              this.markup = value;
+              for (const key of fields.keys()) if (key.startsWith("signal-chart-")) fields.delete(key);
+            },
+          });
+        }
+        fields.set(id, element);
+      }
       return fields.get(id);
     },
     body: {classList: {toggle() {}}},
   };
   const window = {addEventListener() {}, getSelection: () => ({isCollapsed: true})};
-  window.wirelogSignalChart = {mount: mountChart};
+  window.wirelogSignalChart = {mount: mountChart, preload: (rows, signal) => preloads.push({rows, signal})};
   if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request};
   const context = vm.createContext({document, window, location, URL, URLSearchParams, AbortController, clearTimeout, setTimeout: () => 0,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
@@ -36,7 +51,7 @@ async function openPanel(isHosted, storage, request, mountChart) {
   });
   vm.runInContext(script, context);
   await new Promise(resolve => setImmediate(resolve));
-  return {main, document, location, copied, navigate: () => vm.runInContext("navigate()", context),
+  return {main, document, location, copied, preloads, navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
     submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
@@ -50,6 +65,7 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   const storage = new Map([["wirelog.listingSignals", JSON.stringify(saved)]]);
   const panel = await openPanel(false, storage);
   const table = panel.document.getElementById("signals-results").innerHTML;
+  assert.deepEqual(Array.from(panel.preloads[0].rows, item => item.id), [42, 43]);
   assert.equal([...table.matchAll(/>—<\/span><\/td><\/tr>/g)].length, 2);
   const detectionCells = [...table.matchAll(/<tr>(.*?)<\/tr>/gs)]
     .map(match => [...match[1].matchAll(/<td>(.*?)<\/td>/gs)]).filter(cells => cells.length);
@@ -61,52 +77,90 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   assert.equal([...table.matchAll(/<button\b[^>]*\bdata-copy-message\b/g)].length, 2);
 });
 
+function chartControl(panel, index) {
+  const id = `signal-chart-${index}`;
+  const detail = panel.document.getElementById(id);
+  const attributes = {"aria-controls": id};
+  const button = {dataset: {signalChart: String(index)}, getAttribute: name => attributes[name],
+    setAttribute: (name, value) => { attributes[name] = value; }};
+  const icon = {closest: selector => selector === "button" ? button : null};
+  return {detail, attributes, click: () => panel.click(icon)};
+}
+
 for (const isHosted of [false, true]) {
-  test(`${isHosted ? "hosted" : "local"} chart arrows expand their own signal and release it on collapse, filtering and navigation`, async () => {
-    const binance = {...row, id: 41, ticker: "B", exchange: "Binance"};
-    const calls = [];
-    const panel = await openPanel(isHosted, new Map(), async () => ({rows: [row, binance]}),
-      (container, signalRow, signal) => calls.push({container, id: signalRow.id, signal}));
+  test(`${isHosted ? "hosted" : "local"} preloads only the first 20 displayed rows and expands later rows on demand`, async () => {
+    const rows = Array.from({length: 24}, (_, i) => ({...row, id: 100 - i, exchange: i === 0 ? "Coinbase" : "Upbit"}));
+    const mounts = [];
+    const panel = await openPanel(isHosted, new Map(), async () => ({rows}), (container, data, signal, foreground) => {
+      mounts.push({id: data.id, signal, foreground});
+    });
     const field = id => panel.document.getElementById(id);
-    field("signal-count").value = "2";
+    field("signal-count").value = String(rows.length);
     await panel.submit();
-    assert.equal(calls.length, 0);
+    const first20 = rows.slice(0, 20).map(item => item.id);
+    assert.deepEqual(Array.from(panel.preloads[0].rows, item => item.id), first20);
+    assert.deepEqual(mounts.map(mount => mount.id), first20, "even an unsupported row counts toward the limit");
+    assert.ok(mounts.every(mount => !mount.foreground));
+    const markup = field("signals-results").innerHTML;
+    assert.ok(markup.includes('data-signal-chart="19" aria-controls="signal-chart-19" aria-expanded="false"'));
+    assert.ok(markup.includes('id="signal-chart-19" hidden><td colspan="8">'));
 
-    function chartControl(index) {
-      const markup = field("signals-results").innerHTML;
-      const id = `signal-chart-${index}`;
-      assert.ok(markup.includes(`data-signal-chart="${index}" aria-controls="${id}" aria-expanded="false"`));
-      assert.ok(markup.includes(`id="${id}" hidden><td colspan="8">`));
-      const container = {cleared: false, replaceChildren() { this.cleared = true; }};
-      const detail = Object.assign(field(id), {hidden: true, querySelector: () => container});
-      const attributes = {"aria-controls": id};
-      const button = {dataset: {signalChart: String(index)}, getAttribute: name => attributes[name],
-        setAttribute: (name, value) => { attributes[name] = value; }};
-      const icon = {closest: selector => selector === "button" ? button : null};
-      return {container, detail, attributes, click: () => panel.click(icon)};
-    }
+    const twentieth = chartControl(panel, 19);
+    assert.equal(twentieth.detail.hidden, true);
+    await twentieth.click();
+    assert.equal(twentieth.detail.hidden, false);
+    assert.equal(twentieth.attributes["aria-expanded"], "true");
+    await twentieth.click();
+    assert.equal(twentieth.attributes["aria-expanded"], "false");
+    assert.equal(mounts[19].signal.aborted, false, "the prepared frame survives collapse");
+    await twentieth.click();
+    const twentyFirst = chartControl(panel, 20);
+    await twentyFirst.click();
+    assert.equal(mounts.length, 21);
+    assert.equal(mounts[20].id, rows[20].id);
+    assert.equal(mounts[20].foreground, true);
+    await twentyFirst.click();
+    assert.equal(mounts[20].signal.aborted, true, "a later row releases its frame on collapse");
 
-    const control = chartControl(1);
-    await control.click();
-    assert.equal(calls[0].id, binance.id);
-    assert.equal(calls[0].container, control.container);
-    assert.equal(control.detail.hidden, false);
-    assert.equal(control.attributes["aria-expanded"], "true");
     await panel.submit();
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].signal.aborted, false, "refreshing the same signals keeps the selected chart range");
-    await control.click();
-    assert.equal(control.detail.hidden, true);
-    assert.equal(control.attributes["aria-expanded"], "false");
-    assert.ok(calls[0].signal.aborted && control.container.cleared);
-    await control.click();
+    assert.equal(mounts[19].signal.aborted, false, "the expanded frame keeps its selected range");
+    assert.ok(mounts.slice(0, 19).every(mount => mount.signal.aborted));
+    assert.deepEqual(mounts.slice(21).map(mount => mount.id), first20.slice(0, 19));
+    assert.equal(panel.preloads[0].signal.aborted, true);
     panel.change("signal-exchange", "Upbit");
-    assert.equal(calls[1].signal.aborted, true);
-    await chartControl(0).click();
-    assert.equal(calls[2].id, row.id);
+    assert.equal(panel.preloads[1].signal.aborted, true);
+    assert.equal(mounts[19].signal.aborted, true);
+    assert.deepEqual(Array.from(panel.preloads[2].rows, item => item.id), rows.slice(1, 21).map(item => item.id));
     panel.location.hash = "#google";
     await panel.navigate();
-    assert.equal(calls[2].signal.aborted, true);
+    assert.ok(mounts.every(mount => mount.signal.aborted));
+    assert.equal(panel.preloads[2].signal.aborted, true);
+  });
+
+  test(`${isHosted ? "hosted" : "local"} reuses pending work and retries failed or interrupted charts`, async () => {
+    const mounts = [];
+    let rejectOld;
+    const panel = await openPanel(isHosted, new Map(), async () => ({rows: [row]}), (container, data, signal) => {
+      mounts.push(signal);
+      delete container.dataset.chartRetry;
+      if (mounts.length === 1) throw Error("Chart unavailable");
+      if (mounts.length === 2) return new Promise((resolve, reject) => { rejectOld = reject; });
+    });
+    panel.document.getElementById("signal-count").value = "1";
+    await panel.submit();
+    const control = chartControl(panel, 0), container = control.detail.querySelector(".signal-chart-mount");
+    assert.equal(container.dataset.chartRetry, "true");
+    const pendingClick = control.click();
+    assert.equal(mounts.length, 2, "failed background work retries on expand");
+    await control.click();
+    await control.click();
+    assert.equal(mounts.length, 2, "opening during preparation uses the in-flight mount");
+    await panel.submit();
+    assert.equal(mounts[1].aborted, true);
+    assert.equal(mounts.length, 3, "a fresh lookup restarts an incomplete expanded frame");
+    rejectOld(Error("Old chart request was aborted"));
+    await pendingClick;
+    assert.equal(container.dataset.chartRetry, undefined, "a stale rejection cannot mark the replacement");
   });
 
   test(`${isHosted ? "hosted" : "local"} NewListings buttons require a listing page and support older results`, async () => {

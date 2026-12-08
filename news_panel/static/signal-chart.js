@@ -26,20 +26,98 @@ function signalChartSlug(row) {
 
 (() => {
   const templateUrl = new URL("signal-chart.html.txt", document.currentScript.src);
+  const assets = "https://static.cryptolisting.ws";
+  let templateRequest, current;
 
-  async function mount(container, row, signal) {
+  function template() {
+    // Load through the parent so the protected Pages build can read its own asset.
+    return templateRequest ??= fetch(templateUrl, {signal: AbortSignal.timeout(20000)})
+      .then(response => {
+        if (!response.ok) throw new Error("Could not load the CryptoListing.ws chart.");
+        return response.text();
+      }).catch(error => { templateRequest = null; throw error; });
+  }
+
+  function chartSession(signal) {
+    let index, running = 0;
+    const charts = new Map(), queue = [];
+    async function json(path) {
+      const response = await fetch(assets + path, {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+        credentials: "omit", referrerPolicy: "no-referrer", cache: "no-cache",
+      });
+      if (!response.ok) throw new Error("Could not load the CryptoListing.ws chart.");
+      return response.json();
+    }
+
+    function pump() {
+      while (!signal.aborted && running < 3 && queue.length) {
+        const job = queue.shift();
+        running++;
+        json("/charts/" + job.slug + ".json").then(doc => {
+          // Keep the published JSON as inert text until the frame needs it.
+          job.resolve(JSON.stringify(doc).replaceAll("<", "\\u003c"));
+        }).catch(error => {
+          charts.delete(job.slug);
+          job.reject(error);
+        }).finally(() => { running--; pump(); });
+      }
+    }
+
+    async function data(slug, foreground = false) {
+      signal.throwIfAborted();
+      index ??= json("/peaks.json").catch(error => { index = null; throw error; });
+      const available = await index;
+      signal.throwIfAborted();
+      if (!Object.hasOwn(available, slug) || !available[slug]) return "null";
+      let job = charts.get(slug);
+      if (!job) {
+        job = {slug};
+        job.promise = new Promise((resolve, reject) => {
+          job.resolve = resolve;
+          job.reject = reject;
+        });
+        charts.set(slug, job);
+        queue.push(job);
+      }
+      if (foreground) {
+        const position = queue.indexOf(job);
+        if (position > 0) queue.unshift(...queue.splice(position, 1));
+      }
+      pump();
+      return job.promise;
+    }
+
+    signal.addEventListener("abort", () => {
+      for (const job of queue.splice(0)) job.reject(signal.reason);
+      charts.clear();
+      if (current?.signal === signal) current = null;
+    }, {once: true});
+    return {signal, data};
+  }
+
+  function preload(rows, signal) {
+    const session = current = chartSession(signal);
+    const slugs = new Set(rows.map(signalChartSlug).filter(Boolean));
+    if (!slugs.size || signal.aborted) return;
+    return Promise.allSettled([template(), ...Array.from(slugs, slug => session.data(slug))]);
+  }
+
+  async function mount(container, row, signal, foreground = true) {
+    signal.throwIfAborted();
     const slug = signalChartSlug(row);
+    delete container.dataset.chartRetry;
     if (!slug) {
       container.textContent = "CryptoListing.ws has no chart for this signal.";
       return;
     }
 
     container.textContent = "Loading CryptoListing.ws chart…";
-    // Load through the parent so the protected Pages build can read its own asset.
-    const response = await fetch(templateUrl, {signal});
-    if (!response.ok) throw new Error("Could not load the CryptoListing.ws chart.");
-    const template = await response.text();
+    const session = current ?? chartSession(signal);
+    const [frameTemplate, data] = await Promise.all([template(), session.data(slug, foreground)]);
     signal.throwIfAborted();
+    session.signal.throwIfAborted();
+    if (data === "null") container.dataset.chartRetry = "refresh";
 
     const frame = document.createElement("iframe");
     frame.title = `CryptoListing.ws chart for ${row.ticker} on ${row.exchange}`;
@@ -48,16 +126,18 @@ function signalChartSlug(row) {
     frame.setAttribute("sandbox", "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads");
     frame.setAttribute("allow", "clipboard-write *; web-share *");
     frame.referrerPolicy = "no-referrer";
-    frame.srcdoc = template.replaceAll("{{slug}}", slug)
-      .replace("{{seconds}}", String(Math.floor(Date.parse(row.timestamp) / 1000)));
+    frame.srcdoc = frameTemplate.replaceAll("{{slug}}", slug)
+      .replace("{{seconds}}", String(Math.floor(Date.parse(row.timestamp) / 1000)))
+      .replace("{{chartData}}", () => data);
     window.addEventListener("message", event => {
       if (event.source !== frame.contentWindow || event.origin !== "null" ||
           event.data?.type !== "signal-chart-height") return;
       const height = event.data.height;
       if (Number.isFinite(height) && height > 0) frame.height = String(Math.min(Math.ceil(height), 4000));
+      if (event.data.retry === true) container.dataset.chartRetry = "true";
     }, {signal});
     container.replaceChildren(frame);
   }
 
-  window.wirelogSignalChart = {mount};
+  window.wirelogSignalChart = {preload, mount};
 })();

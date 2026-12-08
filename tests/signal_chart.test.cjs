@@ -38,31 +38,52 @@ test("ignores unsupported events and malformed saved rows", () => {
   assert.equal(chartSlug({}), null);
 });
 
-test("mounts the matching chart in an isolated frame under a hosted project path", async () => {
+const template = readFileSync(join(__dirname, "../news_panel/static/signal-chart.html.txt"), "utf8");
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+function renderer(readPublic) {
   const window = new EventTarget();
   const controller = new AbortController();
   const frame = {contentWindow: {}, setAttribute(name, value) { this[name] = value; }};
-  const container = {replaceChildren(child) { this.child = child; }};
-  const template = readFileSync(join(__dirname, "../news_panel/static/signal-chart.html.txt"), "utf8");
+  const container = {dataset: {}, replaceChildren(child) { this.child = child; }};
+  const calls = [];
   vm.runInNewContext(script, {
-    URL, TextEncoder, window,
+    URL, TextEncoder, window, AbortSignal,
     document: {
       currentScript: {src: "https://example.test/project/static/signal-chart.js"},
       createElement(tag) { assert.equal(tag, "iframe"); return frame; },
     },
-    fetch: async (url, {signal}) => {
-      assert.equal(url.href, "https://example.test/project/static/signal-chart.html.txt");
-      assert.equal(signal, controller.signal);
-      return {ok: true, text: async () => template};
+    fetch: async (url, options) => {
+      const request = new URL(url);
+      calls.push(request.pathname);
+      if (request.origin === "https://example.test") {
+        assert.equal(request.pathname, "/project/static/signal-chart.html.txt");
+        return new Response(template);
+      }
+      assert.equal(request.origin, "https://static.cryptolisting.ws");
+      assert.equal(options.credentials, "omit");
+      return readPublic(request.pathname, options.signal);
     },
   });
-  await window.wirelogSignalChart.mount(container, row, controller.signal);
+  return {api: window.wirelogSignalChart, controller, frame, container, window, calls};
+}
+
+test("mounts the matching chart in an isolated frame under a hosted project path", async () => {
+  const slug = chartSlug(row), data = {tk: row.ticker, title: "</script><script>1</script> $& $' {{slug}}"};
+  const {api, controller, frame, container, window, calls} = renderer(path =>
+    Response.json(path === "/peaks.json" ? {[slug]: [0, 0, 1]} : data));
+  await api.preload([row, row], controller.signal);
+  assert.equal(container.child, undefined);
+  await api.mount(container, row, controller.signal);
+  assert.deepEqual(calls, ["/project/static/signal-chart.html.txt", "/peaks.json", "/charts/" + slug + ".json"]);
   assert.equal(container.child, frame);
   assert.match(frame.sandbox, /\ballow-scripts\b/);
   assert.doesNotMatch(frame.sandbox, /allow-same-origin/);
   assert.match(frame.srcdoc, /data-slug="upbit-spot-listing-sapien-2026-12-07"/);
   assert.ok(frame.srcdoc.includes(`data-sec="${Date.parse(row.timestamp) / 1000}"`));
-  assert.doesNotMatch(frame.srcdoc, /\{\{(?:slug|seconds)\}\}/);
+  const payload = frame.srcdoc.match(/<script type="application\/json" id="chart-data">([^<]+)<\/script>/)[1];
+  assert.doesNotMatch(frame.srcdoc.replace(payload, ""), /\{\{(?:slug|seconds|chartData)\}\}/);
+  assert.deepEqual(JSON.parse(payload), data);
 
   function reportHeight(source, height) {
     const event = Object.assign(new Event("message"), {
@@ -77,4 +98,68 @@ test("mounts the matching chart in an isolated frame under a hosted project path
   controller.abort();
   reportHeight(frame.contentWindow, 500);
   assert.equal(frame.height, "450");
+});
+
+test("bounds background requests, prioritizes a clicked row and shares its in-flight request", async () => {
+  const rows = ["A", "B", "C", "D", "E", "F"].map(ticker => ({...row, ticker}));
+  const slugs = rows.map(chartSlug);
+  const pending = new Map(), started = [];
+  const {api, controller, container} = renderer(path => {
+    if (path === "/peaks.json") return Response.json(Object.fromEntries(slugs.map(slug => [slug, [1]])));
+    const slug = path.slice("/charts/".length, -".json".length);
+    started.push(slug);
+    return new Promise(resolve => pending.set(slug, () => resolve(Response.json({slug}))));
+  });
+  const warm = api.preload(rows, controller.signal);
+  await nextTurn();
+  assert.deepEqual(started, slugs.slice(0, 3));
+  const mounted = api.mount(container, rows[5], controller.signal);
+  await nextTurn();
+  assert.equal(started.length, 3);
+  pending.get(slugs[0])();
+  await nextTurn();
+  assert.equal(started[3], slugs[5]);
+  pending.get(slugs[5])();
+  await mounted;
+  for (const slug of slugs.slice(1, 5)) {
+    pending.get(slug)();
+    await nextTurn();
+  }
+  await warm;
+  assert.deepEqual(started.sort(), slugs.sort());
+});
+
+test("retries failed chart data and picks up a newly published chart on refresh", async () => {
+  let published = false, fail = true;
+  const slug = chartSlug(row);
+  const {api, controller, container, calls} = renderer(path => {
+    if (path === "/peaks.json") return Response.json(published ? {[slug]: [1]} : {});
+    if (fail) { fail = false; return new Response(null, {status: 503}); }
+    return Response.json({tk: row.ticker});
+  });
+  await api.preload([row], controller.signal);
+  await api.mount(container, row, controller.signal);
+  assert.equal(container.dataset.chartRetry, "refresh");
+  assert.ok(container.child.srcdoc.includes('id="chart-data">null</script>'));
+  controller.abort();
+  published = true;
+  const refresh = new AbortController();
+  await api.preload([row], refresh.signal);
+  await api.mount(container, row, refresh.signal);
+  assert.equal(container.dataset.chartRetry, undefined);
+  assert.ok(container.child.srcdoc.includes('id="chart-data">{"tk":"SAPIEN"}</script>'));
+  assert.equal(calls.filter(path => path === "/peaks.json").length, 2);
+  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 2);
+});
+
+test("loads a later row on demand when none of the first twenty have supported charts", async () => {
+  const slug = chartSlug(row);
+  const {api, controller, container, calls} = renderer(path =>
+    Response.json(path === "/peaks.json" ? {[slug]: [1]} : {tk: row.ticker}));
+  await api.preload(Array(20).fill({...row, exchange: "Coinbase"}), controller.signal);
+  assert.deepEqual(calls, []);
+  await api.mount(container, row, controller.signal);
+  await api.mount(container, row, controller.signal);
+  assert.deepEqual(calls, ["/project/static/signal-chart.html.txt", "/peaks.json", "/charts/" + slug + ".json"]);
+  assert.ok(container.child.srcdoc.includes('id="chart-data">{"tk":"SAPIEN"}</script>'));
 });

@@ -6,6 +6,9 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cryptolisting.ws; style-src 'unsafe-inline'; font-src https://fonts.gstatic.com; img-src data: blob:; connect-src https://static.cryptolisting.ws; base-uri https://cryptolisting.ws; form-action 'none'">
   <base href="https://cryptolisting.ws/listings/{{slug}}/" target="_blank">
+  <link rel="preload" href="/chart-core.js?v=5" as="script">
+  <link rel="preload" href="/listing-chart.js?v=10" as="script">
+  <link rel="preload" href="/chart-glue.js?v=10" as="script">
   <title>CryptoListing.ws chart</title>
   <style>
 /* Chart and share styles from CryptoListing.ws listing-chart.js v10 listing pages.
@@ -264,16 +267,24 @@ footer a{color:var(--accent-light);font-size:13px}
   </section>
   <p class="missing">CryptoListing.ws has no chart for this signal.</p>
   <footer><a href="https://cryptolisting.ws/listings/{{slug}}/" rel="noopener noreferrer">Open on CryptoListing.ws ↗</a></footer>
+  <script type="application/json" id="chart-data">{{chartData}}</script>
   <script>
     const host = document.getElementById("lchart");
-    const resize = new ResizeObserver(() => {
-      parent.postMessage({type: "signal-chart-height", height: document.body.getBoundingClientRect().height}, "*");
-    });
+    function reportSize() {
+      parent.postMessage({type: "signal-chart-height", height: document.body.getBoundingClientRect().height,
+        retry: host.dataset.retry === "true" || (chartData !== "null" && Boolean(host.querySelector(".lc-attente")))}, "*");
+    }
+    const resize = new ResizeObserver(reportSize);
     resize.observe(document.body);
 
-    // Outside its own domain the native renderer requests its JSON under /data/.
+    // Serve the two native data requests from the parent's warmed result set.
+    const slug = host.dataset.slug, chartData = document.getElementById("chart-data").textContent;
     const fetchResource = window.fetch.bind(window);
     window.fetch = (url, options) => {
+      if (url === "/data/peaks.json") {
+        return Promise.resolve(Response.json(chartData === "null" ? {} : {[slug]: true}));
+      }
+      if (url === "/data/charts/" + slug + ".json") return Promise.resolve(new Response(chartData));
       if (typeof url === "string" && url.startsWith("/data/")) {
         url = "https://static.cryptolisting.ws/" + url.slice("/data/".length);
       }
@@ -283,6 +294,8 @@ footer a{color:var(--accent-light);font-size:13px}
     function unavailable() {
       host.textContent = "The CryptoListing.ws chart could not load. Reopen this row to retry.";
       host.removeAttribute("aria-busy");
+      host.dataset.retry = "true";
+      reportSize();
     }
     window.addEventListener("error", event => {
       if (event.target instanceof HTMLScriptElement) unavailable();

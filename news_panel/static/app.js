@@ -198,7 +198,8 @@ function historyPage(version) {
 
 const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
-const openSignalCharts = new Map();
+const signalChartPreloadLimit = 20;
+const signalCharts = {session: null, mounted: new Map()};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
 function cacheSignals() {
@@ -273,43 +274,81 @@ function signalTable(rows) {
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>`;
 }
 
-function updateSignalResults() {
+function updateSignalResults(refresh = false) {
   const rows = signals.result?.rows || [];
   const visible = signals.exchange ? rows.filter(row => row.exchange === signals.exchange) : rows;
-  // Keep the chart and its selected range mounted when a reload returns the same results.
-  const keepCharts = openSignalCharts.size && visible.length === signals.visibleRows.length &&
+  const sameRows = signalCharts.session && visible.length === signals.visibleRows.length &&
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
-  if (!keepCharts) {
-    closeSignalCharts();
-    byId("signals-results").innerHTML = signalTable(visible);
+  if (!sameRows || refresh) {
+    // Keep an expanded chart's range when a fresh lookup returns the same rows.
+    const reopen = closeSignalCharts(sameRows);
+    if (!sameRows) byId("signals-results").innerHTML = signalTable(visible);
+    signals.visibleRows = visible;
+    if (visible.length) preloadSignalCharts(visible);
+    for (const {index, detail} of reopen) mountSignalChart(index, detail);
   }
-  signals.visibleRows = visible;
   updateSignalStatus(visible.length);
 }
 
-function closeSignalCharts() {
-  for (const controller of openSignalCharts.values()) controller.abort();
-  openSignalCharts.clear();
+function preloadSignalCharts(rows) {
+  signalCharts.session = new AbortController();
+  const firstRows = rows.slice(0, signalChartPreloadLimit);
+  window.wirelogSignalChart.preload(firstRows, signalCharts.session.signal);
+  for (let index = 0; index < firstRows.length; index++) mountSignalChart(index, byId(`signal-chart-${index}`));
+}
+
+function closeSignalCharts(keepExpanded = false) {
+  const reopen = [];
+  signalCharts.session?.abort();
+  signalCharts.session = null;
+  for (const [detail, mount] of signalCharts.mounted) {
+    if (keepExpanded && !detail.hidden) {
+      if (mount.ready && !detail.querySelector(".signal-chart-mount").dataset.chartRetry) continue;
+      reopen.push({index: mount.index, detail});
+    }
+    removeSignalChart(detail);
+  }
+  return reopen;
+}
+
+function removeSignalChart(detail) {
+  const mount = signalCharts.mounted.get(detail);
+  if (!mount) return;
+  mount.controller.abort();
+  signalCharts.mounted.delete(detail);
+  detail.querySelector(".signal-chart-mount").replaceChildren();
+}
+
+async function mountSignalChart(index, detail) {
+  if (signalCharts.mounted.has(detail)) return;
+  const row = signals.visibleRows[index];
+  const container = detail.querySelector(".signal-chart-mount");
+  const controller = new AbortController();
+  const mount = {index, controller, ready: false};
+  signalCharts.mounted.set(detail, mount);
+  try {
+    await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden);
+    mount.ready = true;
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      failure(container, error);
+      container.dataset.chartRetry = "true";
+    }
+  }
 }
 
 async function toggleSignalChart(button) {
   const index = Number(button.dataset.signalChart);
-  const row = signals.visibleRows[index];
   const detail = byId(button.getAttribute("aria-controls"));
-  const container = detail.querySelector(".signal-chart-mount");
   const expanding = detail.hidden;
   button.setAttribute("aria-expanded", String(expanding));
   detail.hidden = !expanding;
-  if (!expanding) {
-    openSignalCharts.get(index).abort();
-    openSignalCharts.delete(index);
-    container.replaceChildren();
-    return;
+  if (expanding) {
+    if (detail.querySelector(".signal-chart-mount").dataset.chartRetry === "true") removeSignalChart(detail);
+    await mountSignalChart(index, detail);
+  } else if (index >= signalChartPreloadLimit) {
+    removeSignalChart(detail);
   }
-  const controller = new AbortController();
-  openSignalCharts.set(index, controller);
-  try { await window.wirelogSignalChart.mount(container, row, controller.signal); }
-  catch (error) { if (!controller.signal.aborted) failure(container, error); }
 }
 
 function updateSignalStatus(visibleCount) {
@@ -377,7 +416,7 @@ async function loadSignals() {
     signals.error = message(error);
   } finally {
     signals.loading = false;
-    if (byId("load-signals")) updateSignalResults();
+    if (state.route.section === "signals" && byId("load-signals")) updateSignalResults(!signals.error);
   }
 }
 
