@@ -256,7 +256,7 @@ body.modal{overflow:hidden}
 .sh-status.warn{background:color-mix(in srgb,var(--down) 16%,transparent);border:1px solid var(--down)}
 body{display:flow-root;max-width:844px;margin:auto;padding:12px}
 #lchart{margin:0}
-#lchart > h2, #lchart > .lc-skel > h2, #lchart .lc-share{display:none}
+#lchart > h2, #lchart > .lc-skel > h2, #lchart .ch > .chl, #lchart .lc-share{display:none}
 footer a{color:var(--accent-light);font-size:13px}
 #lchart ~ .missing{display:none}
   </style>
