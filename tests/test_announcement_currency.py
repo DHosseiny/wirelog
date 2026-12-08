@@ -83,10 +83,40 @@ def test_bithumb_matches_url_and_reuses_recent_titles(monkeypatch):
     assert notices.announcement_currency(urls[0], "FIGHT", "Bithumb") == "KRW"
     assert notices.announcement_currency(urls[1], "COIN", "Bithumb") == "BTC"
     assert notices.announcement_currency(urls[2], "COIN", "Bithumb") is None
-    assert calls == ["https://feed-api.bithumb.com/v1/notices?count=20", urls[2]]
+    assert calls == ["https://feed-api.bithumb.com/v1/notices?count=20", "https://t.me/s/BithumbExchange?q=12", urls[2]]
     monkeypatch.setattr(notices, "monotonic", lambda: 120)
     assert notices.announcement_currency(urls[1], "COIN", "Bithumb") == "BTC"
     assert calls[-1] == "https://feed-api.bithumb.com/v1/notices?count=20"
+
+
+def test_historical_bithumb_notice_uses_latest_exact_link(monkeypatch):
+    notice = "https://feed.bithumb.com/notice/1655992"
+    title = "블레스(BLESS) 원화 마켓 추가 (거래 오픈 오후 6시 예정)"
+    html = f"""
+        <div class="tgme_widget_message_text">BLESS announcement<br><a href="{notice}">{notice}</a></div>
+        <div class="tgme_widget_message_text">[마켓 추가] {title}<br><a href="{notice}">{notice}</a></div>
+        <div class="tgme_widget_message_text">BLESS BTC 마켓 추가<br><a href="{notice}0">{notice}0</a></div>
+    """
+    monkeypatch.setattr(notices, "_bithumb_titles", lambda minute: {})
+    def download(url):
+        assert url == "https://t.me/s/BithumbExchange?q=1655992"
+        return html.encode()
+
+    monkeypatch.setattr(notices, "_download", download)
+    assert notices.announcement_currency(notice, "BLESS", "Bithumb") == "KRW"
+
+
+def test_bithumb_notice_reads_article_heading_when_channel_unavailable(monkeypatch):
+    notice = "https://feed.bithumb.com/notice/1655992"
+    monkeypatch.setattr(notices, "_bithumb_titles", lambda minute: {})
+
+    def download(url):
+        if url == notice:
+            return "<h1>공지사항</h1><h2>블레스(BLESS) 원화 마켓 추가 (거래 오픈 오후 6시 예정)</h2>".encode()
+        raise requests.Timeout()
+
+    monkeypatch.setattr(notices, "_download", download)
+    assert notices.announcement_currency(notice, "BLESS", "Bithumb") == "KRW"
 
 
 def test_unusable_api_body_falls_back_to_notice_html(monkeypatch):

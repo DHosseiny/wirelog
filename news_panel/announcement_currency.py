@@ -109,6 +109,24 @@ def _bithumb_titles(minute):
             and isinstance(notice.get("pc_url"), str) and isinstance(notice.get("title"), str)}
 
 
+def _bithumb_currency(path, ticker):
+    notice_url = f"https://feed.bithumb.com{path}"
+    with _BITHUMB_LOCK:
+        title = _bithumb_titles(int(monotonic() // 60)).get(notice_url)
+    currency = listing_currency(title, ticker)
+    if currency:
+        return currency
+
+    # Bithumb also publishes historical notice titles and revisions on its official channel.
+    notice_id = path.rsplit("/", 1)[1]
+    content = _download(f"https://t.me/s/BithumbExchange?q={notice_id}")
+    soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
+    for message in reversed(soup.select(".tgme_widget_message_text")):
+        if message.find("a", href=notice_url):
+            return listing_currency(message.get_text(" ", strip=True), ticker)
+    return None
+
+
 def _html_currency(content, ticker, exchange, host):
     soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
     if host == DETAIL_HOST:
@@ -118,6 +136,13 @@ def _html_currency(content, ticker, exchange, host):
         if notice and _supported(notice["href"], exchange):
             return listing_currency(notice.get_text(" ", strip=True), ticker)
         return None
+    if host == "feed.bithumb.com":
+        for heading in soup.select("h2"):
+            title = heading.get_text(" ", strip=True)
+            if f"({ticker})".casefold() in title.casefold():
+                currency = listing_currency(title, ticker)
+                if currency:
+                    return currency
     for selector in ('meta[property="og:title"]', "h1", "title", 'meta[property="og:description"]', "article", "main"):
         element = soup.select_one(selector)
         if element is not None:
@@ -136,9 +161,7 @@ def _publisher_currency(parts, ticker):
             if isinstance(data, dict) and isinstance(data.get("data"), dict):
                 return _upbit_currency(data["data"], ticker)
     if parts.hostname == "feed.bithumb.com" and re.fullmatch(r"/notice/[0-9]+", parts.path):
-        with _BITHUMB_LOCK:
-            title = _bithumb_titles(int(monotonic() // 60)).get(f"https://feed.bithumb.com{parts.path}")
-        return listing_currency(title, ticker) if title else None
+        return _bithumb_currency(parts.path, ticker)
     if parts.hostname in EXCHANGE_HOSTS["Binance"] and "/support/announcement/" in parts.path:
         code = re.search(r"([0-9a-f]{32})/?$", parts.path, re.I)
         if code:
@@ -172,7 +195,7 @@ def announcement_currency(url, ticker, exchange):
     parts = urlsplit(url)
     try:
         currency = _publisher_currency(parts, ticker)
-    except (ValueError, TypeError, RecursionError, ParserRejectedMarkup):
+    except (requests.RequestException, ValueError, TypeError, RecursionError, ParserRejectedMarkup):
         currency = None
     if currency:
         return currency
