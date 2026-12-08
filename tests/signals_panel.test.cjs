@@ -9,6 +9,8 @@ const config = {date_range: true, google: {}, sources: [],
   signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]};
 const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
   detected_at: "2026-12-02T21:15:06.123456Z",
+  trade_times: {current: ["2026-12-03T02:00:00Z"], previous: ["2026-12-02T21:00:00Z", "2026-12-02T23:00:00Z"],
+    qualifiers: {"2026-12-03T02:00:00Z": "on_or_after"}},
   ticker: "甲", exchange: "Upbit", action: "Listing", market: "Spot", currency: "KRW, BTC, USDT",
   announcement_url: "https://upbit.com/service_center/notice?id=1234",
   newlistings_url: "https://newlistings.pro/listings/upbit/one-F7Qr29"};
@@ -61,8 +63,9 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
   const saved = {requested: 2, rows: [
-    {...row, detected_at: undefined, currency: undefined, announcement_url: undefined},
-    {...row, id: 43, detected_at: null, currency: null, announcement_url: "javascript:void(0)"},
+    {...row, detected_at: undefined, currency: undefined, announcement_url: undefined, trade_times: undefined},
+    {...row, id: 43, detected_at: null, currency: null, announcement_url: "javascript:void(0)",
+      trade_times: {current: [], previous: ["2026-12-02T21:00:00Z"]}},
   ]};
   const storage = new Map([["wirelog.listingSignals", JSON.stringify(saved)]]);
   const panel = await openPanel(false, storage);
@@ -73,8 +76,12 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   assert.equal(detectionCells.length, 2);
   for (const cells of detectionCells) {
     assert.match(cells[1][1], />—<\/span>$/);
-    assert.match(cells[7][1], />—<\/span>$/);
+    assert.match(cells[9][1], />—<\/span>$/);
   }
+  assert.match(detectionCells[0][5][1], />—<\/span>$/);
+  assert.match(detectionCells[0][6][1], />—<\/span>$/);
+  assert.match(detectionCells[1][5][1], />Time pending<\/span>$/);
+  assert.match(detectionCells[1][6][1], />2026-12-03 00:30:00<\/span>$/);
   assert.doesNotMatch(table, /aria-label="Open announcement"|javascript:/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/43"/);
@@ -158,7 +165,7 @@ for (const isHosted of [false, true]) {
     assert.ok(mounts.every(mount => !mount.foreground));
     const markup = field("signals-results").innerHTML;
     assert.ok(markup.includes('data-signal-chart="19" aria-controls="signal-chart-19" aria-expanded="false"'));
-    assert.ok(markup.includes('id="signal-chart-19" hidden><td colspan="17">'));
+    assert.ok(markup.includes('id="signal-chart-19" hidden><td colspan="19">'));
 
     const twentieth = chartControl(panel, 19);
     assert.equal(twentieth.detail.hidden, true);
@@ -322,7 +329,8 @@ for (const isHosted of [false, true]) {
     const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));
     assert.match(table, /<th scope="col">Currency<\/th>/);
     assert.match(table, /<th scope="col">Detected time<\/th><th scope="col">Message timestamp<\/th>/);
-    assert.equal(links.length, 8);
+    assert.match(table, /Latest trade time \(UTC\+03:30\).*Previous trade times \(UTC\+03:30\)/);
+    assert.equal(links.length, 10);
     assert.ok(links.every(Boolean), "Every cell has a separate chart link for its empty space");
     assert.equal(new Set(links.map(link => link[1])).size, 1);
     assert.match(links[4][0], /aria-label="Open 10-second chart/);
@@ -369,7 +377,8 @@ for (const isHosted of [false, true]) {
       await panel.click(control);
     }
     assert.deepEqual(panel.copied, [row.text, "2026-12-03 00:45:06.123456", "2026-12-03 00:45:07",
-      row.exchange, row.ticker, row.action, row.market, row.currency]);
+      row.exchange, row.ticker, "From 2026-12-03 05:30:00", "2026-12-03 00:30:00\n2026-12-03 02:30:00",
+      row.action, row.market, row.currency]);
     assert.equal(panel.location.hash, "#signals");
     const target = links[0][1].replaceAll("&amp;", "&");
     const [path, params] = target.split("?");

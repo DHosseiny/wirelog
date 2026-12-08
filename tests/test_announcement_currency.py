@@ -65,6 +65,25 @@ def test_binance_article_reads_trading_pairs(monkeypatch):
                                          "MON", "Binance") == "USDT, USDC, TRY"
 
 
+def test_binance_cms_preserves_struck_schedule_and_ignores_transfer_time(monkeypatch):
+    source = "https://www.binance.com/en/support/announcement/detail/" + "f" * 32
+    body = {"tag": "p", "child": [
+        {"node": "text", "text": "Binance will open trading for MON/USDT at "},
+        {"tag": "span", "attr": {"style": ["text-decoration:", "line-through"]},
+         "child": [{"node": "text", "text": "2026-12-02 09:00 (UTC)"}]},
+        {"node": "text", "text": " 2026-12-02 10:00 (UTC). Withdrawals open at 2026-12-03 12:00 (UTC)."},
+    ]}
+    def download(url):
+        if url.startswith("https://t.me/"):
+            return b""
+        assert url.startswith("https://www.binance.com/bapi/")
+        return json.dumps({"data": {"title": "MON listing", "body": json.dumps(body)}}).encode()
+
+    monkeypatch.setattr(notices, "_download", download)
+    assert notices.announcement_details(source, "MON", "Binance", "Spot", "2026-12-01T22:15:00Z") == (
+        "USDT", {"current": ["2026-12-02T10:00:00Z"], "previous": ["2026-12-02T09:00:00Z"]})
+
+
 @pytest.mark.parametrize("detected,expected", [
     ("2026-12-03T03:00:03.123456Z", "2026-12-03T03:00:03.123456Z"),
     ("2026-12-03T03:00:03", None), ("invalid", None), (None, None),
@@ -79,6 +98,9 @@ def test_new_listings_reads_only_linked_announcement(monkeypatch, detected, expe
         <p>Trading starts <time datetime="2026-12-03T05:00:00Z">later</time></p>
         <p><span>Detected</span><span> on</span> {stamp}</p></section></main>"""
     monkeypatch.setattr(notices, "_download", lambda url: html.encode())
+    details = notices.listing_details(url, "FIGHT", "Bithumb", "Spot", "2026-12-03T03:00:00Z")
+    assert (details.detected_at, details.currency, details.trade_times) == (expected, "KRW", None)
+    assert details.notice_url == "https://feed.bithumb.com/notice/1234"
     assert notices.newlistings_details(url, "FIGHT", "Bithumb") == (expected, "KRW")
 
 
@@ -97,6 +119,39 @@ def test_coinbase_post_and_unavailable_source(monkeypatch):
 
     monkeypatch.setattr(notices, "_download", timed_out)
     assert notices.announcement_currency(url, "PEARL", "Coinbase") is None
+
+
+def test_postponed_card_only_applies_to_the_named_trade_opening(monkeypatch):
+    detail = "https://newlistings.pro/listings/binance/predict-105u57f6pga"
+    source = "https://www.binance.com/en/support/announcement/detail/" + "f" * 32
+    html = f"""<section aria-labelledby="h-announcement"><a href="{source}">Binance will list PREDICT</a>
+        <div><span>Deposits</span> for PREDICT on Binance <span>Postponed</span></div>
+        <div><span>Trading starts</span> for PREDICT on Binance <span>Postponed</span></div></section>"""
+    monkeypatch.setattr(notices, "_download", lambda url: html.encode())
+    def postponed(ticker):
+        return notices.listing_details(detail, ticker, "Binance", "Spot", "2026-10-29T11:48:54Z").postponed
+
+    assert postponed("PREDICT")
+    assert not postponed("OTHER")
+    html = html.replace("Trading starts", "Withdrawals")
+    assert not postponed("PREDICT")
+
+
+def test_bithumb_channel_revision_preserves_linked_notice_preview(monkeypatch):
+    source = "https://feed.bithumb.com/notice/1655992"
+    html = f"""<div class="tgme_widget_message"><div class="tgme_widget_message_text">
+        블레스(BLESS) 원화 마켓 추가 (거래 오픈 오후 6시 예정)<br><a href="{source}">{source}</a></div>
+        <a class="tgme_widget_message_date"><time datetime="2026-12-02T03:23:05Z"></time></a></div>"""
+    preview = f"""<a class="tgme_widget_message_link_preview" href="{source}">
+        <div class="link_preview_title">블레스(BLESS) 원화 마켓 추가</div>
+        <div class="link_preview_description">입금/출금 개시 시점 : 오전 11시
+        거래 개시 시점 : 2026.12.02(수) 오후 2:00 예정 기준가 : 152원</div></a>"""
+    pages = {source: b"", "https://t.me/s/BithumbExchange?q=1655992": html.encode(),
+             "https://t.me/s/BWEnews?q=1655992": preview.encode()}
+    monkeypatch.setattr(notices, "_download", pages.__getitem__)
+    monkeypatch.setattr(notices, "_bithumb_titles", lambda minute: {})
+    assert notices.announcement_details(source, "BLESS", "Bithumb", "Spot", "2026-12-02T03:23:05Z") == (
+        "KRW", {"current": ["2026-12-02T09:00:00Z"], "previous": ["2026-12-02T05:00:00Z"]})
 
 
 def test_bithumb_matches_url_and_reuses_recent_titles(monkeypatch):

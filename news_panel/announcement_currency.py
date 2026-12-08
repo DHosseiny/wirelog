@@ -1,7 +1,9 @@
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
+from html import escape
 from threading import Lock
 from time import monotonic
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -10,6 +12,9 @@ import requests
 from bs4 import BeautifulSoup, ParserRejectedMarkup
 
 from .listing_currency import listing_currency
+from .trade_times_binance import binance_index_article, binance_trade_time_updates, parse_binance_trade_times
+from .trade_times_korea import bithumb_channel_trade_times, bithumb_preview_trade_times, parse_korean_trade_times
+from .trade_times_us import parse_us_trade_times
 
 
 EXCHANGE_HOSTS = {
@@ -27,6 +32,7 @@ SOCIAL_ACCOUNTS = {
 DETAIL_HOST = "newlistings.pro"
 PAPER_NOTICES = "https://www.web3paper.net/api/proxy/exchange-announcements"
 _BITHUMB_LOCK = Lock()
+NOTICE_ERRORS = (requests.RequestException, ValueError, TypeError, RecursionError, ParserRejectedMarkup)
 
 
 def _supported(url, exchange):
@@ -57,7 +63,8 @@ def announcement_urls(links, exchange):
 def _download(url):
     # Only requested notice URLs and fixed official endpoints reach this function.
     # Redirect targets are not trusted. Keep large or unavailable pages bounded.
-    headers = {"Accept-Language": "ko"} if url.startswith(PAPER_NOTICES) else None
+    korean = url.startswith((PAPER_NOTICES, "https://api-manager.upbit.com/"))
+    headers = {"Accept-Language": "ko"} if korean else None
     with requests.get(url, headers=headers, timeout=(3, 5), allow_redirects=False, stream=True) as response:
         if response.status_code != 200:
             return b""
@@ -93,13 +100,22 @@ def _market_table_currency(soup, ticker):
     return None
 
 
-def _binance_text(node):
+def _binance_html(node):
     if not isinstance(node, dict):
         return ""
     if node.get("node") == "text":
-        return node.get("text", "")
-    return "".join(_binance_text(child) for child in node.get("child", [])) + (
-        "\n" if node.get("tag") in {"p", "li", "tr"} else "")
+        return escape(node.get("text", ""))
+    tag = node.get("tag")
+    if tag == "br":
+        return "<br>"
+    content = "".join(_binance_html(child) for child in node.get("child", []))
+    attrs = node.get("attr")
+    style = attrs.get("style", "") if isinstance(attrs, dict) else ""
+    if "line-through" in str(style):
+        content = f"<del>{content}</del>"
+    if tag in {"p", "li", "th", "td", "tr", "table", "del", "s", "strike", "h2", "h3"}:
+        return f"<{tag}>{content}</{tag}>"
+    return content
 
 
 def _json(url):
@@ -190,22 +206,39 @@ def _bithumb_titles(minute):
             and isinstance(notice.get("pc_url"), str) and isinstance(notice.get("title"), str)}
 
 
-def _bithumb_currency(path, ticker):
+def _bithumb_fallback(path, ticker, published_at):
     notice_url = f"https://feed.bithumb.com{path}"
     with _BITHUMB_LOCK:
         title = _bithumb_titles(int(monotonic() // 60)).get(notice_url)
     currency = listing_currency(title, ticker)
-    if currency:
-        return currency
+    if currency and not published_at:
+        return currency, None
 
     # Bithumb also publishes historical notice titles and revisions on its official channel.
     notice_id = path.rsplit("/", 1)[1]
-    content = _download(f"https://t.me/s/BithumbExchange?q={notice_id}")
-    soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
-    for message in reversed(soup.select(".tgme_widget_message_text")):
-        if message.find("a", href=notice_url):
-            return listing_currency(message.get_text(" ", strip=True), ticker)
-    return None
+    try:
+        content = _download(f"https://t.me/s/BithumbExchange?q={notice_id}")
+        soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
+    except NOTICE_ERRORS:
+        return currency, None
+    message = next((msg for msg in reversed(soup.select(".tgme_widget_message_text"))
+                    if msg.find("a", href=notice_url)), None)
+    if message is None:
+        return currency, None
+    currency = currency or listing_currency(message.get_text(" ", strip=True), ticker)
+    if not published_at:
+        return currency, None
+    # The exchange's channel carries updated titles. The exact link's preview
+    # can retain the original date omitted from those titles.
+    times = bithumb_channel_trade_times(soup, notice_url, ticker)
+    try:
+        content = _download(f"https://t.me/s/BWEnews?q={notice_id}")
+        preview = BeautifulSoup(content, "lxml", from_encoding="utf-8")
+        original = bithumb_preview_trade_times(preview, notice_url, ticker, published_at)
+        times = revised_trade_times(original, times)
+    except NOTICE_ERRORS:
+        pass
+    return currency, times
 
 
 def _text_currency(soup, selectors, ticker):
@@ -219,35 +252,81 @@ def _text_currency(soup, selectors, ticker):
     return None
 
 
-def newlistings_details(url, ticker, exchange):
+def _trade_times(soup, ticker, exchange, market, published_at):
+    if not published_at:
+        return None
+    if exchange in {"Upbit", "Bithumb"}:
+        return parse_korean_trade_times(soup, ticker, exchange, published_at)
+    if exchange == "Binance":
+        return parse_binance_trade_times(soup, ticker, exchange, market, published_at)
+    return parse_us_trade_times(soup, ticker, exchange, market, published_at)
+
+
+def revised_trade_times(earlier, latest):
+    if earlier is None or latest is None:
+        return earlier if latest is None else latest
+    history = [*earlier["previous"], *earlier["current"], *latest["previous"]]
+    result = {"current": latest["current"],
+              "previous": list(dict.fromkeys(t for t in history if t not in latest["current"]))}
+    qualifiers = {t: q for t, q in earlier.get("qualifiers", {}).items() if t not in latest["current"]}
+    qualifiers.update(latest.get("qualifiers", {}))
+    if qualifiers:
+        result["qualifiers"] = qualifiers
+    return result
+
+
+@dataclass
+class ListingDetails:
+    detected_at: str | None = None
+    currency: str | None = None
+    notice_url: str | None = None
+    trade_times: dict | None = None
+    postponed: bool = False
+
+
+def listing_details(url, ticker, exchange, market, published_at):
     """Read the detection time and quoted announcement from the linked coin page."""
+    details = ListingDetails()
     if not _supported(url, exchange) or urlsplit(url).hostname != DETAIL_HOST:
-        return None, None
+        return details
     try:
         soup = BeautifulSoup(_download(url), "lxml", from_encoding="utf-8")
     except (requests.RequestException, ValueError, ParserRejectedMarkup):
-        return None, None
+        return details
     section = soup.select_one('section[aria-labelledby="h-announcement"]')
     if section is None:
-        return None, None
-    # Other links and times on this page refer to trading or unrelated markets.
+        return details
+    # Only the linked quote is announcement text. "Started on" on a separate
+    # availability card can be the observed opening, after the scheduled one.
     notice = section.select_one("a[href]")
-    currency = None
-    if notice and _supported(notice["href"], exchange):
-        currency = listing_currency(notice.get_text(" ", strip=True), ticker)
+    if notice and _supported(notice["href"], exchange) and urlsplit(notice["href"]).hostname != DETAIL_HOST:
+        details.notice_url = notice["href"]
+        details.currency = listing_currency(notice.get_text(" ", strip=True), ticker)
+        details.trade_times = _trade_times(notice, ticker, exchange, market, published_at)
+    if market == "Spot" and exchange == "Binance":
+        details.postponed = any(
+            re.fullmatch(rf"Trading starts for {re.escape(ticker)} on Binance Postponed",
+                         " ".join(tag.stripped_strings), re.I)
+            for tag in section.select("div, a") if tag.find(string="Postponed")
+        )
     for stamp in section.select("p > time[datetime]"):
         if stamp.parent.get_text(" ", strip=True).startswith("Detected "):
             value = stamp["datetime"]
             try:
                 if datetime.fromisoformat(value).tzinfo is not None:
-                    return value, currency
+                    details.detected_at = value
+                    break
             except ValueError:
                 pass
-    return None, currency
+    return details
 
 
-def _html_currency(content, ticker, host):
-    soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
+def newlistings_details(url, ticker, exchange):
+    details = listing_details(url, ticker, exchange, None, None)
+    return details.detected_at, details.currency
+
+
+def _html_currency(soup, ticker, host):
     if host == "feed.bithumb.com":
         for heading in soup.select("h2"):
             title = heading.get_text(" ", strip=True)
@@ -260,67 +339,107 @@ def _html_currency(content, ticker, host):
             or _text_currency(soup, ('meta[property="og:description"]', "article", "main"), ticker))
 
 
-def _publisher_currency(parts, ticker, upbit_notice_id):
+def _publisher_article(parts, upbit_notice_id):
+    data = None
     if upbit_notice_id:
         data = _json(f"https://api-manager.upbit.com/api/v1/announcements/{upbit_notice_id}")
-        if isinstance(data, dict) and isinstance(data.get("data"), dict):
-            notice = data["data"]
-            body = notice.get("body")
-            if isinstance(body, str):
-                currency = _market_table_currency(BeautifulSoup(body, "lxml"), ticker)
-                if currency:
-                    return currency
-            return listing_currency(notice.get("title") or "", ticker)
-    if parts.hostname == "feed.bithumb.com" and re.fullmatch(r"/notice/[0-9]+", parts.path):
-        return _bithumb_currency(parts.path, ticker)
-    if parts.hostname in EXCHANGE_HOSTS["Binance"] and "/support/announcement/" in parts.path:
+    elif parts.hostname in EXCHANGE_HOSTS["Binance"] and "/support/announcement/" in parts.path:
         code = re.search(r"([0-9a-f]{32})/?$", parts.path, re.I)
         if code:
             data = _json("https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
                          f"?articleCode={code[1]}")
-            if isinstance(data, dict) and isinstance(data.get("data"), dict):
-                article = data["data"]
-                result = listing_currency(article.get("title") or "", ticker)
-                if result:
-                    return result
-                body = article.get("body")
-                if isinstance(body, str) and body.lstrip().startswith("{"):
-                    body = json.loads(body)
-                if isinstance(body, dict):
-                    body = _binance_text(body)
-                if isinstance(body, str):
-                    soup = BeautifulSoup(body, "lxml")
-                    return _market_table_currency(soup, ticker) or listing_currency(soup.get_text(" ", strip=True), ticker)
-    if parts.hostname in {"x.com", "twitter.com"}:
+    elif parts.hostname in {"x.com", "twitter.com"}:
         query = urlencode({"url": f"https://x.com{parts.path}", "omit_script": "true"})
         data = _json(f"https://publish.x.com/oembed?{query}")
         if isinstance(data, dict) and isinstance(data.get("html"), str):
-            tweet = BeautifulSoup(data["html"], "lxml").select_one("blockquote p")
-            return listing_currency(tweet.get_text(" ", strip=True), ticker) if tweet else None
+            return BeautifulSoup(data["html"], "lxml").select_one("blockquote p")
+        return None
+    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        notice = data["data"]
+        body = notice.get("body")
+        if not upbit_notice_id and isinstance(body, str) and body.lstrip().startswith("{"):
+            body = json.loads(body)
+        if isinstance(body, dict):
+            body = _binance_html(body)
+        title = escape(notice.get("title") or "")
+        return BeautifulSoup(f"<article><h1>{title}</h1>\n{body if isinstance(body, str) else ''}</article>", "lxml").article
     return None
 
 
-def announcement_currency(url, ticker, exchange):
-    """Read the quote currency for the row's first ticker, when published."""
-    if not _supported(url, exchange):
+def _html_notice_body(soup, parts, exchange, upbit_notice_id, bithumb_notice):
+    # Generic indexes, account timelines and market widgets can name other launches.
+    if parts.hostname in {"x.com", "twitter.com"}:
         return None
+    if (exchange == "Upbit" and not upbit_notice_id) or (exchange == "Bithumb" and not bithumb_notice):
+        return None
+    is_binance_notice = exchange == "Binance" and "/support/announcement" in parts.path
+    if is_binance_notice and not re.search(r"[a-f\d]{32}/?$", parts.path, re.I):
+        return None
+    body = soup.select_one("article") or soup.select_one("main")
+    return body or (soup if upbit_notice_id or bithumb_notice or is_binance_notice else None)
+
+
+def resolve_announcement_url(url, ticker, exchange, market, published_at):
+    if exchange == "Binance":
+        return binance_index_article(url, ticker, market, published_at, _json) or url
+    return url
+
+
+def announcement_details(url, ticker, exchange, market, published_at, *, need_currency=True):
+    """Read both fields from the same copy of the publisher's announcement."""
+    if not _supported(url, exchange) or urlsplit(url).hostname == DETAIL_HOST:
+        return None, None
     parts = urlsplit(url)
-    if parts.hostname == DETAIL_HOST:
-        return newlistings_details(url, ticker, exchange)[1]
     upbit_notice_id = _upbit_notice_id(parts)
+    bithumb = parts.hostname == "feed.bithumb.com" and re.fullmatch(r"/notice/[0-9]+", parts.path)
+    need_times = bool(published_at) and not (exchange == "Coinbase" and market != "Spot")
+    currency = times = None
     try:
-        currency = _publisher_currency(parts, ticker, upbit_notice_id)
-    except (requests.RequestException, ValueError, TypeError, RecursionError, ParserRejectedMarkup):
-        currency = None
-    if currency:
-        return currency
-    try:
-        currency = _html_currency(_download(url), ticker, parts.hostname)
-    except (requests.RequestException, ValueError, ParserRejectedMarkup):
-        currency = None
-    if not currency and upbit_notice_id:
+        article = _publisher_article(parts, upbit_notice_id)
+        if article is not None:
+            if need_currency:
+                title = article.select_one("h1")
+                title_currency = listing_currency(title.get_text(" ", strip=True), ticker) if title else None
+                if upbit_notice_id:
+                    currency = _market_table_currency(article, ticker) or title_currency
+                else:
+                    currency = (title_currency or _market_table_currency(article, ticker)
+                                or listing_currency(article.get_text(" ", strip=True), ticker))
+            times = _trade_times(article, ticker, exchange, market, published_at)
+        elif bithumb and not published_at:
+            currency, _ = _bithumb_fallback(parts.path, ticker, None)
+    except NOTICE_ERRORS:
+        pass
+    if (need_currency and not currency) or (need_times and times is None):
         try:
-            return _archived_upbit_currency(upbit_notice_id, ticker)
-        except (requests.RequestException, KeyError, TypeError, ValueError, ParserRejectedMarkup):
-            return None
-    return currency
+            soup = BeautifulSoup(_download(url), "lxml", from_encoding="utf-8")
+            if need_currency and not currency:
+                currency = _html_currency(soup, ticker, parts.hostname)
+            if need_times and times is None:
+                body = _html_notice_body(soup, parts, exchange, upbit_notice_id, bithumb)
+                if body is not None:
+                    times = _trade_times(body, ticker, exchange, market, published_at)
+        except NOTICE_ERRORS:
+            pass
+    if published_at and bithumb and (times is None or (need_currency and not currency)):
+        try:
+            title_currency, channel_times = _bithumb_fallback(parts.path, ticker, published_at if times is None else None)
+            currency = currency or title_currency
+            times = times or channel_times
+        except NOTICE_ERRORS:
+            pass
+    if need_currency and not currency and upbit_notice_id:
+        try:
+            currency = _archived_upbit_currency(upbit_notice_id, ticker)
+        except (*NOTICE_ERRORS, KeyError):
+            pass
+    if exchange == "Binance" and published_at:
+        times = binance_trade_time_updates(times, ticker, market, published_at, _download)
+    return currency, times
+
+
+def announcement_currency(url, ticker, exchange):
+    """Read just the quote currency when called without a signal schedule lookup."""
+    if _supported(url, exchange) and urlsplit(url).hostname == DETAIL_HOST:
+        return newlistings_details(url, ticker, exchange)[1]
+    return announcement_details(url, ticker, exchange, None, None)[0]

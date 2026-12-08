@@ -6,3 +6,4 @@ lxml>=5,<7
 google-auth-oauthlib>=1.2,<2
 platformdirs>=4,<5
 filelock>=3.15,<5
+tzdata; sys_platform == "win32"

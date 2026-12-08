@@ -7,7 +7,9 @@ from urllib.parse import urlsplit
 import requests
 from bs4 import BeautifulSoup
 
-from .announcement_currency import DETAIL_HOST, announcement_currency, announcement_urls, newlistings_details
+from .announcement_currency import (
+    DETAIL_HOST, announcement_details, announcement_urls, listing_details, resolve_announcement_url, revised_trade_times,
+)
 from .listing_currency import listing_currency
 from .sources.base import HTTP
 
@@ -102,9 +104,7 @@ def _page(content, exchange=None):
         listing = next((url for url in urls if urlsplit(url).hostname == DETAIL_HOST), None)
         row = {"id": int(identity[1]), "text": text, "timestamp": utc,
                "announcement_url": urls[0] if urls else None,
-               "newlistings_url": listing, **fields}
-        if not row["currency"]:
-            row["_announcement_urls"] = urls
+               "newlistings_url": listing, "_announcement_urls": [url for url in urls if url != listing], **fields}
         rows.append(row)
     more = history.select_one(".tme_messages_more:not([data-after])")
     if more is None:
@@ -116,16 +116,31 @@ def _page(content, exchange=None):
 
 
 def _fill_listing_details(row):
+    ticker, exchange = row["ticker"], row["exchange"]
+    market, published = row["market"], row["timestamp"]
     listing_url = row["newlistings_url"]
-    row["detected_at"] = None
-    detail_currency = None
-    if listing_url:
-        row["detected_at"], detail_currency = newlistings_details(listing_url, row["ticker"], row["exchange"])
-    for url in row.pop("_announcement_urls", ()):
-        currency = detail_currency if url == listing_url else announcement_currency(url, row["ticker"], row["exchange"])
-        if currency:
-            row["currency"] = currency
+    listing = listing_details(listing_url, ticker, exchange, market, published) if listing_url else None
+    urls = row.pop("_announcement_urls")
+    if listing and listing.notice_url and listing.notice_url not in urls:
+        urls.append(listing.notice_url)
+    row["detected_at"] = listing.detected_at if listing else None
+    times = None
+    for index, source in enumerate(urls):
+        url = resolve_announcement_url(source, ticker, exchange, market, published)
+        if index == 0:
+            row["announcement_url"] = url
+        currency, schedule = announcement_details(url, ticker, exchange, market, published,
+                                                  need_currency=not row["currency"])
+        row["currency"] = row["currency"] or currency
+        times = times or schedule
+        if times is not None and row["currency"]:
             break
+    if listing:
+        row["currency"] = row["currency"] or listing.currency
+        if times is None and listing.postponed:
+            times = {"current": [], "previous": []}
+        times = revised_trade_times(listing.trade_times, times)
+    row["trade_times"] = times
     return row
 
 

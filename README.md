@@ -10,6 +10,8 @@ Wirelog recognizes Bithumb spot listings alongside the Listing Trader bot’s he
 
 **Detected time** shows when New Listings Feed detected the listing, as reported on the linked coin page, in UTC+03:30. A dash means that time was unavailable. **Message timestamp** shows when the Telegram post was published.
 
+**Latest trade time** shows the announced trading start for the row’s ticker and market. **Previous trade times** lists the published times it replaced. Both use UTC+03:30. **From** marks the earliest possible opening when the exchange says “on or after.” **Time pending** means the announced start is awaiting a time. A dash means no confirmed time was found. Choose **Load signals** again to check for announcement updates.
+
 The **Currency** column shows the quote currencies for the row’s ticker, such as **KRW, BTC, USDT**. Wirelog checks the message first and then the linked announcement. A dash means it could not confirm a currency.
 
 Scroll right to see the chart’s detection price, retrace, four peak measurements and three post-detection returns. Each column includes the supporting price or time shown by CryptoListing.ws. A dash marks an unavailable metric. For rows after the first 20, expand the row to load its metrics.

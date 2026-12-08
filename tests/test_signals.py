@@ -1,3 +1,4 @@
+import json
 from html import escape
 from types import SimpleNamespace
 
@@ -6,6 +7,7 @@ import requests
 from fastapi.testclient import TestClient
 
 from news_panel import signals
+from news_panel.announcement_currency import ListingDetails
 from news_panel.app import create_app
 
 
@@ -88,10 +90,10 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
                        "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "exchange": "Upbit",
                        "action": "Listing", "market": "Spot", "currency": "KRW",
-                       "announcement_url": None, "newlistings_url": None, "detected_at": None}
+                       "announcement_url": None, "newlistings_url": None, "detected_at": None, "trade_times": None}
 
 
-def test_currency_lookup_uses_links_only_for_requested_signals_missing_currency(monkeypatch):
+def test_schedules_loaded_for_requested_signals_even_with_known_currency(monkeypatch):
     source = "https://upbit.com/service_center/notice?id=1234"
     summary = "https://newlistings.pro/listings/upbit/one-123"
     body = f'<a href="{summary}">$ONE, $TWO listed on Upbit spot</a><a href="{source}">・</a>'
@@ -102,23 +104,25 @@ def test_currency_lookup_uses_links_only_for_requested_signals_missing_currency(
 
     detail_lookups = []
 
-    def details(url, ticker, exchange):
+    def details(url, ticker, exchange, market, published):
         detail_lookups.append((url, ticker, exchange))
-        return "2026-11-13T04:46:41.123Z", "BTC, USDT"
+        return ListingDetails("2026-11-13T04:46:41.123Z", "BTC, USDT")
 
-    def lookup(url, ticker, exchange):
-        lookups.append((url, ticker, exchange))
-        return None
+    schedule = {"current": ["2026-11-13T08:00:00Z"], "previous": ["2026-11-13T07:00:00Z"]}
+    def lookup(url, ticker, exchange, market, published, *, need_currency):
+        lookups.append((url, ticker, exchange, need_currency))
+        return None, schedule
 
-    monkeypatch.setattr(signals, "newlistings_details", details)
-    monkeypatch.setattr(signals, "announcement_currency", lookup)
+    monkeypatch.setattr(signals, "listing_details", details)
+    monkeypatch.setattr(signals, "announcement_details", lookup)
     rows = signals.collect_signals(2)["rows"]
     assert [(row["id"], row["currency"], row["announcement_url"]) for row in rows] == [
         (5, "KRW", source), (4, "BTC, USDT", source)]
     assert [row["newlistings_url"] for row in rows] == [known_detail, summary]
     assert all(row["detected_at"] == "2026-11-13T04:46:41.123Z" for row in rows)
     assert sorted(detail_lookups) == [(summary, "ONE", "Upbit"), (known_detail, "THREE", "Upbit")]
-    assert lookups == [(source, "ONE", "Upbit")]
+    assert sorted(lookups) == [(source, "ONE", "Upbit", True), (source, "THREE", "Upbit", False)]
+    assert all(row["trade_times"] == schedule for row in rows)
     assert all("_announcement_urls" not in row for row in rows)
 
 
@@ -146,6 +150,35 @@ def test_unavailable_coin_page_keeps_signal_without_detection_time(monkeypatch):
     row, = signals.collect_signals(1)["rows"]
     assert row["detected_at"] is None
     assert row["timestamp"] == "2026-11-13T04:46:42Z" and row["currency"] == "KRW"
+
+
+def test_refresh_rereads_exchange_notice_linked_only_from_coin_page(monkeypatch):
+    detail = "https://newlistings.pro/listings/upbit/one-123"
+    source = "https://upbit.com/service_center/notice?id=1234"
+    api = "https://api-manager.upbit.com/api/v1/announcements/1234"
+    telegram(monkeypatch, {None: page(message(5, f'<a href="{detail}">$ONE listed on Upbit spot (KRW)</a>'))})
+    table = ("<table><tr><th>디지털 자산</th><th>입출금 개시 시점</th><th>거래지원 개시 시점</th></tr>"
+             "<tr><td>ONE</td><td>11월 13일 14시</td><td>11월 13일 15시</td></tr></table>")
+    revision = ("## ONE 거래지원 개시 시점 변경 안내\n"
+                "- 기존 거래지원 개시 시점 : 2026-11-13 15:00 KST\n"
+                "- 변경된 거래지원 개시 시점 : 2026-11-13 16:00 KST\n---\n")
+    bodies = iter([table, revision + table])
+    calls = []
+
+    def download(url):
+        calls.append(url)
+        if url == detail:
+            return f'<section aria-labelledby="h-announcement"><a href="{source}">ONE listing</a></section>'.encode()
+        assert url == api
+        return json.dumps({"data": {"title": "ONE", "body": next(bodies)}}).encode()
+
+    monkeypatch.setattr("news_panel.announcement_currency._download", download)
+    original, = signals.collect_signals(1)["rows"]
+    updated, = signals.collect_signals(1)["rows"]
+    assert original["announcement_url"] == source and updated["currency"] == "KRW"
+    assert original["trade_times"] == {"current": ["2026-11-13T06:00:00Z"], "previous": []}
+    assert updated["trade_times"] == {"current": ["2026-11-13T07:00:00Z"], "previous": ["2026-11-13T06:00:00Z"]}
+    assert calls == [detail, api, detail, api]
 
 
 def test_exhaustion_and_no_match_pages(monkeypatch):

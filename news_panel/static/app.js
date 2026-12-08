@@ -196,7 +196,8 @@ function historyPage(version) {
   loadHistory(version);
 }
 
-const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
+const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Exchange name", "Ticker",
+  `Latest trade time (${displayZone})`, `Previous trade times (${displayZone})`, "Listing/Delisting", "Market", "Currency"];
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h", "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
 const signalChartPreloadLimit = 20;
@@ -243,7 +244,7 @@ function signalMessage(row) {
       </svg></button></span>`;
 }
 
-function signalDetectedTime(value) {
+function signalTime(value) {
   const suffix = typeof value === "string" && value.match(/(\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i);
   const ms = suffix ? Date.parse(value) : NaN;
   if (!Number.isFinite(ms)) return "—";
@@ -285,7 +286,12 @@ function signalRow(row, index) {
   const at = postTimestamp(row.timestamp).slice(0, 19);
   const params = new URLSearchParams({coin: row.ticker, at, interval: "10s"});
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
-  const cells = [row.text, signalDetectedTime(row.detected_at), at.replace("T", " "), row.exchange, row.ticker, row.action, row.market || "—", row.currency || "—"];
+  const schedule = row.trade_times;
+  const tradingTime = t => (schedule.qualifiers?.[t] === "on_or_after" ? "From " : "") + signalTime(t);
+  const latest = schedule?.current?.map(tradingTime).join("\n") || (schedule ? "Time pending" : "—");
+  const previous = schedule?.previous?.map(tradingTime).join("\n") || "—";
+  const cells = [row.text, signalTime(row.detected_at), at.replace("T", " "), row.exchange, row.ticker,
+    latest, previous, row.action, row.market || "—", row.currency || "—"];
   const chartId = `signal-chart-${index}`;
   const metricState = index < signalChartPreloadLimit ? "loading" : "deferred";
   const metrics = metricHeaders.map((_, i) => `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}">${metricPlaceholder(metricState, i)}</span></td>`).join("");
