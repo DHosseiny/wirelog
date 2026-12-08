@@ -6,7 +6,9 @@ Wirelog collects the latest N posts or every post in a date range across the sou
 
 Open **Listing Signals**, enter a count (default **20**), and choose **Load signals**. Wirelog reads the newest matching posts from the [public Telegram feed](https://t.me/s/NewListingsFeed). It recognizes Bithumb spot listings alongside the Listing Trader bot’s headline rules for Binance spot, futures and Alpha 2.0, Coinbase spot and roadmap, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.
 
-Click any field’s text to copy it. Click empty space in a signal row to open the candle viewer at the post’s publication second in UTC+03:30 with **10-second candles**. Return to Listing Signals to see the loaded table again. On GitHub Pages, each signal lookup runs in GitHub Actions and saves its result under `signals/` on the public archive branch.
+The **Currency** column shows the quote currencies for the row’s ticker, such as **KRW, BTC, USDT**. Wirelog checks the message first and then the linked announcement. A dash means it could not confirm a currency.
+
+Click the message text to open the original Telegram post. Use **↗** to open its announcement when available, or **Copy** to copy the full message. Clicking another field copies its value. Click empty space in a signal row to open the candle viewer at the post’s publication second in UTC+03:30 with **10-second candles**. Return to Listing Signals to see the loaded table again. On GitHub Pages, each signal lookup runs in GitHub Actions and saves its result under `signals/` on the public archive branch.
 
 ## Candle viewer
 

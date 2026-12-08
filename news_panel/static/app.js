@@ -196,7 +196,7 @@ function historyPage(version) {
   loadHistory(version);
 }
 
-const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market"];
+const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
 const signals = {count: "20", result: null, loading: false, error: ""};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
@@ -210,14 +210,26 @@ if (!hosted) {
   } catch { /* Storage is optional. */ }
 }
 
+function signalMessage(row) {
+  const announcement = external(row.announcement_url);
+  const newTab = 'target="_blank" rel="noopener noreferrer"';
+  const arrow = announcement
+    ? `<a class="signal-action" href="${esc(announcement.href)}" ${newTab} aria-label="Open announcement" title="Open announcement">↗</a>`
+    : "";
+  return `<a class="signal-message" href="https://t.me/NewListingsFeed/${query(row.id)}" ${newTab} title="Open message in Telegram">${esc(row.text)}</a> ` +
+    `<span class="signal-actions">${arrow}<button class="signal-action signal-copy" type="button" data-copy-message aria-label="Copy message text" title="Copy message text">Copy</button></span>`;
+}
+
 function signalRow(row) {
   const at = postTimestamp(row.timestamp).slice(0, 19);
   const params = new URLSearchParams({coin: row.ticker, at, interval: "10s"});
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
-  const cells = [row.text, at.replace("T", " "), row.exchange, row.ticker, row.action, row.market || "—"];
+  const cells = [row.text, at.replace("T", " "), row.exchange, row.ticker, row.action, row.market || "—", row.currency || "—"];
   return "<tr>" + cells.map((value, i) => {
     const access = i === 3 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
-    return `<td><a href="${href}" ${access}></a><span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span></td>`;
+    const content = i === 0 ? signalMessage(row)
+      : `<span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span>`;
+    return `<td><a class="signal-chart-link" href="${href}" ${access}></a>${content}</td>`;
   }).join("") + "</tr>";
 }
 
@@ -246,7 +258,7 @@ function updateSignalStatus() {
 }
 
 function signalsPage() {
-  main.innerHTML = title("Listing Signals", "Posts from @NewListingsFeed. Click text to copy it. Click empty space in a row to open its 10-second chart.") +
+  main.innerHTML = title("Listing Signals", "Click a message to open it in Telegram. Click another field to copy it, or empty space in the row to open its 10-second chart.") +
     `<form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
@@ -549,7 +561,7 @@ document.addEventListener("submit", async event => {
   finally { state.busy = false; if (byId("start-job")) byId("start-job").disabled = !state.enabled.size; }
 });
 document.addEventListener("keydown", event => {
-  if ((event.key === "Enter" || event.key === " ") && event.target.matches(".signal-copy")) {
+  if ((event.key === "Enter" || event.key === " ") && event.target.matches("span.signal-copy")) {
     event.preventDefault();
     if (!event.repeat) event.target.click();
   }
@@ -557,9 +569,11 @@ document.addEventListener("keydown", event => {
 document.addEventListener("click", async event => {
   const copy = event.target.closest(".signal-copy");
   if (copy) {
-    if (event.detail > 0 && window.getSelection()?.isCollapsed === false) return;
+    const messageButton = copy.hasAttribute("data-copy-message");
+    if (!messageButton && event.detail > 0 && window.getSelection()?.isCollapsed === false) return;
     try {
-      await navigator.clipboard.writeText(copy.textContent);
+      const source = messageButton ? copy.closest("td").querySelector(".signal-message") : copy;
+      await navigator.clipboard.writeText(source.textContent);
       announce("Copied.");
     } catch {
       announce("Copy failed. Select the text and copy it manually.");

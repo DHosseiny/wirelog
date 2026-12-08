@@ -1,10 +1,13 @@
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import requests
 from bs4 import BeautifulSoup
 
+from .announcement_currency import announcement_currency, announcement_urls
+from .listing_currency import listing_currency
 from .sources.base import HTTP
 
 
@@ -18,7 +21,7 @@ NOTICES = {
     "listed on Coinbase spot": ("Coinbase", "Listing", "Spot"),
     "added to Coinbase roadmap": ("Coinbase", "Listing (roadmap)", None),
 }
-UPBIT = re.compile(r"listed on Upbit spot(?: \((?:KRW|BTC|USDT)(?:, *(?:KRW|BTC|USDT))*\))?")
+UPBIT = re.compile(r"listed on Upbit spot(?: \((?P<quotes>(?:KRW|BTC|USDT)(?:, *(?:KRW|BTC|USDT))*)\))?")
 HEADLINE = re.compile(r"(\$[^\s,・]+(?:,[ \t]*\$[^\s,・]+)*)[ \t]+([^・]+?)[ \t]*・?")
 POST_ID = re.compile(r"NewListingsFeed/([1-9][0-9]*)")
 # ECMAScript trimStart/trimEnd include the BOM and the Unicode space separators.
@@ -35,13 +38,14 @@ class SignalFeedError(RuntimeError):
 def parse_signal(text):
     # Match the trading bot's case-sensitive, first-line grammar. A ticker can
     # contain combining marks after its first Unicode letter or number.
-    headline = text.lstrip(JS_WHITESPACE).partition("\n")[0].rstrip(JS_WHITESPACE)
-    match = HEADLINE.fullmatch(headline)
+    headline, _, body = text.lstrip(JS_WHITESPACE).partition("\n")
+    match = HEADLINE.fullmatch(headline.rstrip(JS_WHITESPACE))
     if not match:
         return None
     notice = match[2]
     fields = NOTICES.get(notice)
-    if UPBIT.fullmatch(notice):
+    upbit = UPBIT.fullmatch(notice)
+    if upbit:
         fields = ("Upbit", "Listing", "Spot")
     if fields is None:
         return None
@@ -51,7 +55,11 @@ def parse_signal(text):
                 any(unicodedata.category(char)[0] not in "LMN" for char in ticker[1:])):
             return None
     exchange, action, market = fields
-    return {"ticker": tickers[0], "exchange": exchange, "action": action, "market": market}
+    if upbit and upbit["quotes"]:
+        currency = ", ".join(dict.fromkeys(code.strip() for code in upbit["quotes"].split(",")))
+    else:
+        currency = listing_currency(body, tickers[0], tickers[1:])
+    return {"ticker": tickers[0], "exchange": exchange, "action": action, "market": market, "currency": currency}
 
 
 def _page(content):
@@ -87,7 +95,13 @@ def _page(content):
             utc = timestamp.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         except (OverflowError, ValueError) as exc:
             raise SignalFeedError("Telegram returned an invalid message timestamp.") from exc
-        rows.append({"id": int(identity[1]), "text": text, "timestamp": utc, **fields})
+        links = (anchor["href"] for anchor in body.select("a[href]"))
+        urls = announcement_urls(links, fields["exchange"])
+        row = {"id": int(identity[1]), "text": text, "timestamp": utc,
+               "announcement_url": urls[0] if urls else None, **fields}
+        if not row["currency"]:
+            row["_announcement_urls"] = urls
+        rows.append(row)
     more = history.select_one(".tme_messages_more:not([data-after])")
     if more is None:
         return rows, None
@@ -95,6 +109,15 @@ def _page(content):
     if not re.fullmatch(r"[1-9][0-9]*", cursor):
         raise SignalFeedError("Telegram returned an invalid history cursor.")
     return rows, int(cursor)
+
+
+def _fill_currency(row):
+    for url in row.pop("_announcement_urls", ()):
+        currency = announcement_currency(url, row["ticker"], row["exchange"])
+        if currency:
+            row["currency"] = currency
+            break
+    return row
 
 
 def collect_signals(count):
@@ -126,4 +149,5 @@ def collect_signals(count):
             if older is None:
                 break
             before = older
-    return {"rows": rows}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return {"rows": list(pool.map(_fill_currency, rows))}

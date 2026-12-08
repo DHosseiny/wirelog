@@ -9,23 +9,26 @@ from news_panel import signals
 from news_panel.app import create_app
 
 
-@pytest.mark.parametrize("headline,ticker,exchange,action,market", [
-    ("$ORBIO added to Robinhood assets・", "ORBIO", "Robinhood", "Listing", None),
-    ("\n$AXIS live on Binance Alpha 2.0・\n$OTHER listed on Upbit spot", "AXIS", "Binance", "Listing", "Alpha"),
-    ("$哈基米, $PONS listed on Binance futures", "哈基米", "Binance", "Listing", "Futures"),
-    ("$A\u0301,\t$9A, $A\u0301 listed on Binance spot", "A\u0301", "Binance", "Listing", "Spot"),
-    ("$FIGHT listed on Bithumb spot・", "FIGHT", "Bithumb", "Listing", "Spot"),
-    ("$ON, $SANC, $SQD listed on Bithumb spot", "ON", "Bithumb", "Listing", "Spot"),
-    ("$ONE listed on Coinbase spot ・", "ONE", "Coinbase", "Listing", "Spot"),
-    ("$AXIS, $PEARL added to Coinbase roadmap・", "AXIS", "Coinbase", "Listing (roadmap)", None),
-    ("$REZ listed on Upbit spot", "REZ", "Upbit", "Listing", "Spot"),
-    ("$PYUSD listed on Upbit spot (KRW)・", "PYUSD", "Upbit", "Listing", "Spot"),
-    ("\ufeff$REZ listed on Upbit spot\r\nLater update", "REZ", "Upbit", "Listing", "Spot"),
-    ("$PYUSD, $JPYC listed on Upbit spot (KRW, BTC,USDT)・", "PYUSD", "Upbit", "Listing", "Spot"),
+@pytest.mark.parametrize("headline,ticker,exchange,action,market,currency", [
+    ("$ORBIO added to Robinhood assets・", "ORBIO", "Robinhood", "Listing", None, None),
+    ("\n$AXIS live on Binance Alpha 2.0・\n$OTHER listed on Upbit spot", "AXIS", "Binance", "Listing", "Alpha", None),
+    ("$哈基米, $PONS listed on Binance futures", "哈基米", "Binance", "Listing", "Futures", None),
+    ("$A\u0301,\t$9A, $A\u0301 listed on Binance spot", "A\u0301", "Binance", "Listing", "Spot", None),
+    ("$FIGHT listed on Bithumb spot・", "FIGHT", "Bithumb", "Listing", "Spot", None),
+    ("$ON, $SANC, $SQD listed on Bithumb spot", "ON", "Bithumb", "Listing", "Spot", None),
+    ("$ONE listed on Coinbase spot ・", "ONE", "Coinbase", "Listing", "Spot", None),
+    ("$AXIS, $PEARL added to Coinbase roadmap・", "AXIS", "Coinbase", "Listing (roadmap)", None, None),
+    ("$REZ listed on Upbit spot", "REZ", "Upbit", "Listing", "Spot", None),
+    ("$PYUSD listed on Upbit spot (KRW)・", "PYUSD", "Upbit", "Listing", "Spot", "KRW"),
+    ("\ufeff$REZ listed on Upbit spot\r\nLater update", "REZ", "Upbit", "Listing", "Spot", None),
+    ("$PYUSD, $JPYC listed on Upbit spot (KRW, BTC,USDT)・", "PYUSD", "Upbit", "Listing", "Spot", "KRW, BTC, USDT"),
+    ("$MON listed on Binance spot・\nPairs: MON/USDT, MON/USDC and MON/TRY", "MON", "Binance", "Listing", "Spot",
+     "USDT, USDC, TRY"),
+    ("$BTC listed on Coinbase spot ・\nTrading BTC-USD", "BTC", "Coinbase", "Listing", "Spot", "USD"),
 ])
-def test_listing_headlines_and_first_ticker(headline, ticker, exchange, action, market):
+def test_listing_headlines_and_first_ticker(headline, ticker, exchange, action, market, currency):
     assert signals.parse_signal(headline) == {
-        "exchange": exchange, "action": action, "market": market, "ticker": ticker,
+        "exchange": exchange, "action": action, "market": market, "ticker": ticker, "currency": currency,
     }
 
 
@@ -84,7 +87,27 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     assert rows[1]["exchange"] == "Bithumb" and rows[1]["ticker"] == "FIGHT"
     assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
                        "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "exchange": "Upbit",
-                       "action": "Listing", "market": "Spot"}
+                       "action": "Listing", "market": "Spot", "currency": "KRW", "announcement_url": None}
+
+
+def test_currency_lookup_uses_links_only_for_requested_signals_missing_currency(monkeypatch):
+    source = "https://upbit.com/service_center/notice?id=1234"
+    summary = "https://newlistings.pro/listings/upbit/one-123"
+    body = f'<a href="{summary}">$ONE, $TWO listed on Upbit spot</a><a href="{source}">・</a>'
+    known = message(5, f'<a href="{source}">$THREE listed on Upbit spot (KRW)</a>')
+    telegram(monkeypatch, {None: page(known, message(4, body), message(4, body), message(3, body))})
+    lookups = []
+
+    def lookup(url, ticker, exchange):
+        lookups.append((url, ticker, exchange))
+        return "BTC, USDT" if url == summary else None
+
+    monkeypatch.setattr(signals, "announcement_currency", lookup)
+    rows = signals.collect_signals(2)["rows"]
+    assert [(row["id"], row["currency"], row["announcement_url"]) for row in rows] == [
+        (5, "KRW", source), (4, "BTC, USDT", source)]
+    assert lookups == [(source, "ONE", "Upbit"), (summary, "ONE", "Upbit")]
+    assert all("_announcement_urls" not in row for row in rows)
 
 
 def test_exhaustion_and_no_match_pages(monkeypatch):
