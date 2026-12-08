@@ -5,7 +5,7 @@ const {join} = require("node:path");
 const vm = require("node:vm");
 
 const script = file => readFileSync(join(__dirname, "../news_panel/static", file), "utf8");
-const config = {repository: "owner/wirelog", sources: [], google: {}, date_range: true};
+const config = {repository: "owner/wirelog", sources: [], google: {}, date_range: true, signal_exchanges: ["Upbit"]};
 const query = new URLSearchParams({coin: "BTC", at: "2026-03-20T09:05:11", interval: "10s", sourceMode: "single"});
 const fastPoll = (fn, delay) => setTimeout(fn, delay === 5000 ? 0 : delay);
 
@@ -87,12 +87,12 @@ test("caller, navigation, disconnect and queue timeout cancel pending lookups", 
   }
 });
 
-test("the signals tab requests the entered count and reads that run's rows from its own archive", async () => {
+test("the signals tab requests the selected exchange and count and reads that run's rows", async () => {
   const rows = [{ticker: "XYZ", exchange: "Upbit"}];
   let polls = 0;
   const app = await connected((path, options) => {
     if (path.endsWith("signals.yml/dispatches")) {
-      assert.deepEqual(JSON.parse(options.body), {ref: "main", inputs: {request: '{"count":37}'}});
+      assert.deepEqual(JSON.parse(options.body), {ref: "main", inputs: {request: '{"count":37,"exchange":"Upbit"}'}});
       return Response.json({workflow_run_id: 902});
     }
     if (path.endsWith("actions/runs/902")) {
@@ -102,7 +102,7 @@ test("the signals tab requests the entered count and reads that run's rows from 
     assert.equal(path, "/repos/owner/wirelog/contents/signals/902.json");
     return Response.json({rows});
   });
-  const lookup = app.request("/api/signals?count=37");
+  const lookup = app.request("/api/signals?count=37&exchange=Upbit");
   app.cancelCandles();
   assert.deepEqual(await lookup, {rows});
   assert.equal(polls, 2);
@@ -121,6 +121,7 @@ test("signals lookup rejects invalid counts before dispatch and surfaces archive
   for (const invalid of ["0", "-2", "1.5", "nan"]) {
     await assert.rejects(app.request(`/api/signals?count=${invalid}`), /positive whole number/);
   }
+  await assert.rejects(app.request("/api/signals?exchange=Unknown"), /supported exchange/);
   await assert.rejects(app.request("/api/signals"), /Telegram is unavailable/);
 });
 

@@ -119,6 +119,22 @@ def test_exhaustion_and_no_match_pages(monkeypatch):
     assert cursors == [None, 8]
 
 
+def test_exchange_selection_collects_requested_matches_across_pages(tmp_path, monkeypatch):
+    cursors = telegram(monkeypatch, {
+        None: page(message(9, "$A listed on Upbit spot"), message(8, "$B listed on Upbit spot"), before=8),
+        8: page(message(7, "$C added to Coinbase roadmap"), message(6, "$D listed on Upbit spot"), before=6),
+        6: page(message(5, "$E listed on Coinbase spot"), before=5),
+    })
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        exchanges = client.get("/api/config").json()["signal_exchanges"]
+        assert exchanges == ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]
+        assert client.get("/api/signals", params={"exchange": "unknown"}).status_code == 422
+        response = client.get("/api/signals", params={"count": 2, "exchange": "Coinbase"})
+        assert response.status_code == 200
+        assert [row["id"] for row in response.json()["rows"]] == [7, 5]
+    assert cursors == [None, 8, 6]
+
+
 def test_empty_history(monkeypatch):
     telegram(monkeypatch, {None: page('<div class="tme_no_messages_found">No posts found</div>')})
     assert signals.collect_signals(1) == {"rows": []}
@@ -149,8 +165,9 @@ def test_bad_upstream_is_reported(monkeypatch, pages, error):
 def test_api_default_count_validation_and_upstream_error(tmp_path, monkeypatch):
     counts = []
 
-    def collect(count):
+    def collect(count, exchange=None):
         counts.append(count)
+        assert exchange is None
         if count == 7:
             raise signals.SignalFeedError("Telegram is rate limiting requests. Try again later.")
         return {"rows": []}

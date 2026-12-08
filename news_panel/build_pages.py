@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 from .app import ADAPTERS, DEFAULTS, STATIC
+from .signals import SIGNAL_EXCHANGES
 from .sources.base import CHANNELS, HEADERS
 
 
@@ -38,6 +39,7 @@ def build(output, repository):
         shutil.copyfile(STATIC / filename, assets / filename)
     config = {
         "repository": repository, "headers": HEADERS, "date_range": True,
+        "signal_exchanges": SIGNAL_EXCHANGES,
         "sources": [{"id": key, "name": CHANNELS[key], "defaults": DEFAULTS[key],
                      "filters": [{"id": value, "label": label} for value, label in adapter.FILTERS]}
                     for key, adapter in ADAPTERS.items()],

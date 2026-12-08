@@ -4,7 +4,9 @@ Wirelog collects the latest N posts or every post in a date range across the sou
 
 ## Listing signals
 
-Open **Listing Signals**, enter a count (default **20**), and choose **Load signals**. Wirelog reads the newest matching posts from the [public Telegram feed](https://t.me/s/NewListingsFeed). It recognizes Bithumb spot listings alongside the Listing Trader bot’s headline rules for Binance spot, futures and Alpha 2.0, Coinbase spot and roadmap, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.
+Open **Listing Signals**, enter a count (default **20**), select an exchange or **All exchanges**, and choose **Load signals**. Wirelog reads the newest matching posts from the [public Telegram feed](https://t.me/s/NewListingsFeed). Changing **Exchange** after loading filters the current rows immediately. Choose **Load signals** again to fetch the requested count for the new selection.
+
+Wirelog recognizes Bithumb spot listings alongside the Listing Trader bot’s headline rules for Binance spot, futures and Alpha 2.0, Coinbase spot and roadmap, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.
 
 The **Currency** column shows the quote currencies for the row’s ticker, such as **KRW, BTC, USDT**. Wirelog checks the message first and then the linked announcement. A dash means it could not confirm a currency.
 

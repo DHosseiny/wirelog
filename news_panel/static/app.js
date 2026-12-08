@@ -197,12 +197,12 @@ function historyPage(version) {
 }
 
 const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
-const signals = {count: "20", result: null, loading: false, error: ""};
+const signals = {count: "20", exchange: "", result: null, loading: false, error: ""};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
 function cacheSignals() {
-  if (!hosted) {
-    try { sessionStorage.setItem(signalCacheKey, JSON.stringify(signals.result)); }
+  if (!hosted && signals.result) {
+    try { sessionStorage.setItem(signalCacheKey, JSON.stringify({...signals.result, exchange: signals.exchange})); }
     catch { /* The in-memory table remains available if storage is full. */ }
   }
 }
@@ -213,6 +213,7 @@ if (!hosted) {
     if (Number.isSafeInteger(saved?.requested) && saved.requested > 0 && Array.isArray(saved.rows)) {
       signals.result = saved;
       signals.count = String(saved.requested);
+      signals.exchange = saved.exchange || "";
     }
   } catch { /* Storage is optional. */ }
 }
@@ -252,12 +253,7 @@ function signalTable(rows) {
 
 function updateSignalResults() {
   const rows = signals.result?.rows || [];
-  const exchanges = [...new Set(rows.map(row => row.exchange).filter(Boolean))].sort();
-  const filter = byId("signal-exchange");
-  filter.innerHTML = '<option value="">All exchanges</option>' +
-    exchanges.map(exchange => `<option value="${esc(exchange)}">${esc(exchange)}</option>`).join("");
-  filter.value = signals.result?.exchange || "";
-  const visible = filter.value ? rows.filter(row => row.exchange === filter.value) : rows;
+  const visible = signals.exchange ? rows.filter(row => row.exchange === signals.exchange) : rows;
   byId("signals-results").innerHTML = signalTable(visible);
   updateSignalStatus(visible.length);
 }
@@ -267,18 +263,25 @@ function updateSignalStatus(visibleCount) {
   button.disabled = signals.loading;
   button.textContent = signals.loading ? "Loading…" : signals.error ? "Retry" : "Load signals";
   byId("signal-count").disabled = signals.loading;
-  byId("signal-exchange").disabled = signals.loading || !signals.result?.rows.length;
+  byId("signal-exchange").disabled = signals.loading;
   const status = byId("signals-status");
   status.classList.toggle("error-box", Boolean(signals.error));
   if (signals.error) status.textContent = signals.error;
   else if (signals.loading) status.textContent = hosted ? "Collecting signals through GitHub Actions…" : "Collecting signals from Telegram…";
   else if (signals.result) {
-    const {rows, requested, exchange} = signals.result;
-    const total = `${number(rows.length)} ${rows.length === 1 ? "signal" : "signals"}`;
-    const summary = exchange ? `Showing ${number(visibleCount)} of ${total} · ${exchange}` : total;
+    const {rows, requested, loadedExchange} = signals.result;
+    const {exchange} = signals;
+    if (exchange && exchange !== loadedExchange && !visibleCount) {
+      status.textContent = `No ${exchange} signals in the loaded results. Use Load signals to fetch them.`;
+      return;
+    }
+    const scope = loadedExchange ? loadedExchange + " " : "";
+    const total = `${number(rows.length)} ${scope}${rows.length === 1 ? "signal" : "signals"}`;
+    const filtered = exchange && exchange !== loadedExchange;
+    const summary = filtered ? `Showing ${number(visibleCount)} of ${total} · ${exchange}` : total;
     if (rows.length < requested) {
-      status.textContent = (exchange ? summary + ". " : "") +
-        `Found ${number(rows.length)} of ${number(requested)} requested signals. Reached the start of the available history.`;
+      status.textContent = (filtered ? summary + ". " : "") +
+        `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals. Reached the start of the available history.`;
     } else status.textContent = `${summary} · Newest first`;
   } else status.textContent = "";
 }
@@ -287,9 +290,13 @@ function signalsPage() {
   main.innerHTML = title("Listing Signals", "Click a message to open it in Telegram. Click another field to copy it, or empty space in the row to open its 10-second chart.") +
     `<form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
-    <button class="primary" id="load-signals" type="submit">Load signals</button>
-    <div><label class="field-name" for="signal-exchange">Exchange</label><select id="signal-exchange"></select></div></form>
+    <div><label class="field-name" for="signal-exchange">Exchange</label><select id="signal-exchange"></select></div>
+    <button class="primary" id="load-signals" type="submit">Load signals</button></form>
     <p id="signals-status" class="caption" role="status"></p><div id="signals-results"></div>`;
+  const filter = byId("signal-exchange");
+  filter.innerHTML = '<option value="">All exchanges</option>' + state.config.signal_exchanges
+    .map(exchange => `<option value="${esc(exchange)}">${esc(exchange)}</option>`).join("");
+  filter.value = signals.exchange;
   updateSignalResults();
 }
 
@@ -306,9 +313,11 @@ async function loadSignals() {
   signals.loading = true;
   updateSignalStatus();
   try {
-    const {rows} = await request(`/api/signals?count=${count}`);
-    const exchange = signals.result?.exchange;
-    signals.result = {requested: count, rows, exchange: rows.some(row => row.exchange === exchange) ? exchange : ""};
+    const params = new URLSearchParams({count});
+    const exchange = signals.exchange;
+    if (exchange) params.set("exchange", exchange);
+    const {rows} = await request(`/api/signals?${params}`);
+    signals.result = {requested: count, rows, loadedExchange: exchange};
     cacheSignals();
   } catch (error) {
     signals.error = message(error);
@@ -540,7 +549,8 @@ document.addEventListener("change", event => {
     syncSources();
     document.querySelector(`[data-source="${CSS.escape(input.dataset.source)}"]`)?.focus();
   } else if (input.id === "signal-exchange") {
-    signals.result.exchange = input.value;
+    signals.exchange = input.value;
+    signals.error = "";
     cacheSignals();
     updateSignalResults();
   } else if (input.dataset.choice) choose(input);

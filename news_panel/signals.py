@@ -21,6 +21,7 @@ NOTICES = {
     "listed on Coinbase spot": ("Coinbase", "Listing", "Spot"),
     "added to Coinbase roadmap": ("Coinbase", "Listing (roadmap)", None),
 }
+SIGNAL_EXCHANGES = sorted({fields[0] for fields in NOTICES.values()} | {"Upbit"})
 UPBIT = re.compile(r"listed on Upbit spot(?: \((?P<quotes>(?:KRW|BTC|USDT)(?:, *(?:KRW|BTC|USDT))*)\))?")
 HEADLINE = re.compile(r"(\$[^\s,・]+(?:,[ \t]*\$[^\s,・]+)*)[ \t]+([^・]+?)[ \t]*・?")
 POST_ID = re.compile(r"NewListingsFeed/([1-9][0-9]*)")
@@ -62,7 +63,7 @@ def parse_signal(text):
     return {"ticker": tickers[0], "exchange": exchange, "action": action, "market": market, "currency": currency}
 
 
-def _page(content):
+def _page(content, exchange=None):
     history = BeautifulSoup(content, "lxml", from_encoding="utf-8").select_one(".tgme_channel_history")
     if history is None:
         raise SignalFeedError("Telegram did not return the channel history.")
@@ -83,7 +84,7 @@ def _page(content):
             image.replace_with(image["alt"])
         text = body.get_text()
         fields = parse_signal(text)
-        if fields is None:
+        if fields is None or (exchange is not None and fields["exchange"] != exchange):
             continue
         published = message.select_one(".tgme_widget_message_date time[datetime]")
         try:
@@ -120,9 +121,11 @@ def _fill_currency(row):
     return row
 
 
-def collect_signals(count):
+def collect_signals(count, exchange=None):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
+    if exchange is not None and exchange not in SIGNAL_EXCHANGES:
+        raise ValueError("Choose a supported exchange.")
     rows = []
     seen = set()
     before = None
@@ -136,7 +139,7 @@ def collect_signals(count):
                 if exc.response is not None and exc.response.status_code == 429:
                     raise SignalFeedError("Telegram is rate limiting requests. Try again later.") from exc
                 raise SignalFeedError("Could not retrieve the Telegram channel. Try again.") from exc
-            batch, older = _page(response.content)
+            batch, older = _page(response.content, exchange)
             if older is not None and before is not None and older >= before:
                 raise SignalFeedError("Telegram history pagination stopped advancing.")
             for row in sorted(batch, key=lambda row: row["id"], reverse=True):

@@ -5,7 +5,8 @@ const {join} = require("node:path");
 const vm = require("node:vm");
 
 const script = readFileSync(join(__dirname, "../news_panel/static/app.js"), "utf8");
-const config = {date_range: true, google: {}, sources: []};
+const config = {date_range: true, google: {}, sources: [],
+  signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]};
 const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
   ticker: "甲", exchange: "Upbit", action: "Listing", market: "Spot", currency: "KRW, BTC, USDT",
   announcement_url: "https://upbit.com/service_center/notice?id=1234"};
@@ -54,25 +55,39 @@ test("cached signals without valid announcement URLs still show Telegram and cop
 });
 
 for (const isHosted of [false, true]) {
-  test(`${isHosted ? "hosted" : "local"} exchange filter narrows the loaded signals and resets when an exchange disappears`, async () => {
-    let requests = 0;
+  test(`${isHosted ? "hosted" : "local"} exchange selection scopes lookups and filters loaded signals`, async () => {
+    const requests = [];
     const binance = {...row, id: 41, text: "$B listed on Binance spot", exchange: "Binance"};
     const rows = [row, binance, {...row, id: 40}];
     const storage = new Map();
     const request = async path => {
-      assert.equal(path, "/api/signals?count=3");
-      return {rows: ++requests === 1 ? rows : [binance]};
+      requests.push(path);
+      const exchange = new URL(path, "https://wirelog.test").searchParams.get("exchange");
+      return {rows: exchange ? rows.filter(signal => signal.exchange === exchange) : rows};
     };
     let panel = await openPanel(isHosted, storage, request);
     const field = id => panel.document.getElementById(id);
     const visibleIds = () => [...field("signals-results").innerHTML.matchAll(/href="https:\/\/t\.me\/NewListingsFeed\/(\d+)"/g)]
       .map(match => Number(match[1]));
-    field("signal-count").value = "3";
-    await panel.submit();
     assert.match(panel.main.innerHTML, /<select\b[^>]*id="signal-exchange"/);
-    const options = () => [...field("signal-exchange").innerHTML.matchAll(/<option\b[^>]*>(.*?)<\/option>/g)]
-      .map(match => match[1]).sort();
-    assert.deepEqual(options(), ["All exchanges", "Binance", "Upbit"]);
+    function checkExchangeChoices(selected) {
+      const select = field("signal-exchange");
+      assert.equal(select.disabled, false);
+      assert.equal(select.value, selected);
+      const options = [...select.innerHTML.matchAll(/<option\b[^>]*>(.*?)<\/option>/g)].map(match => match[1]);
+      assert.deepEqual(options, ["All exchanges", ...config.signal_exchanges]);
+    }
+    checkExchangeChoices("");
+    field("signal-count").value = "3";
+    panel.change("signal-exchange", "Upbit");
+    assert.deepEqual(requests, []);
+    await panel.submit();
+    assert.deepEqual(requests, ["/api/signals?count=3&exchange=Upbit"]);
+    checkExchangeChoices("Upbit");
+    assert.deepEqual(visibleIds(), [42, 40]);
+    panel.change("signal-exchange", "");
+    await panel.submit();
+    checkExchangeChoices("");
     assert.deepEqual(visibleIds(), [42, 41, 40]);
     panel.change("signal-exchange", "Upbit");
     assert.deepEqual(visibleIds(), [42, 40]);
@@ -89,14 +104,17 @@ for (const isHosted of [false, true]) {
     assert.deepEqual(visibleIds(), [42, 40]);
     panel.change("signal-exchange", "");
     assert.deepEqual(visibleIds(), [42, 41, 40]);
-    panel.change("signal-exchange", "Upbit");
-    assert.equal(requests, 1);
+    panel.change("signal-exchange", "Bithumb");
+    assert.deepEqual(visibleIds(), []);
+    checkExchangeChoices("Bithumb");
+    assert.equal(requests.length, 2);
     field("signal-count").value = "3";
     await panel.submit();
-    assert.equal(field("signal-exchange").value, "");
-    assert.deepEqual(options(), ["All exchanges", "Binance"]);
-    assert.deepEqual(visibleIds(), [41]);
-    assert.equal(requests, 2);
+    checkExchangeChoices("Bithumb");
+    assert.deepEqual(visibleIds(), []);
+    assert.deepEqual(requests, [
+      "/api/signals?count=3&exchange=Upbit", "/api/signals?count=3", "/api/signals?count=3&exchange=Bithumb",
+    ]);
   });
 
   test(`${isHosted ? "hosted" : "local"} signals link messages and announcements, copy fields, and retain chart history`, async () => {
