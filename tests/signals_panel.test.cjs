@@ -54,7 +54,7 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   const detectionCells = [...table.matchAll(/<tr>(.*?)<\/tr>/gs)]
     .map(match => [...match[1].matchAll(/<td>(.*?)<\/td>/gs)]).filter(cells => cells.length);
   assert.equal(detectionCells.length, 2);
-  for (const cells of detectionCells) assert.match(cells[2][1], />—<\/span>$/);
+  for (const cells of detectionCells) assert.match(cells[1][1], />—<\/span>$/);
   assert.doesNotMatch(table, /aria-label="Open announcement"|javascript:/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/43"/);
@@ -212,7 +212,7 @@ for (const isHosted of [false, true]) {
     const cells = [...table.matchAll(/<td>(.*?)<\/td>/gs)].map(match => match[1]);
     const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));
     assert.match(table, /<th scope="col">Currency<\/th>/);
-    assert.match(table, /<th scope="col">Detected time \(UTC\+03:30\)<\/th>/);
+    assert.match(table, /<th scope="col">Detected time \(UTC\+03:30\)<\/th><th scope="col">Message timestamp \(UTC\+03:30\)<\/th>/);
     assert.equal(links.length, 8);
     assert.ok(links.every(Boolean), "Every cell has a separate chart link for its empty space");
     assert.equal(new Set(links.map(link => link[1])).size, 1);
@@ -259,7 +259,7 @@ for (const isHosted of [false, true]) {
         closest: selector => selector === ".signal-copy" ? control : null};
       await panel.click(control);
     }
-    assert.deepEqual(panel.copied, [row.text, "2026-12-03 00:45:07", "2026-12-03 00:45:06.123456",
+    assert.deepEqual(panel.copied, [row.text, "2026-12-03 00:45:06.123456", "2026-12-03 00:45:07",
       row.exchange, row.ticker, row.action, row.market, row.currency]);
     assert.equal(panel.location.hash, "#signals");
     const target = links[0][1].replaceAll("&amp;", "&");

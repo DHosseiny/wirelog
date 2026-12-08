@@ -196,7 +196,7 @@ function historyPage(version) {
   loadHistory(version);
 }
 
-const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, `Detected time (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
+const signalHeaders = ["Message text", `Detected time (${displayZone})`, `Message timestamp (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
 const openSignalCharts = new Map();
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
@@ -253,7 +253,7 @@ function signalRow(row, index) {
   const at = postTimestamp(row.timestamp).slice(0, 19);
   const params = new URLSearchParams({coin: row.ticker, at, interval: "10s"});
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
-  const cells = [row.text, at.replace("T", " "), signalDetectedTime(row.detected_at), row.exchange, row.ticker, row.action, row.market || "—", row.currency || "—"];
+  const cells = [row.text, signalDetectedTime(row.detected_at), at.replace("T", " "), row.exchange, row.ticker, row.action, row.market || "—", row.currency || "—"];
   const chartId = `signal-chart-${index}`;
   const toggle = `<button class="signal-action signal-toggle" type="button" data-signal-chart="${index}" aria-controls="${chartId}" aria-expanded="false"
     aria-label="CryptoListing.ws chart for ${esc(row.ticker)}" title="Show or hide CryptoListing.ws chart">
