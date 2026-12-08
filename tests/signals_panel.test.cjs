@@ -9,7 +9,8 @@ const config = {date_range: true, google: {}, sources: [],
   signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]};
 const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
   ticker: "甲", exchange: "Upbit", action: "Listing", market: "Spot", currency: "KRW, BTC, USDT",
-  announcement_url: "https://upbit.com/service_center/notice?id=1234"};
+  announcement_url: "https://upbit.com/service_center/notice?id=1234",
+  newlistings_url: "https://newlistings.pro/listings/upbit/one-F7Qr29"};
 
 async function openPanel(isHosted, storage, request) {
   const handlers = {}, main = {}, fields = new Map(), copied = [];
@@ -55,6 +56,26 @@ test("cached signals without valid announcement URLs still show Telegram and cop
 });
 
 for (const isHosted of [false, true]) {
+  test(`${isHosted ? "hosted" : "local"} NewListings buttons require a listing page and support older results`, async () => {
+    const rows = [
+      {...row, newlistings_url: undefined},
+      {...row, newlistings_url: "https://example.com/listings/upbit/one-F7Qr29"},
+      {...row, newlistings_url: "https://newlistings.pro/"},
+      {...row, newlistings_url: undefined, announcement_url: row.newlistings_url},
+    ];
+    const panel = await openPanel(isHosted, new Map(), async () => ({rows}));
+    panel.document.getElementById("signal-count").value = String(rows.length);
+    await panel.submit();
+    const table = panel.document.getElementById("signals-results").innerHTML;
+    const messageCells = [...table.matchAll(/<tr><td>(.*?)<\/td>/gs)].map(match => match[1]);
+    assert.equal(messageCells.length, rows.length);
+    const listingLink = /<a\b[^>]*\baria-label="Open listing on NewListings"[^>]*>/;
+    for (const cell of messageCells.slice(0, -1)) assert.doesNotMatch(cell, listingLink);
+    const legacy = messageCells.at(-1).match(listingLink);
+    assert.ok(legacy);
+    assert.ok(legacy[0].includes(`href="${row.newlistings_url}"`));
+  });
+
   test(`${isHosted ? "hosted" : "local"} exchange selection scopes lookups and filters loaded signals`, async () => {
     const requests = [];
     const binance = {...row, id: 41, text: "$B listed on Binance spot", exchange: "Binance"};
@@ -144,11 +165,13 @@ for (const isHosted of [false, true]) {
     assert.match(links[3][0], /aria-label="Open 10-second chart/);
     const message = cells[0].match(/<a\b([^>]*\bclass="signal-message"[^>]*)>(.*?)<\/a>/s);
     const arrow = cells[0].match(/<a\b([^>]*\baria-label="Open announcement"[^>]*)>(.*?)<\/a>/s);
-    assert.ok(message && arrow);
+    const listing = cells[0].match(/<a\b([^>]*\baria-label="Open listing on NewListings"[^>]*)>(.*?)<\/a>/s);
+    assert.ok(message && arrow && listing);
     assert.match(message[1], /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
     assert.ok(arrow[1].includes(`href="${row.announcement_url}"`));
     assert.match(arrow[2], /↗/);
-    for (const attributes of [message[1], arrow[1]]) {
+    assert.ok(listing[1].includes(`href="${row.newlistings_url}"`));
+    for (const attributes of [message[1], arrow[1], listing[1]]) {
       assert.match(attributes, /target="_blank"/);
       assert.match(attributes, /rel="noopener noreferrer"/);
       assert.doesNotMatch(attributes, /signal-copy/);
@@ -157,6 +180,7 @@ for (const isHosted of [false, true]) {
     assert.equal(messageText, row.text);
     const button = cells[0].match(/<button\b([^>]*\bdata-copy-message\b[^>]*)>(.*?)<\/button>/s);
     assert.ok(button);
+    assert.ok(arrow.index < listing.index && listing.index < button.index);
     assert.match(button[1], /\bsignal-copy\b/);
     assert.match(button[1], /aria-label="Copy message text"/);
     assert.match(button[2], /^\s*<svg\b[^>]*\baria-hidden="true"[^>]*>.*<\/svg>\s*$/s);

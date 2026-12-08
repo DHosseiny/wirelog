@@ -39,7 +39,7 @@ def _supported(url, exchange):
         if host in EXCHANGE_HOSTS.get(exchange, ()):
             return True
         if host == DETAIL_HOST:
-            return parts.path.startswith(f"/listings/{exchange.lower()}/")
+            return bool(re.fullmatch(rf"/listings/{exchange.lower()}/[^/]+/?", parts.path))
         if host in {"x.com", "twitter.com"}:
             post = re.fullmatch(r"/(\w+)/status/\d+/?", parts.path)
             return bool(post and post[1].lower() in SOCIAL_ACCOUNTS.get(exchange, ()))

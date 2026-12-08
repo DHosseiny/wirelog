@@ -10,7 +10,7 @@ Wirelog recognizes Bithumb spot listings alongside the Listing Trader bot’s he
 
 The **Currency** column shows the quote currencies for the row’s ticker, such as **KRW, BTC, USDT**. Wirelog checks the message first and then the linked announcement. A dash means it could not confirm a currency.
 
-Click the message text to open the original Telegram post. Use **↗** to open its announcement when available, or the copy icon to copy the full message. Clicking another field copies its value. Click empty space in a signal row to open the candle viewer at the post’s publication second in UTC+03:30 with **10-second candles**. Return to Listing Signals to see the loaded table again. On GitHub Pages, each signal lookup runs in GitHub Actions and saves its result under `signals/` on the public archive branch.
+Click the message text to open the original Telegram post. The **↗** opens the announcement. The three-bar NewListings icon opens the coin’s listing page when the post includes one. The copy icon copies the full message. Clicking another field copies its value. Click empty space in a signal row to open the candle viewer at the post’s publication second in UTC+03:30 with **10-second candles**. Return to Listing Signals to see the loaded table again. On GitHub Pages, each signal lookup runs in GitHub Actions and saves its result under `signals/` on the public archive branch.
 
 ## Candle viewer
 

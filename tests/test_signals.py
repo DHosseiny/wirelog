@@ -87,7 +87,8 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     assert rows[1]["exchange"] == "Bithumb" and rows[1]["ticker"] == "FIGHT"
     assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
                        "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "exchange": "Upbit",
-                       "action": "Listing", "market": "Spot", "currency": "KRW", "announcement_url": None}
+                       "action": "Listing", "market": "Spot", "currency": "KRW",
+                       "announcement_url": None, "newlistings_url": None}
 
 
 def test_currency_lookup_uses_links_only_for_requested_signals_missing_currency(monkeypatch):
@@ -106,8 +107,21 @@ def test_currency_lookup_uses_links_only_for_requested_signals_missing_currency(
     rows = signals.collect_signals(2)["rows"]
     assert [(row["id"], row["currency"], row["announcement_url"]) for row in rows] == [
         (5, "KRW", source), (4, "BTC, USDT", source)]
+    assert [row["newlistings_url"] for row in rows] == [None, summary]
     assert lookups == [(source, "ONE", "Upbit"), (summary, "ONE", "Upbit")]
     assert all("_announcement_urls" not in row for row in rows)
+
+
+def test_newlistings_link_selects_the_exchange_listing_detail():
+    detail = "https://newlistings.pro/listings/binance/axis-105c055rtm4?utm_source=tg"
+    source = "https://x.com/BinanceWallet/status/123"
+    others = ["https://newlistings.pro/listings/binance/", "https://newlistings.pro/listings/upbit/other",
+              "https://newlistings.pro.example/listings/binance/other"]
+    body = "".join(f'<a href="{url}"></a>' for url in others)
+    body += f'<a href="{detail}">$AXIS live on Binance Alpha 2.0</a><a href="{source}">・</a>'
+    rows, _ = signals._page(page(message(5, body)).encode())
+    assert rows[0]["newlistings_url"] == detail
+    assert rows[0]["announcement_url"] == source
 
 
 def test_exhaustion_and_no_match_pages(monkeypatch):

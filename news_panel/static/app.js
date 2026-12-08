@@ -220,12 +220,21 @@ if (!hosted) {
 
 function signalMessage(row) {
   const announcement = external(row.announcement_url);
+  const listing = external(row.newlistings_url ?? row.announcement_url);
   const newTab = 'target="_blank" rel="noopener noreferrer"';
   const arrow = announcement
     ? `<a class="signal-action" href="${esc(announcement.href)}" ${newTab} aria-label="Open announcement" title="Open announcement">↗</a>`
     : "";
+  const listingLink = listing?.origin === "https://newlistings.pro" && /^\/listings\/[^/]+\/[^/]+\/?$/.test(listing.pathname)
+    ? `<a class="signal-action" href="${esc(listing.href)}" ${newTab} aria-label="Open listing on NewListings" title="Open listing on NewListings">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="#555" aria-hidden="true">
+          <rect x="1" y="14.4" width="5.8" height="9.6" rx="2.6"/>
+          <rect x="9.1" y="8.4" width="5.8" height="15.6" rx="2.6"/>
+          <rect x="17.2" y="0" width="5.8" height="24" rx="2.6"/>
+        </svg></a>`
+    : "";
   return `<a class="signal-message" href="https://t.me/NewListingsFeed/${query(row.id)}" ${newTab} title="Open message in Telegram">${esc(row.text)}</a> ` +
-    `<span class="signal-actions">${arrow}<button class="signal-action signal-copy" type="button" data-copy-message aria-label="Copy message text" title="Copy message text">
+    `<span class="signal-actions">${arrow}${listingLink}<button class="signal-action signal-copy" type="button" data-copy-message aria-label="Copy message text" title="Copy message text">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
         <rect x="5.5" y="5.5" width="8" height="9" rx="1.5"/><path d="M10.5 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v7A1.5 1.5 0 0 0 3 11.5h.5"/>
       </svg></button></span>`;

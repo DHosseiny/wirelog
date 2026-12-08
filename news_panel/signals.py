@@ -2,11 +2,12 @@ import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import requests
 from bs4 import BeautifulSoup
 
-from .announcement_currency import announcement_currency, announcement_urls
+from .announcement_currency import DETAIL_HOST, announcement_currency, announcement_urls
 from .listing_currency import listing_currency
 from .sources.base import HTTP
 
@@ -98,8 +99,10 @@ def _page(content, exchange=None):
             raise SignalFeedError("Telegram returned an invalid message timestamp.") from exc
         links = (anchor["href"] for anchor in body.select("a[href]"))
         urls = announcement_urls(links, fields["exchange"])
+        listing = next((url for url in urls if urlsplit(url).hostname == DETAIL_HOST), None)
         row = {"id": int(identity[1]), "text": text, "timestamp": utc,
-               "announcement_url": urls[0] if urls else None, **fields}
+               "announcement_url": urls[0] if urls else None,
+               "newlistings_url": listing, **fields}
         if not row["currency"]:
             row["_announcement_urls"] = urls
         rows.append(row)
