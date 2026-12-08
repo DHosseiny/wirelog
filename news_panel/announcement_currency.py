@@ -66,20 +66,28 @@ def _download(url):
         return bytes(body)
 
 
-def _upbit_currency(data, ticker):
-    body = data.get("body")
-    soup = BeautifulSoup(body if isinstance(body, str) else "", "lxml")
+def _market_table_currency(soup, ticker):
     asset_pattern = re.compile(rf"(?<![A-Z0-9]){re.escape(ticker)}(?![A-Z0-9])", re.I)
     for table in soup.select("table"):
-        headers = [th.get_text(strip=True) for th in table.select("tr:first-child th")]
-        if "마켓" not in headers or "디지털 자산" not in headers:
+        rows = table.select("tr")
+        if not rows:
             continue
-        market, asset = headers.index("마켓"), headers.index("디지털 자산")
-        for row in table.select("tr"):
-            cells = [td.get_text(" ", strip=True) for td in row.select("td")]
-            if len(cells) > max(market, asset) and asset_pattern.search(cells[asset]):
-                return listing_currency(f"Markets: {cells[market]}", ticker)
-    return listing_currency(data.get("title") or "", ticker)
+        headers = [cell.get_text(" ", strip=True).casefold() for cell in rows[0].find_all(["th", "td"], recursive=False)]
+        asset = next((i for i, h in enumerate(headers) if h in {"디지털 자산", "asset", "digital asset", "ticker"}), None)
+        market = next((i for i, h in enumerate(headers) if h in {"마켓", "market", "markets", "trading pairs"}), None)
+        if asset is None or market is None:
+            continue
+        quotes = []
+        for row in rows[1:]:
+            cells = row.find_all(["th", "td"], recursive=False)
+            if len(cells) > max(market, asset) and asset_pattern.search(cells[asset].get_text(" ", strip=True)):
+                markets = cells[market].get_text(" ", strip=True)
+                currency = listing_currency(f"Markets: {markets}", ticker)
+                if currency:
+                    quotes.extend(currency.split(", "))
+        if quotes:
+            return ", ".join(dict.fromkeys(quotes))
+    return None
 
 
 def _binance_text(node):
@@ -127,6 +135,17 @@ def _bithumb_currency(path, ticker):
     return None
 
 
+def _text_currency(soup, selectors, ticker):
+    for selector in selectors:
+        element = soup.select_one(selector)
+        if element is not None:
+            text = element.get("content") if element.name == "meta" else element.get_text(" ", strip=True)
+            currency = listing_currency(text or "", ticker)
+            if currency:
+                return currency
+    return None
+
+
 def _html_currency(content, ticker, exchange, host):
     soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
     if host == DETAIL_HOST:
@@ -143,14 +162,9 @@ def _html_currency(content, ticker, exchange, host):
                 currency = listing_currency(title, ticker)
                 if currency:
                     return currency
-    for selector in ('meta[property="og:title"]', "h1", "title", 'meta[property="og:description"]', "article", "main"):
-        element = soup.select_one(selector)
-        if element is not None:
-            text = element.get("content") if element.name == "meta" else element.get_text(" ", strip=True)
-            currency = listing_currency(text or "", ticker)
-            if currency:
-                return currency
-    return None
+    return (_text_currency(soup, ('meta[property="og:title"]', "h1", "title"), ticker)
+            or _market_table_currency(soup.select_one("article") or soup.select_one("main") or soup, ticker)
+            or _text_currency(soup, ('meta[property="og:description"]', "article", "main"), ticker))
 
 
 def _publisher_currency(parts, ticker):
@@ -159,7 +173,13 @@ def _publisher_currency(parts, ticker):
         if re.fullmatch(r"[a-fA-F0-9-]{1,36}", notice_id):
             data = _json(f"https://api-manager.upbit.com/api/v1/announcements/{notice_id}")
             if isinstance(data, dict) and isinstance(data.get("data"), dict):
-                return _upbit_currency(data["data"], ticker)
+                notice = data["data"]
+                body = notice.get("body")
+                if isinstance(body, str):
+                    currency = _market_table_currency(BeautifulSoup(body, "lxml"), ticker)
+                    if currency:
+                        return currency
+                return listing_currency(notice.get("title") or "", ticker)
     if parts.hostname == "feed.bithumb.com" and re.fullmatch(r"/notice/[0-9]+", parts.path):
         return _bithumb_currency(parts.path, ticker)
     if parts.hostname in EXCHANGE_HOSTS["Binance"] and "/support/announcement/" in parts.path:
@@ -178,7 +198,8 @@ def _publisher_currency(parts, ticker):
                 if isinstance(body, dict):
                     body = _binance_text(body)
                 if isinstance(body, str):
-                    return listing_currency(BeautifulSoup(body, "lxml").get_text(" ", strip=True), ticker)
+                    soup = BeautifulSoup(body, "lxml")
+                    return _market_table_currency(soup, ticker) or listing_currency(soup.get_text(" ", strip=True), ticker)
     if parts.hostname in {"x.com", "twitter.com"}:
         query = urlencode({"url": f"https://x.com{parts.path}", "omit_script": "true"})
         data = _json(f"https://publish.x.com/oembed?{query}")

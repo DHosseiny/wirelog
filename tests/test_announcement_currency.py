@@ -28,6 +28,27 @@ def test_upbit_quote_market_for_specific_asset(monkeypatch):
     assert notices.announcement_currency(url, "ON", "Upbit") == "KRW, BTC, USDT"
 
 
+def test_shared_upbit_notice_reads_each_assets_market_from_html(monkeypatch):
+    notice_id = "f44da668-4caa-45e2-ac09-1807191862b5"
+    url = f"https://www.upbit.com/service_center/notice?id={notice_id}&view=share"
+    html = """<article><h1>STABLE, OUSD, FDUSD 신규 거래지원 안내</h1>
+        <table><tr><th>디지털 자산</th><th>전일 종가</th></tr>
+        <tr><td>OUSD</td><td>1200 KRW</td></tr></table>
+        <table><tr><th>디지털 자산</th><th>마켓</th><th>네트워크</th></tr>
+        <tr><td>스테이블(STABLE)</td><td>KRW, BTC, USDT</td><td>Stable</td></tr>
+        <tr><td>오픈유에스디(OUSD)</td><td>BTC, USDT</td><td>Base</td></tr>
+        <tr><td>에프디유에스디(FDUSD)</td><td>BTC, USDT</td><td>Ethereum</td></tr></table></article>"""
+    def download(source):
+        if source == url:
+            return html.encode()
+        assert source == f"https://api-manager.upbit.com/api/v1/announcements/{notice_id}"
+        raise requests.Timeout()
+
+    monkeypatch.setattr(notices, "_download", download)
+    for ticker, expected in [("STABLE", "KRW, BTC, USDT"), ("OUSD", "BTC, USDT"), ("FDUSD", "BTC, USDT"), ("USD", None)]:
+        assert notices.announcement_currency(url, ticker, "Upbit") == expected
+
+
 def test_binance_article_reads_trading_pairs(monkeypatch):
     code = "05eeda9d94484204b67d2fb8dd7ebd38"
     body = {"node": "element", "tag": "p", "child": [
