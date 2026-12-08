@@ -17,7 +17,7 @@ async function openPanel(isHosted, storage, request) {
     querySelector: () => main, querySelectorAll: () => [],
     addEventListener(type, fn) { handlers[type] = fn; },
     getElementById(id) {
-      if (!fields.has(id)) fields.set(id, {classList: {toggle() {}}, parentElement: {}});
+      if (!fields.has(id)) fields.set(id, {id, dataset: {}, classList: {toggle() {}}, parentElement: {}});
       return fields.get(id);
     },
     body: {classList: {toggle() {}}},
@@ -34,6 +34,7 @@ async function openPanel(isHosted, storage, request) {
   await new Promise(resolve => setImmediate(resolve));
   return {main, document, location, copied, navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
+    change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
     submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
 }
 
@@ -44,14 +45,60 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   ]};
   const storage = new Map([["wirelog.listingSignals", JSON.stringify(saved)]]);
   const panel = await openPanel(false, storage);
-  assert.equal([...panel.main.innerHTML.matchAll(/>—<\/span><\/td><\/tr>/g)].length, 2);
-  assert.doesNotMatch(panel.main.innerHTML, /aria-label="Open announcement"|javascript:/);
-  assert.match(panel.main.innerHTML, /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
-  assert.match(panel.main.innerHTML, /href="https:\/\/t\.me\/NewListingsFeed\/43"/);
-  assert.equal([...panel.main.innerHTML.matchAll(/<button\b[^>]*\bdata-copy-message\b/g)].length, 2);
+  const table = panel.document.getElementById("signals-results").innerHTML;
+  assert.equal([...table.matchAll(/>—<\/span><\/td><\/tr>/g)].length, 2);
+  assert.doesNotMatch(table, /aria-label="Open announcement"|javascript:/);
+  assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
+  assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/43"/);
+  assert.equal([...table.matchAll(/<button\b[^>]*\bdata-copy-message\b/g)].length, 2);
 });
 
 for (const isHosted of [false, true]) {
+  test(`${isHosted ? "hosted" : "local"} exchange filter narrows the loaded signals and resets when an exchange disappears`, async () => {
+    let requests = 0;
+    const binance = {...row, id: 41, text: "$B listed on Binance spot", exchange: "Binance"};
+    const rows = [row, binance, {...row, id: 40}];
+    const storage = new Map();
+    const request = async path => {
+      assert.equal(path, "/api/signals?count=3");
+      return {rows: ++requests === 1 ? rows : [binance]};
+    };
+    let panel = await openPanel(isHosted, storage, request);
+    const field = id => panel.document.getElementById(id);
+    const visibleIds = () => [...field("signals-results").innerHTML.matchAll(/href="https:\/\/t\.me\/NewListingsFeed\/(\d+)"/g)]
+      .map(match => Number(match[1]));
+    field("signal-count").value = "3";
+    await panel.submit();
+    assert.match(panel.main.innerHTML, /<select\b[^>]*id="signal-exchange"/);
+    const options = () => [...field("signal-exchange").innerHTML.matchAll(/<option\b[^>]*>(.*?)<\/option>/g)]
+      .map(match => match[1]).sort();
+    assert.deepEqual(options(), ["All exchanges", "Binance", "Upbit"]);
+    assert.deepEqual(visibleIds(), [42, 41, 40]);
+    panel.change("signal-exchange", "Upbit");
+    assert.deepEqual(visibleIds(), [42, 40]);
+    assert.match(field("signals-status").textContent, /2 of 3 signals/);
+    if (isHosted) {
+      panel.location.hash = "#candles?coin=B";
+      await panel.navigate();
+      panel.location.hash = "#signals";
+      await panel.navigate();
+    } else {
+      panel = await openPanel(false, storage, request);
+    }
+    assert.equal(field("signal-exchange").value, "Upbit");
+    assert.deepEqual(visibleIds(), [42, 40]);
+    panel.change("signal-exchange", "");
+    assert.deepEqual(visibleIds(), [42, 41, 40]);
+    panel.change("signal-exchange", "Upbit");
+    assert.equal(requests, 1);
+    field("signal-count").value = "3";
+    await panel.submit();
+    assert.equal(field("signal-exchange").value, "");
+    assert.deepEqual(options(), ["All exchanges", "Binance"]);
+    assert.deepEqual(visibleIds(), [41]);
+    assert.equal(requests, 2);
+  });
+
   test(`${isHosted ? "hosted" : "local"} signals link messages and announcements, copy fields, and retain chart history`, async () => {
     const storage = new Map();
     let requests = 0;
@@ -131,7 +178,7 @@ for (const isHosted of [false, true]) {
       returned = await openPanel(false, storage, request);
     }
     assert.match(returned.main.innerHTML, /id="signal-count"[^>]+value="3"/);
-    assert.ok(returned.main.innerHTML.includes(table));
+    assert.equal(returned.document.getElementById("signals-results").innerHTML, table);
     assert.equal(requests, 2);
   });
 }

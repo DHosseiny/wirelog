@@ -200,6 +200,13 @@ const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, "Ex
 const signals = {count: "20", result: null, loading: false, error: ""};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
+function cacheSignals() {
+  if (!hosted) {
+    try { sessionStorage.setItem(signalCacheKey, JSON.stringify(signals.result)); }
+    catch { /* The in-memory table remains available if storage is full. */ }
+  }
+}
+
 if (!hosted) {
   try {
     const saved = JSON.parse(sessionStorage.getItem(signalCacheKey));
@@ -240,20 +247,36 @@ function signalTable(rows) {
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>`;
 }
 
-function updateSignalStatus() {
+function updateSignalResults() {
+  const rows = signals.result?.rows || [];
+  const exchanges = [...new Set(rows.map(row => row.exchange).filter(Boolean))].sort();
+  const filter = byId("signal-exchange");
+  filter.innerHTML = '<option value="">All exchanges</option>' +
+    exchanges.map(exchange => `<option value="${esc(exchange)}">${esc(exchange)}</option>`).join("");
+  filter.value = signals.result?.exchange || "";
+  const visible = filter.value ? rows.filter(row => row.exchange === filter.value) : rows;
+  byId("signals-results").innerHTML = signalTable(visible);
+  updateSignalStatus(visible.length);
+}
+
+function updateSignalStatus(visibleCount) {
   const button = byId("load-signals");
   button.disabled = signals.loading;
   button.textContent = signals.loading ? "Loading…" : signals.error ? "Retry" : "Load signals";
   byId("signal-count").disabled = signals.loading;
+  byId("signal-exchange").disabled = signals.loading || !signals.result?.rows.length;
   const status = byId("signals-status");
   status.classList.toggle("error-box", Boolean(signals.error));
   if (signals.error) status.textContent = signals.error;
   else if (signals.loading) status.textContent = hosted ? "Collecting signals through GitHub Actions…" : "Collecting signals from Telegram…";
   else if (signals.result) {
-    const {rows, requested} = signals.result;
-    status.textContent = rows.length < requested
-      ? `Found ${number(rows.length)} of ${number(requested)} requested signals. Reached the start of the available history.`
-      : `${number(rows.length)} ${rows.length === 1 ? "signal" : "signals"} · Newest first`;
+    const {rows, requested, exchange} = signals.result;
+    const total = `${number(rows.length)} ${rows.length === 1 ? "signal" : "signals"}`;
+    const summary = exchange ? `Showing ${number(visibleCount)} of ${total} · ${exchange}` : total;
+    if (rows.length < requested) {
+      status.textContent = (exchange ? summary + ". " : "") +
+        `Found ${number(rows.length)} of ${number(requested)} requested signals. Reached the start of the available history.`;
+    } else status.textContent = `${summary} · Newest first`;
   } else status.textContent = "";
 }
 
@@ -261,9 +284,10 @@ function signalsPage() {
   main.innerHTML = title("Listing Signals", "Click a message to open it in Telegram. Click another field to copy it, or empty space in the row to open its 10-second chart.") +
     `<form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
-    <button class="primary" id="load-signals" type="submit">Load signals</button></form>
-    <p id="signals-status" class="caption" role="status"></p><div id="signals-results">${signals.result ? signalTable(signals.result.rows) : ""}</div>`;
-  updateSignalStatus();
+    <button class="primary" id="load-signals" type="submit">Load signals</button>
+    <div><label class="field-name" for="signal-exchange">Exchange</label><select id="signal-exchange"></select></div></form>
+    <p id="signals-status" class="caption" role="status"></p><div id="signals-results"></div>`;
+  updateSignalResults();
 }
 
 async function loadSignals() {
@@ -280,17 +304,14 @@ async function loadSignals() {
   updateSignalStatus();
   try {
     const {rows} = await request(`/api/signals?count=${count}`);
-    signals.result = {requested: count, rows};
-    if (!hosted) {
-      try { sessionStorage.setItem(signalCacheKey, JSON.stringify(signals.result)); }
-      catch { /* The in-memory table remains available if storage is full. */ }
-    }
-    if (byId("signals-results")) byId("signals-results").innerHTML = signalTable(rows);
+    const exchange = signals.result?.exchange;
+    signals.result = {requested: count, rows, exchange: rows.some(row => row.exchange === exchange) ? exchange : ""};
+    cacheSignals();
   } catch (error) {
     signals.error = message(error);
   } finally {
     signals.loading = false;
-    if (byId("load-signals")) updateSignalStatus();
+    if (byId("load-signals")) updateSignalResults();
   }
 }
 
@@ -515,6 +536,10 @@ document.addEventListener("change", event => {
     else { state.enabled.delete(input.dataset.source); if (state.open === input.dataset.source) state.open = ""; }
     syncSources();
     document.querySelector(`[data-source="${CSS.escape(input.dataset.source)}"]`)?.focus();
+  } else if (input.id === "signal-exchange") {
+    signals.result.exchange = input.value;
+    cacheSignals();
+    updateSignalResults();
   } else if (input.dataset.choice) choose(input);
   else if (input.id === "client-file") upload(input.files[0]);
 });

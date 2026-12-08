@@ -167,6 +167,7 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .results-scroll { max-height: 620px; }
 .signals-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 .signals-form .number-box { width: 130px; margin-bottom: 0; }
+.signals-form select { min-height: 44px; padding: 7px 12px; border: 1px solid #aeb8a9; border-radius: 5px; background: var(--surface); color: var(--ink); font: inherit; }
 #signals-status:not(:empty) { margin: 18px 0 12px; }
 .signals-table { min-width: 760px; }
 .signals-table th { position: sticky; top: 0; z-index: 1; }
