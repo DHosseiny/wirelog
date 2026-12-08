@@ -24,7 +24,9 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
         const element = {id, dataset: {}, classList: {toggle() {}}, parentElement: {}};
         if (id.startsWith("signal-chart-")) {
           const container = {dataset: {}, replaceChildren() {}};
-          Object.assign(element, {hidden: true, querySelector: () => container});
+          const index = Number(id.slice("signal-chart-".length));
+          const metrics = Array.from({length: 10}, () => ({dataset: {state: index < 20 ? "loading" : "deferred"}}));
+          Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {querySelectorAll: () => metrics}});
         } else if (id === "signals-results") {
           Object.defineProperty(element, "innerHTML", {
             get() { return this.markup; },
@@ -66,11 +68,13 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   const panel = await openPanel(false, storage);
   const table = panel.document.getElementById("signals-results").innerHTML;
   assert.deepEqual(Array.from(panel.preloads[0].rows, item => item.id), [42, 43]);
-  assert.equal([...table.matchAll(/>—<\/span><\/td><\/tr>/g)].length, 2);
   const detectionCells = [...table.matchAll(/<tr>(.*?)<\/tr>/gs)]
     .map(match => [...match[1].matchAll(/<td>(.*?)<\/td>/gs)]).filter(cells => cells.length);
   assert.equal(detectionCells.length, 2);
-  for (const cells of detectionCells) assert.match(cells[1][1], />—<\/span>$/);
+  for (const cells of detectionCells) {
+    assert.match(cells[1][1], />—<\/span>$/);
+    assert.match(cells[7][1], />—<\/span>$/);
+  }
   assert.doesNotMatch(table, /aria-label="Open announcement"|javascript:/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/43"/);
@@ -86,6 +90,54 @@ function chartControl(panel, index) {
   const icon = {closest: selector => selector === "button" ? button : null};
   return {detail, attributes, click: () => panel.click(icon)};
 }
+
+test("chart metrics show native labels, values, direction and supporting text only on their own row", async () => {
+  const rows = Array.from({length: 21}, (_, i) => ({...row, id: 100 - i, exchange: i === 1 ? "Binance" : "Upbit"}));
+  const reports = new Map();
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (container, data, signal, foreground, onMetrics) => {
+    reports.set(data.id, onMetrics);
+  });
+  panel.document.getElementById("signal-count").value = "21";
+  await panel.submit();
+  function metrics(index) { return chartControl(panel, index).detail.previousElementSibling.querySelectorAll(".signal-metric"); }
+  const expectedHeaders = ["Price at detection", "Volume", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h",
+    "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
+  const table = panel.document.getElementById("signals-results").innerHTML;
+  assert.deepEqual([...table.matchAll(/<th scope="col">([^<]+)<\/th>/g)].slice(-10).map(match => match[1]), expectedHeaders);
+  const sample = expectedHeaders.map((label, i) => ({label, value: "+1.2%", detail: "$0.123 · +600 ms", direction: "up"}));
+  sample[0] = {label: "Price at detection", value: "$0.121", detail: "last trade −15 ms", direction: ""};
+  sample[1] = {label: "Volume so far", value: "$1.40M", detail: "1.2M <TOKEN>", direction: ""};
+  sample[3] = {label: "Low 10 s", value: "−2.3%", detail: "$0.118 · +400 ms", direction: "down"};
+  sample[9] = {label: "After 24 h", value: "n/a", detail: "1.5 h of data", direction: ""};
+  reports.get(rows[0].id)(sample);
+  assert.ok(metrics(0).every(cell => cell.dataset.state === "ready"));
+  assert.match(metrics(0)[0].innerHTML, /\$0\.121/);
+  assert.match(metrics(0)[0].innerHTML, /last trade −15 ms/);
+  assert.match(metrics(0)[1].innerHTML, /Volume so far/);
+  assert.match(metrics(0)[1].innerHTML, /1\.2M &lt;TOKEN&gt;/);
+  assert.match(metrics(0)[3].innerHTML, /Low 10 s/);
+  assert.match(metrics(0)[3].innerHTML, /data-direction="down">−2\.3%/);
+  assert.match(metrics(0)[3].innerHTML, /\$0\.118 · \+400 ms/);
+  assert.match(metrics(0)[4].innerHTML, /data-direction="up">\+1\.2%/);
+  assert.match(metrics(0)[9].innerHTML, /1\.5 h of data/);
+  reports.get(rows[1].id)(null);
+  assert.ok(metrics(1).every(cell => cell.dataset.state === "unavailable"));
+  assert.ok(metrics(2).every(cell => cell.dataset.state === "loading"));
+  assert.ok(metrics(20).every(cell => cell.dataset.state === "deferred"));
+  assert.equal(reports.has(rows[20].id), false);
+  const later = chartControl(panel, 20);
+  await later.click();
+  assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
+  reports.get(rows[20].id)(sample);
+  await later.click();
+  assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"));
+
+  const oldReport = reports.get(rows[0].id);
+  panel.change("signal-exchange", "Binance");
+  reports.get(rows[1].id)(null);
+  oldReport(sample);
+  assert.ok(metrics(0).every(cell => cell.dataset.state === "unavailable"));
+});
 
 for (const isHosted of [false, true]) {
   test(`${isHosted ? "hosted" : "local"} preloads only the first 20 displayed rows and expands later rows on demand`, async () => {
@@ -103,7 +155,7 @@ for (const isHosted of [false, true]) {
     assert.ok(mounts.every(mount => !mount.foreground));
     const markup = field("signals-results").innerHTML;
     assert.ok(markup.includes('data-signal-chart="19" aria-controls="signal-chart-19" aria-expanded="false"'));
-    assert.ok(markup.includes('id="signal-chart-19" hidden><td colspan="8">'));
+    assert.ok(markup.includes('id="signal-chart-19" hidden><td colspan="18">'));
 
     const twentieth = chartControl(panel, 19);
     assert.equal(twentieth.detail.hidden, true);

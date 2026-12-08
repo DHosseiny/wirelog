@@ -197,6 +197,7 @@ function historyPage(version) {
 }
 
 const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
+const metricHeaders = ["Price at detection", "Volume", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h", "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
 const signalChartPreloadLimit = 20;
 const signalCharts = {session: null, mounted: new Map()};
@@ -250,12 +251,42 @@ function signalDetectedTime(value) {
   return postTimestamp(ms).slice(0, 19).replace("T", " ") + (suffix[1] || "");
 }
 
+function metricPlaceholder(state, index) {
+  const label = {loading: "Loading chart metrics", deferred: "Expand the row to load chart metrics", unavailable: "Chart metric unavailable"}[state];
+  const text = state === "loading" ? "…" : state === "deferred" && index === 0 ? "Expand to load" : "—";
+  return `<span class="signal-metric-state" title="${label}" aria-label="${label}">${text}</span>`;
+}
+
+function updateSignalMetrics(detail, metrics, state = "unavailable") {
+  const cells = detail.previousElementSibling.querySelectorAll(".signal-metric");
+  cells.forEach((cell, index) => {
+    const metric = metrics?.[index];
+    if (!metric) {
+      if (cell.dataset.state === state || (state === "loading" && cell.dataset.state === "ready") ||
+          (state === "deferred" && cell.dataset.state !== "loading")) return;
+      cell.dataset.state = state;
+      cell.innerHTML = metricPlaceholder(state, index);
+      return;
+    }
+
+    // Keep per-chart labels such as "Volume so far" and "Low 10 s" visible in their shared columns.
+    const label = metric.label !== metricHeaders[index] ? `<small class="signal-metric-label">${esc(metric.label)}</small>` : "";
+    const direction = ["up", "down"].includes(metric.direction) ? metric.direction : "";
+    const value = `<strong class="signal-metric-value" data-direction="${direction}">${esc(metric.value)}</strong>`;
+    const sub = metric.detail ? `<small class="signal-metric-detail">${esc(metric.detail)}</small>` : "";
+    cell.dataset.state = "ready";
+    cell.innerHTML = `<span class="signal-copy signal-metric-data" role="button" tabindex="0" title="Copy text">${[label, value, sub].filter(Boolean).join("\n")}</span>`;
+  });
+}
+
 function signalRow(row, index) {
   const at = postTimestamp(row.timestamp).slice(0, 19);
   const params = new URLSearchParams({coin: row.ticker, at, interval: "10s"});
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
   const cells = [row.text, signalDetectedTime(row.detected_at), at.replace("T", " "), row.exchange, row.ticker, row.action, row.market || "—", row.currency || "—"];
   const chartId = `signal-chart-${index}`;
+  const metricState = index < signalChartPreloadLimit ? "loading" : "deferred";
+  const metrics = metricHeaders.map((_, i) => `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}">${metricPlaceholder(metricState, i)}</span></td>`).join("");
   const toggle = `<button class="signal-action signal-toggle" type="button" data-signal-chart="${index}" aria-controls="${chartId}" aria-expanded="false"
     aria-label="CryptoListing.ws chart for ${esc(row.ticker)}" title="Show or hide CryptoListing.ws chart">
     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>`;
@@ -264,13 +295,13 @@ function signalRow(row, index) {
     const content = i === 0 ? `<div class="signal-summary">${toggle}<div>${signalMessage(row)}</div></div>`
       : `<span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span>`;
     return `<td><a class="signal-chart-link" href="${href}" ${access}></a>${content}</td>`;
-  }).join("") + `</tr><tr class="signal-chart-row" id="${chartId}" hidden><td colspan="${cells.length}"><div class="signal-chart-mount"></div></td></tr>`;
+  }).join("") + metrics + `</tr><tr class="signal-chart-row" id="${chartId}" hidden><td colspan="${cells.length + metricHeaders.length}"><div class="signal-chart-mount"></div></td></tr>`;
 }
 
 function signalTable(rows) {
   if (!rows.length) return "";
   return `<div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
-    <table class="signals-table"><thead><tr>${signalHeaders.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
+    <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>`;
 }
 
@@ -326,11 +357,15 @@ async function mountSignalChart(index, detail) {
   const controller = new AbortController();
   const mount = {index, controller, ready: false};
   signalCharts.mounted.set(detail, mount);
+  updateSignalMetrics(detail, null, "loading");
   try {
-    await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden);
+    await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden, metrics => {
+      if (!controller.signal.aborted) updateSignalMetrics(detail, metrics);
+    });
     mount.ready = true;
   } catch (error) {
     if (!controller.signal.aborted) {
+      updateSignalMetrics(detail, null);
       failure(container, error);
       container.dataset.chartRetry = "true";
     }
@@ -348,6 +383,7 @@ async function toggleSignalChart(button) {
     await mountSignalChart(index, detail);
   } else if (index >= signalChartPreloadLimit) {
     removeSignalChart(detail);
+    updateSignalMetrics(detail, null, "deferred");
   }
 }
 

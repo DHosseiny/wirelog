@@ -103,12 +103,13 @@ function signalChartSlug(row) {
     return Promise.allSettled([template(), ...Array.from(slugs, slug => session.data(slug))]);
   }
 
-  async function mount(container, row, signal, foreground = true) {
+  async function mount(container, row, signal, foreground = true, onMetrics) {
     signal.throwIfAborted();
     const slug = signalChartSlug(row);
     delete container.dataset.chartRetry;
     if (!slug) {
       container.textContent = "CryptoListing.ws has no chart for this signal.";
+      onMetrics?.(null);
       return;
     }
 
@@ -117,7 +118,11 @@ function signalChartSlug(row) {
     const [frameTemplate, data] = await Promise.all([template(), session.data(slug, foreground)]);
     signal.throwIfAborted();
     session.signal.throwIfAborted();
-    if (data === "null") container.dataset.chartRetry = "refresh";
+    if (data === "null") {
+      container.dataset.chartRetry = "refresh";
+      onMetrics?.(null);
+      onMetrics = null;
+    }
 
     const frame = document.createElement("iframe");
     frame.title = `CryptoListing.ws chart for ${row.ticker} on ${row.exchange}`;
@@ -130,8 +135,21 @@ function signalChartSlug(row) {
       .replace("{{seconds}}", String(Math.floor(Date.parse(row.timestamp) / 1000)))
       .replace("{{chartData}}", () => data);
     window.addEventListener("message", event => {
-      if (event.source !== frame.contentWindow || event.origin !== "null" ||
-          event.data?.type !== "signal-chart-height") return;
+      if (!frame.contentWindow || event.source !== frame.contentWindow || event.origin !== "null") return;
+      if (event.data?.type === "signal-chart-metrics" && onMetrics) {
+        const metrics = event.data.metrics;
+        if (metrics !== null) {
+          if (!Array.isArray(metrics) || metrics.length !== 10) return;
+          for (const metric of metrics) {
+            if (typeof metric?.label !== "string" || !metric.label.trim() ||
+                typeof metric.value !== "string" || !metric.value.trim() ||
+                typeof metric.detail !== "string" || !["up", "down", ""].includes(metric.direction)) return;
+          }
+        }
+        onMetrics(metrics);
+        onMetrics = null;
+      }
+      if (event.data?.type !== "signal-chart-height") return;
       const height = event.data.height;
       if (Number.isFinite(height) && height > 0) frame.height = String(Math.min(Math.ceil(height), 4000));
       if (event.data.retry === true) container.dataset.chartRetry = "true";

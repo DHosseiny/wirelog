@@ -129,6 +129,38 @@ test("bounds background requests, prioritizes a clicked row and shares its in-fl
   assert.deepEqual(started.sort(), slugs.sort());
 });
 
+test("accepts ten native metrics once from the mounted frame and ignores late or malformed messages", async () => {
+  const slug = chartSlug(row), reported = [];
+  const {api, controller, frame, container, window} = renderer(path =>
+    Response.json(path === "/peaks.json" ? {[slug]: [1]} : {tk: row.ticker}));
+  const metrics = ["Price at detection", "Volume so far", "Retrace from 1 h low",
+    "Low 10 s", "Low 1 min", "Low 1 h", "Low 24 h", "After 5 min", "After 1 h", "After 24 h"]
+    .map(label => ({label, value: "−4.2%", detail: "0.499 · +1 min 20 s", direction: "down"}));
+  const report = (values, source = frame.contentWindow, origin = "null") => {
+    window.dispatchEvent(Object.assign(new Event("message"), {
+      source, origin, data: {type: "signal-chart-metrics", metrics: values},
+    }));
+  };
+  await api.mount(container, row, controller.signal, false, value => reported.push(value));
+  report(metrics, {});
+  report(metrics, frame.contentWindow, "https://cryptolisting.ws");
+  report(metrics.slice(1));
+  report([...metrics.slice(1), {...metrics[0], detail: 10}]);
+  report([...metrics.slice(1), {...metrics[0], direction: "sideways"}]);
+  report(new Array(10));
+  assert.deepEqual(reported, []);
+  report(metrics);
+  report(null);
+  assert.deepEqual(reported, [metrics]);
+
+  const second = new AbortController();
+  await api.mount(container, row, second.signal, true, value => reported.push(value));
+  second.abort();
+  report(metrics);
+  assert.deepEqual(reported, [metrics]);
+  controller.abort();
+});
+
 test("retries failed chart data and picks up a newly published chart on refresh", async () => {
   let published = false, fail = true;
   const slug = chartSlug(row);
@@ -138,7 +170,9 @@ test("retries failed chart data and picks up a newly published chart on refresh"
     return Response.json({tk: row.ticker});
   });
   await api.preload([row], controller.signal);
-  await api.mount(container, row, controller.signal);
+  const missing = [];
+  await api.mount(container, row, controller.signal, false, value => missing.push(value));
+  assert.deepEqual(missing, [null]);
   assert.equal(container.dataset.chartRetry, "refresh");
   assert.ok(container.child.srcdoc.includes('id="chart-data">null</script>'));
   controller.abort();

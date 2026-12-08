@@ -270,6 +270,27 @@ footer a{color:var(--accent-light);font-size:13px}
   <script type="application/json" id="chart-data">{{chartData}}</script>
   <script>
     const host = document.getElementById("lchart");
+    // Capture the published values before the native chart animates its numbers.
+    // The share dialog uses its own tile data and controls.
+    const metricObserver = new MutationObserver(() => {
+      let metrics = null;
+      const tiles = host.querySelectorAll(".card > .tiles > .tile");
+      if (tiles.length === 10) {
+        metrics = Array.from(tiles, tile => ({
+          label: tile.querySelector(".tl")?.textContent.trim(),
+          value: tile.querySelector(".tv")?.textContent.trim(),
+          detail: tile.querySelector(".ts")?.textContent.trim() || "",
+          direction: tile.classList.contains("up") ? "up" : tile.classList.contains("down") ? "down" : "",
+        }));
+        if (metrics.every(metric => metric.label && metric.value)) {
+          for (const grid of host.querySelectorAll(".card > .tiles")) grid.remove();
+        } else metrics = null;
+      } else if (host.isConnected && host.hasAttribute("aria-busy")) return;
+      metricObserver.disconnect();
+      parent.postMessage({type: "signal-chart-metrics", metrics}, "*");
+    });
+    metricObserver.observe(document.body, {childList: true, subtree: true});
+
     function reportSize() {
       parent.postMessage({type: "signal-chart-height", height: document.body.getBoundingClientRect().height,
         retry: host.dataset.retry === "true" || (chartData !== "null" && Boolean(host.querySelector(".lc-attente")))}, "*");
