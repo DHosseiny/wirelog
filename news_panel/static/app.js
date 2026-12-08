@@ -258,6 +258,27 @@ function metricPlaceholder(state, index) {
   return `<span class="signal-metric-state" title="${label}" aria-label="${label}">${text}</span>`;
 }
 
+function formatPeakTime(ms) {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const tenths = Math.round(ms / 100);
+  const hours = Math.floor(tenths / 36000), minutes = Math.floor(tenths / 600) % 60;
+  const seconds = (tenths % 600) / 10;
+  return [hours && `${hours} h`, minutes && `${minutes} min`, seconds && `${seconds} s`].filter(Boolean).join(" ");
+}
+
+function updatePeakMedian() {
+  const times = Array.from(byId("signals-results").querySelectorAll("[data-peak-time-ms]"),
+    cell => Number(cell.dataset.peakTimeMs)).sort((a, b) => a - b);
+  let value = "—";
+  if (times.length) {
+    const middle = Math.floor(times.length / 2);
+    const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
+    value = formatPeakTime(median);
+  }
+  byId("signal-peak-median").textContent = value;
+  byId("signal-peak-count").textContent = `${number(times.length)} peak ${times.length === 1 ? "time" : "times"}`;
+}
+
 function updateSignalMetrics(detail, metrics, state = "unavailable") {
   const cells = detail.previousElementSibling.querySelectorAll(".signal-metric");
   // The native chart sends volume as its second metric.
@@ -268,6 +289,7 @@ function updateSignalMetrics(detail, metrics, state = "unavailable") {
       if (cell.dataset.state === state || (state === "loading" && cell.dataset.state === "ready") ||
           (state === "deferred" && cell.dataset.state !== "loading")) return;
       cell.dataset.state = state;
+      delete cell.dataset.peakTimeMs;
       cell.innerHTML = metricPlaceholder(state, index);
       return;
     }
@@ -278,8 +300,11 @@ function updateSignalMetrics(detail, metrics, state = "unavailable") {
     const value = `<strong class="signal-metric-value" data-direction="${direction}">${esc(metric.value)}</strong>`;
     const sub = metric.detail ? `<small class="signal-metric-detail">${esc(metric.detail)}</small>` : "";
     cell.dataset.state = "ready";
+    if (Number.isFinite(metric.peakTimeMs)) cell.dataset.peakTimeMs = metric.peakTimeMs;
+    else delete cell.dataset.peakTimeMs;
     cell.innerHTML = `<span class="signal-copy signal-metric-data" role="button" tabindex="0" title="Copy text">${[label, value, sub].filter(Boolean).join("\n")}</span>`;
   });
+  if (metrics || state === "unavailable") updatePeakMedian();
 }
 
 function signalRow(row, index) {
@@ -308,7 +333,9 @@ function signalRow(row, index) {
 
 function signalTable(rows) {
   if (!rows.length) return "";
-  return `<div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
+  return `<p class="caption" title="Median elapsed time across the four Peak columns in the displayed rows">Total best peak time
+    <strong id="signal-peak-median">—</strong> · <span id="signal-peak-count">0 peak times</span></p>
+    <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>`;
 }

@@ -27,6 +27,7 @@ function signalChartSlug(row) {
 (() => {
   const templateUrl = new URL("signal-chart.html.txt", document.currentScript.src);
   const assets = "https://static.cryptolisting.ws";
+  const peakStats = {"10 s": "peak_10s", "1 min": "peak_1m", "1 h": "peak_1h", "24 h": "peak_24h"};
   let templateRequest, current;
 
   function template() {
@@ -55,8 +56,14 @@ function signalChartSlug(row) {
         const job = queue.shift();
         running++;
         json("/charts/" + job.slug + ".json").then(doc => {
+          // The native tile rounds this elapsed time for display. Keep the published milliseconds.
+          const peakTimes = new Map();
+          for (const [period, key] of Object.entries(peakStats)) {
+            const ms = doc?.stats?.[key]?.at_ms;
+            if (Number.isFinite(ms) && ms >= 0) peakTimes.set((doc.short ? "Low " : "Peak ") + period, ms);
+          }
           // Keep the published JSON as inert text until the frame needs it.
-          job.resolve(JSON.stringify(doc).replaceAll("<", "\\u003c"));
+          job.resolve({json: JSON.stringify(doc).replaceAll("<", "\\u003c"), peakTimes});
         }).catch(error => {
           charts.delete(job.slug);
           job.reject(error);
@@ -69,7 +76,7 @@ function signalChartSlug(row) {
       index ??= json("/peaks.json").catch(error => { index = null; throw error; });
       const available = await index;
       signal.throwIfAborted();
-      if (!Object.hasOwn(available, slug) || !available[slug]) return "null";
+      if (!Object.hasOwn(available, slug) || !available[slug]) return null;
       let job = charts.get(slug);
       if (!job) {
         job = {slug};
@@ -118,7 +125,8 @@ function signalChartSlug(row) {
     const [frameTemplate, data] = await Promise.all([template(), session.data(slug, foreground)]);
     signal.throwIfAborted();
     session.signal.throwIfAborted();
-    if (data === "null") {
+    const chartJson = data?.json ?? "null";
+    if (chartJson === "null") {
       container.dataset.chartRetry = "refresh";
       onMetrics?.(null);
       onMetrics = null;
@@ -133,7 +141,7 @@ function signalChartSlug(row) {
     frame.referrerPolicy = "no-referrer";
     frame.srcdoc = frameTemplate.replaceAll("{{slug}}", slug)
       .replace("{{seconds}}", String(Math.floor(Date.parse(row.timestamp) / 1000)))
-      .replace("{{chartData}}", () => data);
+      .replace("{{chartData}}", () => chartJson);
     window.addEventListener("message", event => {
       if (!frame.contentWindow || event.source !== frame.contentWindow || event.origin !== "null") return;
       if (event.data?.type === "signal-chart-metrics" && onMetrics) {
@@ -143,7 +151,11 @@ function signalChartSlug(row) {
           for (const metric of metrics) {
             if (typeof metric?.label !== "string" || !metric.label.trim() ||
                 typeof metric.value !== "string" || !metric.value.trim() ||
-                typeof metric.detail !== "string" || !["up", "down", ""].includes(metric.direction)) return;
+                typeof metric.detail !== "string" || !["up", "down", ""].includes(metric.direction) ||
+                "peakTimeMs" in metric) return;
+          }
+          for (const metric of metrics.slice(3, 7)) {
+            if (data.peakTimes.has(metric.label)) metric.peakTimeMs = data.peakTimes.get(metric.label);
           }
         }
         onMetrics(metrics);

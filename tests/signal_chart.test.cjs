@@ -131,8 +131,12 @@ test("bounds background requests, prioritizes a clicked row and shares its in-fl
 
 test("accepts ten native metrics once from the mounted frame and ignores late or malformed messages", async () => {
   const slug = chartSlug(row), reported = [];
+  const chart = {tk: row.ticker, short: true, stats: {
+    peak_10s: {at_ms: 0}, peak_1m: {at_ms: 9970.433}, peak_1h: null,
+    peak_24h: {at_ms: 50219000}, peak_now: {at_ms: 77110000},
+  }};
   const {api, controller, frame, container, window} = renderer(path =>
-    Response.json(path === "/peaks.json" ? {[slug]: [1]} : {tk: row.ticker}));
+    Response.json(path === "/peaks.json" ? {[slug]: [1]} : chart));
   const metrics = ["Price at detection", "Volume so far", "Retrace from 1 h low",
     "Low 10 s", "Low 1 min", "Low 1 h", "Low 24 h", "After 5 min", "After 1 h", "After 24 h"]
     .map(label => ({label, value: "−4.2%", detail: "0.499 · +1 min 20 s", direction: "down"}));
@@ -147,11 +151,14 @@ test("accepts ten native metrics once from the mounted frame and ignores late or
   report(metrics.slice(1));
   report([...metrics.slice(1), {...metrics[0], detail: 10}]);
   report([...metrics.slice(1), {...metrics[0], direction: "sideways"}]);
+  report([{...metrics[0], peakTimeMs: 42}, ...metrics.slice(1)]);
   report(new Array(10));
   assert.deepEqual(reported, []);
   report(metrics);
   report(null);
   assert.deepEqual(reported, [metrics]);
+  assert.deepEqual(reported[0].flatMap((metric, i) => "peakTimeMs" in metric ? [[i, metric.peakTimeMs]] : []),
+    [[3, 0], [4, 9970.433], [6, 50219000]]);
 
   const second = new AbortController();
   await api.mount(container, row, second.signal, true, value => reported.push(value));

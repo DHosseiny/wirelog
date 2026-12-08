@@ -30,11 +30,21 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
           const metrics = Array.from({length: 9}, () => ({dataset: {state: index < 20 ? "loading" : "deferred"}}));
           Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {querySelectorAll: () => metrics}});
         } else if (id === "signals-results") {
+          element.querySelectorAll = selector => {
+            assert.equal(selector, "[data-peak-time-ms]");
+            return [...fields.values()].filter(el => el.id.startsWith("signal-chart-"))
+              .flatMap(el => el.previousElementSibling.querySelectorAll(".signal-metric"))
+              .filter(cell => "peakTimeMs" in cell.dataset)
+              .map(cell => ({dataset: {peakTimeMs: String(cell.dataset.peakTimeMs)}}));
+          };
           Object.defineProperty(element, "innerHTML", {
             get() { return this.markup; },
             set(value) {
               this.markup = value;
               for (const key of fields.keys()) if (key.startsWith("signal-chart-")) fields.delete(key);
+              for (const [, name, text] of value.matchAll(/id="(signal-peak-median|signal-peak-count)">([^<]+)</g)) {
+                document.getElementById(name).textContent = text;
+              }
             },
           });
         }
@@ -112,13 +122,22 @@ test("chart metrics show native labels, values, direction and supporting text on
   const table = panel.document.getElementById("signals-results").innerHTML;
   assert.deepEqual([...table.matchAll(/<th scope="col">([^<]+)<\/th>/g)].slice(-9).map(match => match[1]), expectedHeaders);
   assert.doesNotMatch(table, /<th scope="col">Volume<\/th>/);
+  function checkMedian(value, count) {
+    assert.equal(panel.document.getElementById("signal-peak-median").textContent, value);
+    assert.equal(panel.document.getElementById("signal-peak-count").textContent, count);
+  }
+  checkMedian("—", "0 peak times");
   const sample = expectedHeaders.map(label => ({label, value: "+1.2%", detail: "$0.123 · +600 ms", direction: "up"}));
   sample[0] = {label: "Price at detection", value: "$0.121", detail: "last trade −15 ms", direction: ""};
   sample.splice(1, 0, {label: "Volume so far", value: "$1.40M", detail: "1.2M TOKEN", direction: ""});
   sample[2] = {label: "Retrace from 1 h low", value: "−4.4%", detail: "<detail>", direction: "down"};
   sample[3] = {label: "Low 10 s", value: "−2.3%", detail: "$0.118 · +400 ms", direction: "down"};
   sample[9] = {label: "After 24 h", value: "n/a", detail: "1.5 h of data", direction: ""};
-  reports.get(rows[0].id)(sample);
+  function peakTimes(...times) {
+    return sample.map((metric, i) => Number.isFinite(times[i - 3]) ? {...metric, peakTimeMs: times[i - 3]} : metric);
+  }
+  reports.get(rows[0].id)(peakTimes(0));
+  checkMedian("0 ms", "1 peak time");
   assert.ok(metrics(0).every(cell => cell.dataset.state === "ready"));
   assert.match(metrics(0)[0].innerHTML, /\$0\.121/);
   assert.match(metrics(0)[0].innerHTML, /last trade −15 ms/);
@@ -131,22 +150,28 @@ test("chart metrics show native labels, values, direction and supporting text on
   assert.match(metrics(0)[3].innerHTML, /data-direction="up">\+1\.2%/);
   assert.match(metrics(0)[8].innerHTML, /1\.5 h of data/);
   reports.get(rows[1].id)(null);
+  checkMedian("0 ms", "1 peak time");
   assert.ok(metrics(1).every(cell => cell.dataset.state === "unavailable"));
   assert.ok(metrics(2).every(cell => cell.dataset.state === "loading"));
   assert.ok(metrics(20).every(cell => cell.dataset.state === "deferred"));
   assert.equal(reports.has(rows[20].id), false);
+  reports.get(rows[2].id)(peakTimes(100, 800, 4000, 4000));
+  checkMedian("800 ms", "5 peak times");
   const later = chartControl(panel, 20);
   await later.click();
   assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
-  reports.get(rows[20].id)(sample);
+  reports.get(rows[20].id)(peakTimes(10000));
   await later.click();
   assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"));
+  checkMedian("2.4 s", "6 peak times");
 
   const oldReport = reports.get(rows[0].id);
   panel.change("signal-exchange", "Binance");
+  checkMedian("—", "0 peak times");
   reports.get(rows[1].id)(null);
-  oldReport(sample);
+  oldReport(peakTimes(999));
   assert.ok(metrics(0).every(cell => cell.dataset.state === "unavailable"));
+  checkMedian("—", "0 peak times");
 });
 
 for (const isHosted of [false, true]) {
