@@ -72,7 +72,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
 }
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
-  const saved = {requested: 2, rows: [
+  const saved = {version: 2, requested: 2, rows: [
     {...row, detected_at: undefined, currency: undefined, announcement_url: undefined, trade_times: undefined},
     {...row, id: 43, detected_at: null, currency: null, announcement_url: "javascript:void(0)",
       trade_times: {current: [], previous: ["2026-12-02T21:00:00Z"]}},
@@ -96,6 +96,16 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/43"/);
   assert.equal([...table.matchAll(/<button\b[^>]*\bdata-copy-message\b/g)].length, 2);
+});
+
+test("legacy signal snapshots restore the form without displaying unverified rows", async () => {
+  const saved = {requested: 7, exchange: "Upbit", rows: [row]};
+  const storage = new Map([["wirelog.listingSignals", JSON.stringify(saved)]]);
+  const panel = await openPanel(false, storage);
+  assert.match(panel.main.innerHTML, /id="signal-count"[^>]+value="7"/);
+  assert.equal(panel.document.getElementById("signal-exchange").value, "Upbit");
+  assert.equal(panel.document.getElementById("signals-results").innerHTML, "");
+  assert.equal(panel.preloads.length, 0);
 });
 
 function chartControl(panel, index) {
@@ -348,7 +358,7 @@ for (const isHosted of [false, true]) {
     await panel.submit();
     assert.equal(field("load-signals").textContent, "Retry");
     await panel.submit();
-    assert.match(field("signals-status").textContent, /Found 1 of 3/);
+    assert.match(field("signals-status").textContent, /Found 1 of 3 requested signals with CryptoListing\.ws charts in the available history/);
     const table = field("signals-results").innerHTML;
     const cells = [...table.matchAll(/<td>(.*?)<\/td>/gs)].map(match => match[1]);
     const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));

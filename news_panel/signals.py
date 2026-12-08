@@ -15,6 +15,15 @@ from .sources.base import HTTP
 
 
 FEED_URL = "https://t.me/s/NewListingsFeed"
+CHART_INDEX_URL = "https://static.cryptolisting.ws/peaks.json"
+# Event prefixes accepted by the embedded CryptoListing.ws chart.
+CHART_EVENTS = {
+    ("Binance", "Spot"): "binance-spot-listing",
+    ("Binance", "Futures"): "binance-futures-listing",
+    ("Bithumb", "Spot"): "bithumb-spot-listing",
+    ("Upbit", "Spot"): "upbit-spot-listing",
+    ("Robinhood", None): "robinhood-wallet-listing",
+}
 NOTICES = {
     "added to Robinhood assets": ("Robinhood", "Listing", None),
     "live on Binance Alpha 2.0": ("Binance", "Listing", "Alpha"),
@@ -36,7 +45,29 @@ JS_WHITESPACE = (
 
 
 class SignalFeedError(RuntimeError):
-    """The public Telegram channel could not supply a valid page of messages."""
+    """An upstream source could not supply the data needed for a signal lookup."""
+
+
+def _published_charts(http, exchange):
+    try:
+        index = http.get(CHART_INDEX_URL).json()
+    except (requests.RequestException, ValueError) as exc:
+        raise SignalFeedError("Could not load the CryptoListing.ws chart index. Try again.") from exc
+    if not isinstance(index, dict) or any(not re.search(r"-\d{4}-\d{2}-\d{2}$", slug) for slug in index):
+        raise SignalFeedError("CryptoListing.ws returned an invalid chart index. Try again.")
+    prefixes = tuple(event + "-" for (venue, _), event in CHART_EVENTS.items() if not exchange or venue == exchange)
+    return {slug for slug, peak in index.items() if peak and slug.startswith(prefixes)}
+
+
+def _chart_slug(row):
+    event = CHART_EVENTS.get((row["exchange"], row["market"]))
+    if row["action"] != "Listing" or not event:
+        return None
+    ticker = row["ticker"].lower()
+    if not ticker.isascii():
+        ticker = "u-" + ticker.encode("utf-8").hex()
+    # _page normalizes the publication timestamp to UTC.
+    return f"{event}-{ticker}-{row['timestamp'][:10]}"
 
 
 def parse_signal(text):
@@ -153,6 +184,10 @@ def collect_signals(count, exchange=None):
     seen = set()
     before = None
     with HTTP() as http:
+        charts = _published_charts(http, exchange)
+        if not charts:
+            return {"rows": []}
+        first_chart_day = min(slug[-10:] for slug in charts)
         while len(rows) < count:
             try:
                 response = http.get(FEED_URL, params={"before": before} if before else {})
@@ -168,8 +203,13 @@ def collect_signals(count, exchange=None):
             for row in sorted(batch, key=lambda row: row["id"], reverse=True):
                 if row["id"] in seen or (before is not None and row["id"] >= before):
                     continue
-                rows.append(row)
                 seen.add(row["id"])
+                if row["timestamp"][:10] < first_chart_day:
+                    older = None
+                    break
+                if _chart_slug(row) not in charts:
+                    continue
+                rows.append(row)
                 if len(rows) == count:
                     break
             if older is None:

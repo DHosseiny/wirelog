@@ -59,32 +59,48 @@ def page(*messages, before=None):
     return f'<section class="tgme_channel_history">{more}{"".join(messages)}</section>'
 
 
-def telegram(monkeypatch, pages):
-    cursors = []
+def chart_index(*listings, day="2026-11-13"):
+    return {f"{listing}-{day}": [12.4, 54000, 0] for listing in listings}
 
-    def get(self, url, params):
+
+def mock_feeds(monkeypatch, pages, index=None):
+    calls = SimpleNamespace(chart_index=0, cursors=[])
+    if index is None:
+        index = chart_index("upbit-spot-listing-one")
+
+    def get(self, url, params=None):
+        if url == "https://static.cryptolisting.ws/peaks.json":
+            calls.chart_index += 1
+            if isinstance(index, Exception):
+                raise index
+            response = requests.Response()
+            response.status_code = 200
+            response._content = index if isinstance(index, bytes) else json.dumps(index).encode()
+            return response
         assert url == "https://t.me/s/NewListingsFeed"
-        cursor = params.get("before")
-        cursors.append(cursor)
+        cursor = (params or {}).get("before")
+        calls.cursors.append(cursor)
         result = pages[cursor]
         if isinstance(result, Exception):
             raise result
         return SimpleNamespace(content=result.encode("utf-8"))
 
     monkeypatch.setattr(signals.HTTP, "get", get)
-    return cursors
+    return calls
 
 
 def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     multi = message(42, "<a><b>$A</b>, <b>$B</b> listed on <b>Upbit</b> spot (KRW)</a><a>・</a><br>$B more",
                     "2026-11-13T08:16:42+03:30")
-    cursors = telegram(monkeypatch, {
+    calls = mock_feeds(monkeypatch, {
         None: page(message(40, "Service"), message(41, "$FIGHT listed on Bithumb spot"), multi, multi, before=40),
         40: page(message(37, "$OLD added to Robinhood assets"), message(38, "$NEW listed on Binance spot"),
                  multi, before=37),
-    })
+    }, chart_index("upbit-spot-listing-a", "bithumb-spot-listing-fight", "binance-spot-listing-new",
+                   "robinhood-wallet-listing-old"))
     rows = signals.collect_signals(3)["rows"]
-    assert cursors == [None, 40]
+    assert calls.chart_index == 1
+    assert calls.cursors == [None, 40]
     assert [row["id"] for row in rows] == [42, 41, 38]
     assert rows[1]["exchange"] == "Bithumb" and rows[1]["ticker"] == "FIGHT"
     assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
@@ -99,7 +115,10 @@ def test_schedules_loaded_for_requested_signals_even_with_known_currency(monkeyp
     body = f'<a href="{summary}">$ONE, $TWO listed on Upbit spot</a><a href="{source}">・</a>'
     known_detail = "https://newlistings.pro/listings/upbit/three-123"
     known = message(5, f'<a href="{known_detail}">$THREE listed on Upbit spot (KRW)</a><a href="{source}">・</a>')
-    telegram(monkeypatch, {None: page(known, message(4, body), message(4, body), message(3, body))})
+    missing = f'<a href="{summary}">$FHE listed on Upbit spot</a><a href="{source}">・</a>'
+    mock_feeds(monkeypatch, {None: page(message(6, missing), known, message(4, body),
+                                       message(4, body), message(3, body))},
+               chart_index("upbit-spot-listing-one", "upbit-spot-listing-three"))
     lookups = []
 
     detail_lookups = []
@@ -140,7 +159,7 @@ def test_newlistings_link_selects_the_exchange_listing_detail():
 
 def test_unavailable_coin_page_keeps_signal_without_detection_time(monkeypatch):
     detail = "https://newlistings.pro/listings/upbit/one-123"
-    telegram(monkeypatch, {None: page(message(5, f'<a href="{detail}">$ONE listed on Upbit spot (KRW)</a>'))})
+    mock_feeds(monkeypatch, {None: page(message(5, f'<a href="{detail}">$ONE listed on Upbit spot (KRW)</a>'))})
 
     def unavailable(url):
         assert url == detail
@@ -156,7 +175,7 @@ def test_refresh_rereads_exchange_notice_linked_only_from_coin_page(monkeypatch)
     detail = "https://newlistings.pro/listings/upbit/one-123"
     source = "https://upbit.com/service_center/notice?id=1234"
     api = "https://api-manager.upbit.com/api/v1/announcements/1234"
-    telegram(monkeypatch, {None: page(message(5, f'<a href="{detail}">$ONE listed on Upbit spot (KRW)</a>'))})
+    feeds = mock_feeds(monkeypatch, {None: page(message(5, f'<a href="{detail}">$ONE listed on Upbit spot (KRW)</a>'))})
     table = ("<table><tr><th>디지털 자산</th><th>입출금 개시 시점</th><th>거래지원 개시 시점</th></tr>"
              "<tr><td>ONE</td><td>11월 13일 14시</td><td>11월 13일 15시</td></tr></table>")
     revision = ("## ONE 거래지원 개시 시점 변경 안내\n"
@@ -179,42 +198,94 @@ def test_refresh_rereads_exchange_notice_linked_only_from_coin_page(monkeypatch)
     assert original["trade_times"] == {"current": ["2026-11-13T06:00:00Z"], "previous": []}
     assert updated["trade_times"] == {"current": ["2026-11-13T07:00:00Z"], "previous": ["2026-11-13T06:00:00Z"]}
     assert calls == [detail, api, detail, api]
+    assert feeds.chart_index == 2
 
 
 def test_exhaustion_and_no_match_pages(monkeypatch):
-    cursors = telegram(monkeypatch, {
+    calls = mock_feeds(monkeypatch, {
         None: page(message(8, "$MISS delisted on Bithumb spot"), before=8),
-        8: page(message(2, "$HIT added to Coinbase roadmap"), message(3, "$MISS listed on Bybit spot")),
-    })
+        8: page(message(2, "$HIT added to Robinhood assets"), message(3, "$MISS listed on Bybit spot")),
+    }, chart_index("robinhood-wallet-listing-hit"))
     assert [row["id"] for row in signals.collect_signals(20)["rows"]] == [2]
-    assert cursors == [None, 8]
+    assert calls.cursors == [None, 8]
 
 
 def test_exchange_selection_collects_requested_matches_across_pages(tmp_path, monkeypatch):
-    cursors = telegram(monkeypatch, {
-        None: page(message(9, "$A listed on Upbit spot"), message(8, "$B listed on Upbit spot"), before=8),
-        8: page(message(7, "$C added to Coinbase roadmap"), message(6, "$D listed on Upbit spot"), before=6),
-        6: page(message(5, "$E listed on Coinbase spot"), before=5),
-    })
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(9, "$FHE listed on Binance futures"), message(8, "$B listed on Upbit spot"), before=8),
+        8: page(message(7, "$C listed on Binance futures"), message(6, "$D listed on Upbit spot"), before=6),
+        6: page(message(5, "$E listed on Binance spot"), before=5),
+    }, chart_index("binance-futures-listing-c", "binance-spot-listing-e", "upbit-spot-listing-b"))
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
         exchanges = client.get("/api/config").json()["signal_exchanges"]
         assert exchanges == ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]
         assert client.get("/api/signals", params={"exchange": "unknown"}).status_code == 422
-        response = client.get("/api/signals", params={"count": 2, "exchange": "Coinbase"})
+        response = client.get("/api/signals", params={"count": 2, "exchange": "Binance"})
         assert response.status_code == 200
         assert [row["id"] for row in response.json()["rows"]] == [7, 5]
-    assert cursors == [None, 8, 6]
+    assert calls.chart_index == 1
+    assert calls.cursors == [None, 8, 6]
+
+
+def test_chart_matches_exchange_market_first_ticker_and_utc_day(monkeypatch):
+    index = chart_index("binance-futures-listing-u-61cc81", day="2026-11-12")
+    index.update(chart_index("binance-spot-listing-wrongmarket", "upbit-spot-listing-wrongexchange",
+                             "binance-spot-listing-alpha", "robinhood-cex-listing-live"))
+    index.update(chart_index("upbit-spot-listing-wrongday", day="2026-11-14"))
+    index["upbit-spot-listing-empty-2026-11-13"] = None
+    mock_feeds(monkeypatch, {None: page(
+        message(9, "$EMPTY listed on Upbit spot"),
+        message(8, "$WRONGMARKET listed on Binance futures"),
+        message(7, "$WRONGEXCHANGE listed on Bithumb spot"),
+        message(6, "$WRONGDAY listed on Upbit spot"),
+        message(5, "$ALPHA live on Binance Alpha 2.0"),
+        message(4, "$LIVE added to Robinhood assets"),
+        message(3, "$MISSING, $WRONGMARKET listed on Binance spot"),
+        message(2, "$A\u0301, $B listed on Binance futures", "2026-11-13T00:15:00+03:30"),
+    )}, index)
+    row, = signals.collect_signals(20)["rows"]
+    assert (row["id"], row["ticker"], row["timestamp"]) == (2, "A\u0301", "2026-11-12T20:45:00Z")
+
+
+@pytest.mark.parametrize("exchange", ["Coinbase", "Bithumb"])
+def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch, exchange):
+    index = chart_index("upbit-spot-listing-sapien", "bithumb-spot-delisting-pyr")
+    calls = mock_feeds(monkeypatch, {}, index)
+    assert signals.collect_signals(100, exchange) == {"rows": []}
+    assert calls.cursors == []
+
+
+def test_keeps_the_whole_oldest_indexed_utc_day_without_requesting_earlier_pages(monkeypatch):
+    index = chart_index("upbit-spot-listing-one", "upbit-spot-listing-two")
+    index.update(chart_index("binance-spot-listing-other", day="2026-11-09"))
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(10, "$ONE listed on Upbit spot", "2026-11-13T23:59:59Z"), before=10),
+        10: page(message(9, "$TWO listed on Upbit spot", "2026-11-13T00:00:00Z"),
+                 message(8, "$OLD listed on Upbit spot", "2026-11-12T23:59:59Z"), before=8),
+    }, index)
+    assert [row["ticker"] for row in signals.collect_signals(20, "Upbit")["rows"]] == ["ONE", "TWO"]
+    assert calls.cursors == [None, 10]
+
+
+@pytest.mark.parametrize("index", [requests.Timeout(), requests.HTTPError(), b"not-json", [],
+                                   {"error": "temporarily unavailable"}])
+def test_chart_index_failure_is_reported(monkeypatch, index):
+    calls = mock_feeds(monkeypatch, {}, index)
+    with pytest.raises(signals.SignalFeedError, match="CryptoListing"):
+        signals.collect_signals(3)
+    assert calls.chart_index == 1
+    assert calls.cursors == []
 
 
 def test_empty_history(monkeypatch):
-    telegram(monkeypatch, {None: page('<div class="tme_no_messages_found">No posts found</div>')})
+    mock_feeds(monkeypatch, {None: page('<div class="tme_no_messages_found">No posts found</div>')})
     assert signals.collect_signals(1) == {"rows": []}
 
 
 def test_telegram_rate_limit(monkeypatch):
     response = requests.Response()
     response.status_code = 429
-    telegram(monkeypatch, {None: requests.HTTPError(response=response)})
+    mock_feeds(monkeypatch, {None: requests.HTTPError(response=response)})
     with pytest.raises(signals.SignalFeedError, match="rate limiting"):
         signals.collect_signals(3)
 
@@ -228,7 +299,7 @@ def test_telegram_rate_limit(monkeypatch):
     ({None: requests.Timeout()}, "timed out"),
 ])
 def test_bad_upstream_is_reported(monkeypatch, pages, error):
-    telegram(monkeypatch, pages)
+    mock_feeds(monkeypatch, pages)
     with pytest.raises(signals.SignalFeedError, match=error):
         signals.collect_signals(3)
 

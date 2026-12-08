@@ -204,9 +204,10 @@ const signalChartPreloadLimit = 20;
 const signalCharts = {session: null, mounted: new Map()};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
+const signalCacheVersion = 2;
 function cacheSignals() {
   if (!hosted && signals.result) {
-    try { sessionStorage.setItem(signalCacheKey, JSON.stringify({...signals.result, exchange: signals.exchange})); }
+    try { sessionStorage.setItem(signalCacheKey, JSON.stringify({...signals.result, version: signalCacheVersion, exchange: signals.exchange})); }
     catch { /* The in-memory table remains available if storage is full. */ }
   }
 }
@@ -215,7 +216,7 @@ if (!hosted) {
   try {
     const saved = JSON.parse(sessionStorage.getItem(signalCacheKey));
     if (Number.isSafeInteger(saved?.requested) && saved.requested > 0 && Array.isArray(saved.rows)) {
-      signals.result = saved;
+      if (saved.version === signalCacheVersion) signals.result = saved;
       signals.count = String(saved.requested);
       signals.exchange = saved.exchange || "";
     }
@@ -445,7 +446,7 @@ function updateSignalStatus(visibleCount) {
     const summary = filtered ? `Showing ${number(visibleCount)} of ${total} · ${exchange}` : total;
     if (rows.length < requested) {
       status.textContent = (filtered ? summary + ". " : "") +
-        `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals. Reached the start of the available history.`;
+        `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals with CryptoListing.ws charts in the available history.`;
     } else status.textContent = `${summary} · Newest first`;
   } else status.textContent = "";
 }
