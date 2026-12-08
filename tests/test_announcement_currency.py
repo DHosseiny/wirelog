@@ -1,5 +1,6 @@
 import json
 
+import pytest
 import requests
 
 from news_panel import announcement_currency as notices
@@ -64,13 +65,21 @@ def test_binance_article_reads_trading_pairs(monkeypatch):
                                          "MON", "Binance") == "USDT, USDC, TRY"
 
 
-def test_new_listings_reads_only_linked_announcement(monkeypatch):
+@pytest.mark.parametrize("detected,expected", [
+    ("2026-12-03T03:00:03.123456Z", "2026-12-03T03:00:03.123456Z"),
+    ("2026-12-03T03:00:03", None), ("invalid", None), (None, None),
+])
+def test_new_listings_reads_only_linked_announcement(monkeypatch, detected, expected):
     url = "https://newlistings.pro/listings/bithumb/fight-1080cg2n8qe"
-    html = """<main><p>FIGHT/USDT on other exchanges</p>
+    stamp = "" if detected is None else f'<time datetime="{detected}">3 Dec · 03:00:03 UTC</time>'
+    html = f"""<main><p>FIGHT/USDT on other exchanges</p>
+        <p>Detected on <time datetime="2020-01-02T03:04:05Z"></time></p>
         <section aria-labelledby="h-announcement"><a href="https://feed.bithumb.com/notice/1234">
-        파이트(FIGHT) 원화 마켓 추가</a></section></main>"""
+        파이트(FIGHT) 원화 마켓 추가</a>
+        <p>Trading starts <time datetime="2026-12-03T05:00:00Z">later</time></p>
+        <p><span>Detected</span><span> on</span> {stamp}</p></section></main>"""
     monkeypatch.setattr(notices, "_download", lambda url: html.encode())
-    assert notices.announcement_currency(url, "FIGHT", "Bithumb") == "KRW"
+    assert notices.newlistings_details(url, "FIGHT", "Bithumb") == (expected, "KRW")
 
 
 def test_coinbase_post_and_unavailable_source(monkeypatch):

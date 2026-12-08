@@ -8,6 +8,8 @@ Open **Listing Signals**, enter a count (default **20**), select an exchange or 
 
 Wirelog recognizes Bithumb spot listings alongside the Listing Trader bot’s headline rules for Binance spot, futures and Alpha 2.0, Coinbase spot and roadmap, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.
 
+**Detected time** shows when New Listings Feed detected the listing, as reported on the linked coin page, in UTC+03:30. A dash means that time was unavailable. **Message timestamp** shows when the Telegram post was published.
+
 The **Currency** column shows the quote currencies for the row’s ticker, such as **KRW, BTC, USDT**. Wirelog checks the message first and then the linked announcement. A dash means it could not confirm a currency.
 
 Click the message text to open the original Telegram post. The **↗** opens the announcement. The three-bar NewListings icon opens the coin’s listing page when the post includes one. The copy icon copies the full message. Clicking another field copies its value. Click empty space in a signal row to open the candle viewer at the post’s publication second in UTC+03:30 with **10-second candles**. Return to Listing Signals to see the loaded table again. On GitHub Pages, each signal lookup runs in GitHub Actions and saves its result under `signals/` on the public archive branch.

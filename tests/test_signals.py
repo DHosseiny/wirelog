@@ -88,27 +88,37 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
                        "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "exchange": "Upbit",
                        "action": "Listing", "market": "Spot", "currency": "KRW",
-                       "announcement_url": None, "newlistings_url": None}
+                       "announcement_url": None, "newlistings_url": None, "detected_at": None}
 
 
 def test_currency_lookup_uses_links_only_for_requested_signals_missing_currency(monkeypatch):
     source = "https://upbit.com/service_center/notice?id=1234"
     summary = "https://newlistings.pro/listings/upbit/one-123"
     body = f'<a href="{summary}">$ONE, $TWO listed on Upbit spot</a><a href="{source}">・</a>'
-    known = message(5, f'<a href="{source}">$THREE listed on Upbit spot (KRW)</a>')
+    known_detail = "https://newlistings.pro/listings/upbit/three-123"
+    known = message(5, f'<a href="{known_detail}">$THREE listed on Upbit spot (KRW)</a><a href="{source}">・</a>')
     telegram(monkeypatch, {None: page(known, message(4, body), message(4, body), message(3, body))})
     lookups = []
 
+    detail_lookups = []
+
+    def details(url, ticker, exchange):
+        detail_lookups.append((url, ticker, exchange))
+        return "2026-11-13T04:46:41.123Z", "BTC, USDT"
+
     def lookup(url, ticker, exchange):
         lookups.append((url, ticker, exchange))
-        return "BTC, USDT" if url == summary else None
+        return None
 
+    monkeypatch.setattr(signals, "newlistings_details", details)
     monkeypatch.setattr(signals, "announcement_currency", lookup)
     rows = signals.collect_signals(2)["rows"]
     assert [(row["id"], row["currency"], row["announcement_url"]) for row in rows] == [
         (5, "KRW", source), (4, "BTC, USDT", source)]
-    assert [row["newlistings_url"] for row in rows] == [None, summary]
-    assert lookups == [(source, "ONE", "Upbit"), (summary, "ONE", "Upbit")]
+    assert [row["newlistings_url"] for row in rows] == [known_detail, summary]
+    assert all(row["detected_at"] == "2026-11-13T04:46:41.123Z" for row in rows)
+    assert sorted(detail_lookups) == [(summary, "ONE", "Upbit"), (known_detail, "THREE", "Upbit")]
+    assert lookups == [(source, "ONE", "Upbit")]
     assert all("_announcement_urls" not in row for row in rows)
 
 
@@ -122,6 +132,20 @@ def test_newlistings_link_selects_the_exchange_listing_detail():
     rows, _ = signals._page(page(message(5, body)).encode())
     assert rows[0]["newlistings_url"] == detail
     assert rows[0]["announcement_url"] == source
+
+
+def test_unavailable_coin_page_keeps_signal_without_detection_time(monkeypatch):
+    detail = "https://newlistings.pro/listings/upbit/one-123"
+    telegram(monkeypatch, {None: page(message(5, f'<a href="{detail}">$ONE listed on Upbit spot (KRW)</a>'))})
+
+    def unavailable(url):
+        assert url == detail
+        raise requests.Timeout()
+
+    monkeypatch.setattr("news_panel.announcement_currency._download", unavailable)
+    row, = signals.collect_signals(1)["rows"]
+    assert row["detected_at"] is None
+    assert row["timestamp"] == "2026-11-13T04:46:42Z" and row["currency"] == "KRW"
 
 
 def test_exhaustion_and_no_match_pages(monkeypatch):

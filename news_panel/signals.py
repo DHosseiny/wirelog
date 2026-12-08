@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 import requests
 from bs4 import BeautifulSoup
 
-from .announcement_currency import DETAIL_HOST, announcement_currency, announcement_urls
+from .announcement_currency import DETAIL_HOST, announcement_currency, announcement_urls, newlistings_details
 from .listing_currency import listing_currency
 from .sources.base import HTTP
 
@@ -115,9 +115,14 @@ def _page(content, exchange=None):
     return rows, int(cursor)
 
 
-def _fill_currency(row):
+def _fill_listing_details(row):
+    listing_url = row["newlistings_url"]
+    row["detected_at"] = None
+    detail_currency = None
+    if listing_url:
+        row["detected_at"], detail_currency = newlistings_details(listing_url, row["ticker"], row["exchange"])
     for url in row.pop("_announcement_urls", ()):
-        currency = announcement_currency(url, row["ticker"], row["exchange"])
+        currency = detail_currency if url == listing_url else announcement_currency(url, row["ticker"], row["exchange"])
         if currency:
             row["currency"] = currency
             break
@@ -156,4 +161,4 @@ def collect_signals(count, exchange=None):
                 break
             before = older
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return {"rows": list(pool.map(_fill_currency, rows))}
+        return {"rows": list(pool.map(_fill_listing_details, rows))}

@@ -196,7 +196,7 @@ function historyPage(version) {
   loadHistory(version);
 }
 
-const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
+const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, `Detected time (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
 const signals = {count: "20", exchange: "", result: null, loading: false, error: ""};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
@@ -240,13 +240,21 @@ function signalMessage(row) {
       </svg></button></span>`;
 }
 
+function signalDetectedTime(value) {
+  const suffix = typeof value === "string" && value.match(/(\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i);
+  const ms = suffix ? Date.parse(value) : NaN;
+  if (!Number.isFinite(ms)) return "—";
+  // Keep the source's fractional digits, including any finer than a JavaScript millisecond.
+  return postTimestamp(ms).slice(0, 19).replace("T", " ") + (suffix[1] || "");
+}
+
 function signalRow(row) {
   const at = postTimestamp(row.timestamp).slice(0, 19);
   const params = new URLSearchParams({coin: row.ticker, at, interval: "10s"});
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
-  const cells = [row.text, at.replace("T", " "), row.exchange, row.ticker, row.action, row.market || "—", row.currency || "—"];
+  const cells = [row.text, at.replace("T", " "), signalDetectedTime(row.detected_at), row.exchange, row.ticker, row.action, row.market || "—", row.currency || "—"];
   return "<tr>" + cells.map((value, i) => {
-    const access = i === 3 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
+    const access = i === 4 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
     const content = i === 0 ? signalMessage(row)
       : `<span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span>`;
     return `<td><a class="signal-chart-link" href="${href}" ${access}></a>${content}</td>`;

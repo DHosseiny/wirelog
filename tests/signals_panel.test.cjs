@@ -8,6 +8,7 @@ const script = readFileSync(join(__dirname, "../news_panel/static/app.js"), "utf
 const config = {date_range: true, google: {}, sources: [],
   signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]};
 const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
+  detected_at: "2026-12-02T21:15:06.123456Z",
   ticker: "甲", exchange: "Upbit", action: "Listing", market: "Spot", currency: "KRW, BTC, USDT",
   announcement_url: "https://upbit.com/service_center/notice?id=1234",
   newlistings_url: "https://newlistings.pro/listings/upbit/one-F7Qr29"};
@@ -42,13 +43,17 @@ async function openPanel(isHosted, storage, request) {
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
   const saved = {requested: 2, rows: [
-    {...row, currency: undefined, announcement_url: undefined},
-    {...row, id: 43, currency: null, announcement_url: "javascript:void(0)"},
+    {...row, detected_at: undefined, currency: undefined, announcement_url: undefined},
+    {...row, id: 43, detected_at: null, currency: null, announcement_url: "javascript:void(0)"},
   ]};
   const storage = new Map([["wirelog.listingSignals", JSON.stringify(saved)]]);
   const panel = await openPanel(false, storage);
   const table = panel.document.getElementById("signals-results").innerHTML;
   assert.equal([...table.matchAll(/>—<\/span><\/td><\/tr>/g)].length, 2);
+  const detectionCells = [...table.matchAll(/<tr>(.*?)<\/tr>/gs)]
+    .map(match => [...match[1].matchAll(/<td>(.*?)<\/td>/gs)]).filter(cells => cells.length);
+  assert.equal(detectionCells.length, 2);
+  for (const cells of detectionCells) assert.match(cells[2][1], />—<\/span>$/);
   assert.doesNotMatch(table, /aria-label="Open announcement"|javascript:/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
   assert.match(table, /href="https:\/\/t\.me\/NewListingsFeed\/43"/);
@@ -159,10 +164,11 @@ for (const isHosted of [false, true]) {
     const cells = [...table.matchAll(/<td>(.*?)<\/td>/gs)].map(match => match[1]);
     const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));
     assert.match(table, /<th scope="col">Currency<\/th>/);
-    assert.equal(links.length, 7);
+    assert.match(table, /<th scope="col">Detected time \(UTC\+03:30\)<\/th>/);
+    assert.equal(links.length, 8);
     assert.ok(links.every(Boolean), "Every cell has a separate chart link for its empty space");
     assert.equal(new Set(links.map(link => link[1])).size, 1);
-    assert.match(links[3][0], /aria-label="Open 10-second chart/);
+    assert.match(links[4][0], /aria-label="Open 10-second chart/);
     const message = cells[0].match(/<a\b([^>]*\bclass="signal-message"[^>]*)>(.*?)<\/a>/s);
     const arrow = cells[0].match(/<a\b([^>]*\baria-label="Open announcement"[^>]*)>(.*?)<\/a>/s);
     const listing = cells[0].match(/<a\b([^>]*\baria-label="Open listing on NewListings"[^>]*)>(.*?)<\/a>/s);
@@ -205,7 +211,8 @@ for (const isHosted of [false, true]) {
         closest: selector => selector === ".signal-copy" ? control : null};
       await panel.click(control);
     }
-    assert.deepEqual(panel.copied, [row.text, "2026-12-03 00:45:07", row.exchange, row.ticker, row.action, row.market, row.currency]);
+    assert.deepEqual(panel.copied, [row.text, "2026-12-03 00:45:07", "2026-12-03 00:45:06.123456",
+      row.exchange, row.ticker, row.action, row.market, row.currency]);
     assert.equal(panel.location.hash, "#signals");
     const target = links[0][1].replaceAll("&amp;", "&");
     const [path, params] = target.split("?");

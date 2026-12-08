@@ -219,15 +219,35 @@ def _text_currency(soup, selectors, ticker):
     return None
 
 
-def _html_currency(content, ticker, exchange, host):
+def newlistings_details(url, ticker, exchange):
+    """Read the detection time and quoted announcement from the linked coin page."""
+    if not _supported(url, exchange) or urlsplit(url).hostname != DETAIL_HOST:
+        return None, None
+    try:
+        soup = BeautifulSoup(_download(url), "lxml", from_encoding="utf-8")
+    except (requests.RequestException, ValueError, ParserRejectedMarkup):
+        return None, None
+    section = soup.select_one('section[aria-labelledby="h-announcement"]')
+    if section is None:
+        return None, None
+    # Other links and times on this page refer to trading or unrelated markets.
+    notice = section.select_one("a[href]")
+    currency = None
+    if notice and _supported(notice["href"], exchange):
+        currency = listing_currency(notice.get_text(" ", strip=True), ticker)
+    for stamp in section.select("p > time[datetime]"):
+        if stamp.parent.get_text(" ", strip=True).startswith("Detected "):
+            value = stamp["datetime"]
+            try:
+                if datetime.fromisoformat(value).tzinfo is not None:
+                    return value, currency
+            except ValueError:
+                pass
+    return None, currency
+
+
+def _html_currency(content, ticker, host):
     soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
-    if host == DETAIL_HOST:
-        # This page also shows prices and pairs on unrelated exchanges. The
-        # first link in its Announcement section quotes the original notice.
-        notice = soup.select_one('section[aria-labelledby="h-announcement"] a[href]')
-        if notice and _supported(notice["href"], exchange):
-            return listing_currency(notice.get_text(" ", strip=True), ticker)
-        return None
     if host == "feed.bithumb.com":
         for heading in soup.select("h2"):
             title = heading.get_text(" ", strip=True)
@@ -285,6 +305,8 @@ def announcement_currency(url, ticker, exchange):
     if not _supported(url, exchange):
         return None
     parts = urlsplit(url)
+    if parts.hostname == DETAIL_HOST:
+        return newlistings_details(url, ticker, exchange)[1]
     upbit_notice_id = _upbit_notice_id(parts)
     try:
         currency = _publisher_currency(parts, ticker, upbit_notice_id)
@@ -293,7 +315,7 @@ def announcement_currency(url, ticker, exchange):
     if currency:
         return currency
     try:
-        currency = _html_currency(_download(url), ticker, exchange, parts.hostname)
+        currency = _html_currency(_download(url), ticker, parts.hostname)
     except (requests.RequestException, ValueError, ParserRejectedMarkup):
         currency = None
     if not currency and upbit_notice_id:
