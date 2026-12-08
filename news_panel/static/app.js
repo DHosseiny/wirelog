@@ -267,8 +267,8 @@ function formatPeakTime(ms) {
   return [hours && `${hours} h`, minutes && `${minutes} min`, seconds && `${seconds} s`].filter(Boolean).join(" ");
 }
 
-function updatePeakMedian() {
-  const times = Array.from(byId("signals-results").querySelectorAll("[data-peak-time-ms]"),
+function updatePeakMedian(idPrefix, selector) {
+  const times = Array.from(byId("signals-results").querySelectorAll(selector),
     cell => Number(cell.dataset.peakTimeMs)).sort((a, b) => a - b);
   let value = "—";
   if (times.length) {
@@ -276,8 +276,8 @@ function updatePeakMedian() {
     const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
     value = formatPeakTime(median);
   }
-  byId("signal-peak-median").textContent = value;
-  byId("signal-peak-count").textContent = `${number(times.length)} peak ${times.length === 1 ? "time" : "times"}`;
+  byId(`${idPrefix}-median`).textContent = value;
+  byId(`${idPrefix}-count`).textContent = `${number(times.length)} peak ${times.length === 1 ? "time" : "times"}`;
 }
 
 function updateSignalMetrics(detail, metrics, state = "unavailable") {
@@ -305,7 +305,10 @@ function updateSignalMetrics(detail, metrics, state = "unavailable") {
     else delete cell.dataset.peakTimeMs;
     cell.innerHTML = `<span class="signal-copy signal-metric-data" role="button" tabindex="0" title="Copy text">${[label, value, sub].filter(Boolean).join("\n")}</span>`;
   });
-  if (metrics || state === "unavailable") updatePeakMedian();
+  if (metrics || state === "unavailable") {
+    updatePeakMedian("signal-peak", "[data-peak-time-ms]");
+    updatePeakMedian("signal-peak-1m", "[data-one-minute-peak][data-peak-time-ms]");
+  }
 }
 
 function signalRow(row, index) {
@@ -320,7 +323,10 @@ function signalRow(row, index) {
     latest, previous, row.action, row.market || "—", row.currency || "—"];
   const chartId = `signal-chart-${index}`;
   const metricState = index < signalChartBatchSize ? "loading" : "deferred";
-  const metrics = metricHeaders.map((_, i) => `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}">${metricPlaceholder(metricState, i)}</span></td>`).join("");
+  const metrics = metricHeaders.map((header, i) => {
+    const minutePeak = header === "Peak 1 min" ? " data-one-minute-peak" : "";
+    return `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}"${minutePeak}>${metricPlaceholder(metricState, i)}</span></td>`;
+  }).join("");
   const toggle = `<button class="signal-action signal-toggle" type="button" data-signal-chart="${index}" aria-controls="${chartId}" aria-expanded="false"
     aria-label="CryptoListing.ws chart for ${esc(row.ticker)}" title="Show or hide CryptoListing.ws chart">
     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>`;
@@ -336,8 +342,12 @@ function signalRow(row, index) {
 
 function signalTable(rows) {
   if (!rows.length) return "";
-  return `<p class="caption" title="Median elapsed time across the four Peak columns in the displayed rows">Total best peak time
-    <strong id="signal-peak-median">—</strong> · <span id="signal-peak-count">0 peak times</span></p>
+  return `<div class="caption signal-peak-summaries">
+    <p title="Median elapsed time across the four Peak columns in the displayed rows">Total best peak time
+      <strong id="signal-peak-median">—</strong> · <span id="signal-peak-count">0 peak times</span></p>
+    <p title="Median elapsed time in the Peak 1 min column of the displayed rows">Total best peak time (1 min)
+      <strong id="signal-peak-1m-median">—</strong> · <span id="signal-peak-1m-count">0 peak times</span></p>
+    </div>
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>`;
