@@ -197,7 +197,8 @@ function historyPage(version) {
 }
 
 const signalHeaders = ["Message text", `Message timestamp (${displayZone})`, `Detected time (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
-const signals = {count: "20", exchange: "", result: null, loading: false, error: ""};
+const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
+const openSignalCharts = new Map();
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
 function cacheSignals() {
@@ -248,22 +249,26 @@ function signalDetectedTime(value) {
   return postTimestamp(ms).slice(0, 19).replace("T", " ") + (suffix[1] || "");
 }
 
-function signalRow(row) {
+function signalRow(row, index) {
   const at = postTimestamp(row.timestamp).slice(0, 19);
   const params = new URLSearchParams({coin: row.ticker, at, interval: "10s"});
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
   const cells = [row.text, at.replace("T", " "), signalDetectedTime(row.detected_at), row.exchange, row.ticker, row.action, row.market || "—", row.currency || "—"];
+  const chartId = `signal-chart-${index}`;
+  const toggle = `<button class="signal-action signal-toggle" type="button" data-signal-chart="${index}" aria-controls="${chartId}" aria-expanded="false"
+    aria-label="CryptoListing.ws chart for ${esc(row.ticker)}" title="Show or hide CryptoListing.ws chart">
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>`;
   return "<tr>" + cells.map((value, i) => {
     const access = i === 4 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
-    const content = i === 0 ? signalMessage(row)
+    const content = i === 0 ? `<div class="signal-summary">${toggle}<div>${signalMessage(row)}</div></div>`
       : `<span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span>`;
     return `<td><a class="signal-chart-link" href="${href}" ${access}></a>${content}</td>`;
-  }).join("") + "</tr>";
+  }).join("") + `</tr><tr class="signal-chart-row" id="${chartId}" hidden><td colspan="${cells.length}"><div class="signal-chart-mount"></div></td></tr>`;
 }
 
 function signalTable(rows) {
   if (!rows.length) return "";
-  return `<div class="table-wrap results-scroll panel" role="region" aria-label="Listing signals" tabindex="0">
+  return `<div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${signalHeaders.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>`;
 }
@@ -271,8 +276,40 @@ function signalTable(rows) {
 function updateSignalResults() {
   const rows = signals.result?.rows || [];
   const visible = signals.exchange ? rows.filter(row => row.exchange === signals.exchange) : rows;
-  byId("signals-results").innerHTML = signalTable(visible);
+  // Keep the chart and its selected range mounted when a reload returns the same results.
+  const keepCharts = openSignalCharts.size && visible.length === signals.visibleRows.length &&
+    visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
+  if (!keepCharts) {
+    closeSignalCharts();
+    byId("signals-results").innerHTML = signalTable(visible);
+  }
+  signals.visibleRows = visible;
   updateSignalStatus(visible.length);
+}
+
+function closeSignalCharts() {
+  for (const controller of openSignalCharts.values()) controller.abort();
+  openSignalCharts.clear();
+}
+
+async function toggleSignalChart(button) {
+  const index = Number(button.dataset.signalChart);
+  const row = signals.visibleRows[index];
+  const detail = byId(button.getAttribute("aria-controls"));
+  const container = detail.querySelector(".signal-chart-mount");
+  const expanding = detail.hidden;
+  button.setAttribute("aria-expanded", String(expanding));
+  detail.hidden = !expanding;
+  if (!expanding) {
+    openSignalCharts.get(index).abort();
+    openSignalCharts.delete(index);
+    container.replaceChildren();
+    return;
+  }
+  const controller = new AbortController();
+  openSignalCharts.set(index, controller);
+  try { await window.wirelogSignalChart.mount(container, row, controller.signal); }
+  catch (error) { if (!controller.signal.aborted) failure(container, error); }
 }
 
 function updateSignalStatus(visibleCount) {
@@ -304,7 +341,7 @@ function updateSignalStatus(visibleCount) {
 }
 
 function signalsPage() {
-  main.innerHTML = title("Listing Signals", "Click a message to open it in Telegram. Click another field to copy it, or empty space in the row to open its 10-second chart.") +
+  main.innerHTML = title("Listing Signals", "Expand a row for its CryptoListing.ws chart. Click a message to open Telegram, another field to copy it, or empty space to open the 10-second candle viewer.") +
     `<form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
     <div><label class="field-name" for="signal-exchange">Exchange</label><select id="signal-exchange"></select></div>
@@ -481,6 +518,7 @@ async function followPanelMove() {
 async function navigate() {
   const version = ++state.version;
   clearTimeout(state.timer);
+  closeSignalCharts();
   hosted?.cancelCandles();
   state.route = route();
   try {
@@ -637,6 +675,10 @@ document.addEventListener("click", async event => {
   }
   const button = event.target.closest("button");
   if (!button) return;
+  if (button.dataset.signalChart !== undefined) {
+    if (state.route.section === "signals") await toggleSignalChart(button);
+    return;
+  }
   if (hosted && button.dataset.raw) {
     button.disabled = true;
     try { await hosted.download(state.route.id, button.dataset.raw); }

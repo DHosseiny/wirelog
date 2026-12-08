@@ -13,7 +13,7 @@ const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timest
   announcement_url: "https://upbit.com/service_center/notice?id=1234",
   newlistings_url: "https://newlistings.pro/listings/upbit/one-F7Qr29"};
 
-async function openPanel(isHosted, storage, request) {
+async function openPanel(isHosted, storage, request, mountChart) {
   const handlers = {}, main = {}, fields = new Map(), copied = [];
   const location = {hash: "#signals"};
   const document = {
@@ -26,8 +26,9 @@ async function openPanel(isHosted, storage, request) {
     body: {classList: {toggle() {}}},
   };
   const window = {addEventListener() {}, getSelection: () => ({isCollapsed: true})};
+  window.wirelogSignalChart = {mount: mountChart};
   if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request};
-  const context = vm.createContext({document, window, location, URL, URLSearchParams, clearTimeout, setTimeout: () => 0,
+  const context = vm.createContext({document, window, location, URL, URLSearchParams, AbortController, clearTimeout, setTimeout: () => 0,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
     sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val)},
     fetch: async path => Response.json(path === "/api/config" ? config :
@@ -61,6 +62,53 @@ test("cached signals without valid announcement URLs still show Telegram and cop
 });
 
 for (const isHosted of [false, true]) {
+  test(`${isHosted ? "hosted" : "local"} chart arrows expand their own signal and release it on collapse, filtering and navigation`, async () => {
+    const binance = {...row, id: 41, ticker: "B", exchange: "Binance"};
+    const calls = [];
+    const panel = await openPanel(isHosted, new Map(), async () => ({rows: [row, binance]}),
+      (container, signalRow, signal) => calls.push({container, id: signalRow.id, signal}));
+    const field = id => panel.document.getElementById(id);
+    field("signal-count").value = "2";
+    await panel.submit();
+    assert.equal(calls.length, 0);
+
+    function chartControl(index) {
+      const markup = field("signals-results").innerHTML;
+      const id = `signal-chart-${index}`;
+      assert.ok(markup.includes(`data-signal-chart="${index}" aria-controls="${id}" aria-expanded="false"`));
+      assert.ok(markup.includes(`id="${id}" hidden><td colspan="8">`));
+      const container = {cleared: false, replaceChildren() { this.cleared = true; }};
+      const detail = Object.assign(field(id), {hidden: true, querySelector: () => container});
+      const attributes = {"aria-controls": id};
+      const button = {dataset: {signalChart: String(index)}, getAttribute: name => attributes[name],
+        setAttribute: (name, value) => { attributes[name] = value; }};
+      const icon = {closest: selector => selector === "button" ? button : null};
+      return {container, detail, attributes, click: () => panel.click(icon)};
+    }
+
+    const control = chartControl(1);
+    await control.click();
+    assert.equal(calls[0].id, binance.id);
+    assert.equal(calls[0].container, control.container);
+    assert.equal(control.detail.hidden, false);
+    assert.equal(control.attributes["aria-expanded"], "true");
+    await panel.submit();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].signal.aborted, false, "refreshing the same signals keeps the selected chart range");
+    await control.click();
+    assert.equal(control.detail.hidden, true);
+    assert.equal(control.attributes["aria-expanded"], "false");
+    assert.ok(calls[0].signal.aborted && control.container.cleared);
+    await control.click();
+    panel.change("signal-exchange", "Upbit");
+    assert.equal(calls[1].signal.aborted, true);
+    await chartControl(0).click();
+    assert.equal(calls[2].id, row.id);
+    panel.location.hash = "#google";
+    await panel.navigate();
+    assert.equal(calls[2].signal.aborted, true);
+  });
+
   test(`${isHosted ? "hosted" : "local"} NewListings buttons require a listing page and support older results`, async () => {
     const rows = [
       {...row, newlistings_url: undefined},

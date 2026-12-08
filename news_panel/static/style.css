@@ -169,6 +169,7 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .signals-form .number-box { width: 130px; margin-bottom: 0; }
 .signals-form select { min-height: 44px; padding: 7px 12px; border: 1px solid #aeb8a9; border-radius: 5px; background: var(--surface); color: var(--ink); font: inherit; }
 #signals-status:not(:empty) { margin: 18px 0 12px; }
+.signal-scroll { container-type: inline-size; }
 .signals-table { min-width: 960px; }
 .signals-table th { position: sticky; top: 0; z-index: 1; }
 .signals-table td { position: relative; }
@@ -176,6 +177,12 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .signals-table td:nth-child(2), .signals-table td:nth-child(3) { white-space: nowrap; font: 13px var(--mono); }
 .signals-table td:nth-child(5) { font: 600 14px var(--mono); color: var(--green); }
 .signal-chart-link { position: absolute; inset: 0; outline-offset: -3px; }
+.signal-summary { display: flex; align-items: flex-start; gap: 8px; }
+.signal-toggle { position: relative; flex: none; }
+.signal-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.signals-table .signal-chart-row > td { width: auto; padding: 0; }
+.signal-chart-mount { position: sticky; left: 0; width: min(100%, 100cqi); padding: 10px; }
+.signal-chart-mount iframe { display: block; width: 100%; border: 0; }
 .signal-message { position: relative; white-space: pre-wrap; color: var(--green); text-underline-offset: 2px; }
 .signal-actions { position: relative; display: inline-flex; gap: 4px; vertical-align: middle; }
 .signal-action { display: inline-grid; place-items: center; min-width: 26px; min-height: 26px; padding: 0 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--green); font-size: 13px; text-decoration: none; }

@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cryptolisting.ws; style-src 'unsafe-inline'; font-src https://fonts.gstatic.com; img-src data: blob:; connect-src https://static.cryptolisting.ws; base-uri https://cryptolisting.ws; form-action 'none'">
+  <base href="https://cryptolisting.ws/listings/{{slug}}/" target="_blank">
+  <title>CryptoListing.ws chart</title>
+  <style>
+/* Chart and share styles from CryptoListing.ws listing-chart.js v10 listing pages.
+   Source: https://cryptolisting.ws/listings/bithumb-spot-delisting-pyr-2026-12-04/ and https://cryptolisting.ws/shared.css */
+/* The listing uses Inter. Load it from a CORS-enabled font origin in this isolated frame. */
+@font-face {
+    font-family: Inter;
+    font-style: normal;
+    font-weight: 400 700;
+    font-display: swap;
+    src: local('Inter'), url('https://fonts.gstatic.com/s/inter/v20/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7.woff2') format('woff2');
+}
+:root{--bg:#06060a;--surface:#0e0e15;--border:#1a1a2e;--border-hover:#2a2a45;--text:#eaeaf0;--text-muted:#9292a8;--accent:#6366f1;--accent-light:#818cf8;--green:#22c55e;--btn-bg:#5457e0;--tg-a:#176FAD;--tg-b:#15669C;--nav-shadow:0 4px 20px rgba(0,0,0,.5),0 1px 0 rgba(255,255,255,.04)}
+[data-theme="light"]{--bg:#f5f5f7;--surface:#ffffff;--border:#d4d4d8;--border-hover:#a1a1aa;--text:#18181b;--text-muted:#52525b;--accent:#4f46e5;--accent-light:#6366f1;--green:#16a34a;--btn-bg:#4f46e5;--nav-shadow:0 2px 12px rgba(0,0,0,.08)}
+*{margin:0;padding:0;box-sizing:border-box}
+html{background:var(--bg)}
+body{font-family:'Inter',system-ui,sans-serif;background:var(--bg);color:var(--text);line-height:1.7}
+h2{font-size:22px;font-weight:600;margin:40px 0 12px}
+@media (max-width:640px){h2{font-size:18px}}
+
+#lchart{margin:28px 0 8px}
+
+.sk{display:block;background:linear-gradient(90deg,var(--border) 25%,var(--border-hover) 50%,var(--border) 75%);
+    background-size:200% 100%;animation:sk-glisse 1.3s ease-in-out infinite;border-radius:8px}
+.sk-pill{display:inline-block;width:46px;height:14px;vertical-align:middle;border-radius:7px}
+@keyframes sk-glisse{0%{background-position:100% 0}100%{background-position:-100% 0}}
+@media (prefers-reduced-motion:reduce){.sk{animation:none}}
+
+#lchart .skt{display:inline-block;height:.72em;max-width:100%;vertical-align:baseline;border-radius:5px}
+#lchart .lc-skel .rb[disabled]{opacity:.55;cursor:default}
+
+#lchart .ch{flex-direction:column;align-items:flex-start;gap:6px}
+#lchart .hero{text-align:left}
+
+#lchart{container:lchart / inline-size}
+#lchart .sk-fig{width:100%;aspect-ratio:720/266;border-radius:10px}
+
+#lchart .lc-png{display:flex;flex-direction:column;overflow:hidden;background:var(--surface-2)}
+#lchart .lc-png img{flex:1 1 0;min-height:0;width:100%;object-fit:contain;display:block}
+#lchart .lc-png figcaption{flex:none;padding:5px 10px;font-size:12px;line-height:1.35;color:var(--ink-3);
+         text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@container lchart (max-width:621.98px){#lchart .sk-fig{aspect-ratio:720/560}
+    #lchart .ts .tsa, #lchart .ts .tsb{display:block}
+    #lchart .ts .tsep{display:none}
+    #lchart .dline{min-height:66px}
+    #lchart.lc-recent .dline{min-height:88px}}
+
+#lchart .lc-skel .tsep{visibility:hidden}
+
+#lchart.lc-recent .dline{min-height:44px}
+#lchart>h2, #lchart>.lc-skel>h2{margin-bottom:6px}
+.lc-warn{font-size:13px;margin:0 0 10px;padding:9px 13px;border-radius:9px;
+         background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.32);color:var(--text)}
+.lc-warn a{color:var(--accent)}
+#lchart .lc-live{color:var(--accent);font-weight:600}
+
+#lchart,dialog.share{--surface-2:var(--bg);--ink:var(--text);--ink-2:var(--text-muted);
+         --ink-3:var(--text-muted);--grid:var(--border);--up:var(--green);--down:#ef4444;
+         --tip:var(--surface);--accent-l:var(--accent-light)}
+[data-theme="light"] #lchart,[data-theme="light"] dialog.share{--down:#dc2626}
+#lchart .card, #share .card{background:var(--surface);border:1px solid var(--grid);border-radius:14px;padding:18px 18px 14px;margin:0 0 22px}
+#lchart .ch, #share .ch{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+#lchart .tline, #share .tline{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+#lchart .tk, #share .tk{font-size:30px;font-weight:800;letter-spacing:.2px;line-height:1.1}
+#lchart .tt, #share .tt{font-size:16px;font-weight:600;color:var(--ink-2)}
+#lchart .dline, #share .dline{font-size:13px;color:var(--ink-3);margin-top:4px;font-variant-numeric:tabular-nums}
+#lchart .dline b, #share .dline b{color:var(--ink-2);font-weight:600}
+#lchart .hero, #share .hero{text-align:right}
+#lchart .hv, #share .hv{font-size:34px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
+#lchart .hero.up .hv, #share .hero.up .hv{color:var(--up)}
+#lchart .hero.down .hv, #share .hero.down .hv{color:var(--down)}
+#lchart .hl, #share .hl{font-size:12px;color:var(--ink-3);margin-top:5px}
+#lchart .tiles, #share .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:8px;margin-bottom:14px}
+
+#lchart .tiles.g3{grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:8px}
+#lchart .tiles.g4{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:8px}
+#lchart .tiles.fin{margin-bottom:0}
+
+#lchart .lc-share{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+         margin:14px 0 16px;padding:14px 16px;border-radius:12px;
+         background:linear-gradient(135deg,rgba(99,102,241,.18),rgba(99,102,241,.05));border:1px solid rgba(99,102,241,.45)}
+#lchart .lc-share-t b{display:block;font-size:16px;font-weight:800;color:var(--ink);font-variant-numeric:tabular-nums}
+#lchart .lc-share-t span{display:block;font-size:13px;color:var(--ink-2);margin-top:2px}
+#lchart .rb.lc-share-b{display:inline-flex;align-items:center;gap:8px;background:var(--accent);border-color:var(--accent);
+         color:#fff;font-weight:700;font-size:15px;padding:11px 22px;border-radius:10px;
+         box-shadow:0 6px 18px rgba(99,102,241,.38);transition:transform .15s,box-shadow .15s,filter .15s}
+#lchart .rb.lc-share-b:hover{filter:brightness(1.1);transform:translateY(-1px);box-shadow:0 8px 22px rgba(99,102,241,.45)}
+#lchart .rb.lc-share-b:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+@media (max-width:620px){#lchart .lc-share{flex-direction:column;align-items:stretch}
+         #lchart .rb.lc-share-b{justify-content:center;width:100%;padding:13px 16px;font-size:16px}}
+#lchart .lc-attente{margin:0 0 22px;padding:18px 20px;border-radius:14px;border:1px dashed var(--border-hover);
+         background:var(--surface);color:var(--ink-2);font-size:14.5px;line-height:1.55}
+#lchart .lc-attente b{color:var(--ink)}
+#lchart .tile, #share .tile{background:var(--surface-2);border-radius:10px;padding:10px 12px;min-height:64px;transition:box-shadow .2s}
+#lchart .tl, #share .tl{font-size:12.5px;color:var(--ink-3);margin-bottom:5px}
+#lchart .tl b, #share .tl b{color:var(--ink-2);font-weight:600}
+#lchart .tv, #share .tv{font-size:23px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.2px;line-height:1.15}
+#lchart .tile.up .tv, #share .tile.up .tv{color:var(--up)}
+#lchart .tile.down .tv, #share .tile.down .tv{color:var(--down)}
+#lchart .ts, #share .ts{font-size:12px;color:var(--ink-3);margin-top:4px;font-variant-numeric:tabular-nums}
+@keyframes flashUp{0%,100%{box-shadow:0 0 0 0 transparent}20%,60%{box-shadow:0 0 0 1.5px var(--up),0 0 16px 0 var(--up)}40%,80%{box-shadow:0 0 0 0 transparent}}
+@keyframes flashDown{0%,100%{box-shadow:0 0 0 0 transparent}20%,60%{box-shadow:0 0 0 1.5px var(--down),0 0 16px 0 var(--down)}40%,80%{box-shadow:0 0 0 0 transparent}}
+#lchart .tile.flash-up, #share .tile.flash-up{animation:flashUp .9s ease-out}
+#lchart .tile.flash-down, #share .tile.flash-down{animation:flashDown .9s ease-out}
+#lchart .rbar, #share .rbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 6px}
+#lchart .rl, #share .rl{font-size:12px;color:var(--ink-3);margin-right:4px}
+#lchart .rsep, #share .rsep{flex:1}
+#lchart .rb, #share .rb{background:var(--surface-2);color:var(--ink-2);border:1px solid var(--grid);border-radius:8px;padding:5px 11px;font:inherit;font-size:13px;cursor:pointer}
+#lchart .rb.on, #share .rb.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+#lchart .rb.act, #share .rb.act{color:var(--ink)}
+#lchart .rb.share, #share .rb.share{border-color:var(--accent);color:var(--accent);font-weight:600}
+#lchart .pc, #share .pc{margin:0;position:relative;user-select:none;-webkit-user-select:none}
+#lchart .pc-svg, #share .pc-svg{width:100%;height:auto;display:block;font-family:inherit;touch-action:pan-y}
+#lchart .pc-svg.compact .pc-tick, #share .pc-svg.compact .pc-tick{font-size:19px}
+#lchart .pc-svg.compact .pc-t0l, #share .pc-svg.compact .pc-t0l{font-size:20px}
+#lchart .pc-svg.compact .pc-meta, #share .pc-svg.compact .pc-meta{font-size:18px}
+#lchart .pc-svg.compact .pc-lab, #share .pc-svg.compact .pc-lab{font-size:20px}
+#lchart .pc-svg.compact .pc-sellab, #share .pc-svg.compact .pc-sellab{font-size:20px}
+#lchart .pc-svg.compact .pc-line, #share .pc-svg.compact .pc-line{stroke-width:3}
+#lchart .pc-svg.compact .pc-t0, #share .pc-svg.compact .pc-t0{stroke-width:2.5}
+#lchart .pc-svg.compact .pc-cross, #share .pc-svg.compact .pc-cross{stroke-width:2}
+@media (max-width:620px){#lchart .card, #share .card{padding:14px 12px 12px;border-radius:12px}#lchart .tk, #share .tk{font-size:26px}#lchart .ch, #share .ch{margin-bottom:10px}#lchart .hero, #share .hero{text-align:left}#lchart .hv, #share .hv{font-size:28px}#lchart .tiles, #share .tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}#lchart .tiles.g3,#lchart .tiles.g4{grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:6px}#lchart .tile, #share .tile{padding:8px 10px;min-height:56px}#lchart .tv, #share .tv{font-size:20px}#lchart .rb, #share .rb{padding:7px 11px;font-size:13.5px}#lchart .rsep, #share .rsep{flex-basis:100%;height:0}#lchart .tip, #share .tip{font-size:12px}dialog.share{padding:14px}}
+#lchart .pc-grid, #share .pc-grid{stroke:var(--grid);stroke-width:1}
+#lchart .pc-base, #share .pc-base{stroke:var(--ink-3)}
+#lchart .pc-tick, #share .pc-tick{fill:var(--ink-3);font-size:11px;font-variant-numeric:tabular-nums}
+#lchart .pc-t0, #share .pc-t0{stroke:var(--ink);stroke-width:1.5}
+#lchart .pc-t0l, #share .pc-t0l{fill:var(--ink);font-size:11.5px;font-weight:600}
+#lchart .pc-src, #share .pc-src{fill:var(--ink);font-size:12px;font-weight:700}
+#lchart .pc-meta, #share .pc-meta{fill:var(--ink-3);font-size:11px}
+#lchart .pc-metab, #share .pc-metab{fill:var(--ink-2);font-weight:600}
+#lchart .pc-line, #share .pc-line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+#lchart .pc-line.up, #share .pc-line.up{stroke:var(--up)}
+#lchart .pc-line.dn, #share .pc-line.dn{stroke:var(--down)}
+#lchart .pc-vol, #share .pc-vol{fill:var(--ink-3);fill-opacity:.55}
+#lchart .pc-dot, #share .pc-dot{stroke:var(--surface);stroke-width:2}
+#lchart .pc-wick, #share .pc-wick{stroke-width:1.5;stroke-linecap:round}
+#lchart .pc-svg.compact .pc-wick, #share .pc-svg.compact .pc-wick{stroke-width:2.5}
+#lchart .pc-wick.up, #share .pc-wick.up{stroke:var(--up)}
+#lchart .pc-wick.dn, #share .pc-wick.dn{stroke:var(--down)}
+#lchart .pc-dot.up, #share .pc-dot.up{fill:var(--up)}
+#lchart .pc-dot.dn, #share .pc-dot.dn{fill:var(--down)}
+#lchart .pc-lab, #share .pc-lab{fill:var(--ink);font-size:12px;font-weight:600}
+#lchart .pc-sel, #share .pc-sel{fill-opacity:.14}
+#lchart .pc-sel.up, #share .pc-sel.up{fill:var(--up)}
+#lchart .pc-sel.down, #share .pc-sel.down{fill:var(--down)}
+#lchart .pc-sell, #share .pc-sell{stroke:var(--ink-2);stroke-width:1}
+#lchart .pc-sellab, #share .pc-sellab{font-size:12px;font-weight:700}
+#lchart .pc-sellab.up, #share .pc-sellab.up{fill:var(--up)}
+#lchart .pc-sellab.down, #share .pc-sellab.down{fill:var(--down)}
+#lchart .pc-labbg, #share .pc-labbg{fill:var(--surface);fill-opacity:.88}
+#lchart .pc-empty-bg, #share .pc-empty-bg{fill:var(--surface-2)}
+#lchart .pc-empty, #share .pc-empty{fill:var(--ink-2);font-size:15px;font-weight:700}
+#lchart .pc-empty2, #share .pc-empty2{fill:var(--ink-3);font-size:11.5px}
+#lchart .pc-svg.compact .pc-empty, #share .pc-svg.compact .pc-empty{font-size:24px}
+#lchart .pc-svg.compact .pc-empty2, #share .pc-svg.compact .pc-empty2{font-size:18px}
+#lchart .card.nochart .rbar .rb[data-range], #share .card.nochart .rbar .rb[data-range]{opacity:.45;pointer-events:none}
+#lchart .selbtns, #share .selbtns{position:absolute;display:flex;z-index:2}
+#lchart .selbtns[hidden], #share .selbtns[hidden]{display:none}
+#lchart .selbtns .bz, #share .selbtns .bz{padding:3px 6px;display:flex;align-items:center}
+#lchart .selbtns .bz svg, #share .selbtns .bz svg{display:block}
+#lchart .backbtn, #share .backbtn{position:absolute;transform:translate(-100%,0);z-index:2;display:inline-flex;align-items:center;gap:5px;background:var(--surface);box-shadow:0 2px 8px rgba(0,0,0,.35);padding:3px 9px;font-size:12px;border-radius:6px}
+#lchart .backbtn[hidden], #share .backbtn[hidden]{display:none}
+#lchart .selbtns .rb, #share .selbtns .rb{background:var(--surface);box-shadow:0 2px 8px rgba(0,0,0,.35);padding:2px 8px;font-size:11.5px;border-radius:6px;line-height:1.4}
+#lchart .selbtns .bz, #share .selbtns .bz{border-color:var(--accent);color:var(--accent);font-weight:600}
+.sh-adv{margin:12px 0 0;font-size:13px;color:var(--ink-2);border-top:1px solid var(--grid);padding-top:10px}
+.sh-adv summary{cursor:pointer;color:var(--ink-3)}
+.sh-adv[open] summary{color:var(--ink-2)}
+.sh-opts{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 8px}
+#lchart .chip, #share .chip{background:var(--surface-2);color:var(--ink-3);border:1.5px solid var(--grid);border-radius:999px;padding:4px 12px;font:inherit;font-size:12.5px;cursor:pointer}
+#lchart .chip.on, #share .chip.on{color:var(--ink);border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+#lchart .chip.on::before, #share .chip.on::before{content:"✓ ";color:var(--accent);font-weight:700}
+.sh-tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:0 0 4px}
+#lchart .stile, #share .stile{position:relative;text-align:left;background:var(--surface-2);color:var(--ink);border:1.5px solid var(--grid);border-radius:10px;padding:8px 10px;font:inherit;cursor:pointer;opacity:.55}
+#lchart .stile.on, #share .stile.on{opacity:1;border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+#lchart .stile .tl, #share .stile .tl{display:block;font-size:11.5px;color:var(--ink-3);margin-bottom:3px;padding-right:22px}
+#lchart .stile .tv, #share .stile .tv{display:block;font-size:18px;font-weight:700;font-variant-numeric:tabular-nums}
+#lchart .stile .tv.up, #share .stile .tv.up{color:var(--up)}
+#lchart .stile .tv.down, #share .stile .tv.down{color:var(--down)}
+#lchart .stile .ts, #share .stile .ts{display:block;font-size:11px;color:var(--ink-3);margin-top:2px;font-variant-numeric:tabular-nums}
+#lchart .stile .chk, #share .stile .chk{position:absolute;top:7px;right:8px;width:18px;height:18px;border-radius:50%;background:var(--accent);color:#fff;font-size:12px;font-weight:700;display:none;align-items:center;justify-content:center}
+#lchart .stile.on .chk, #share .stile.on .chk{display:flex}
+.sh-hint{font-size:11.5px;color:var(--ink-3);margin:6px 0 0;line-height:1.45}
+.sh-advnote{font-size:11.5px;color:var(--ink-3);margin:4px 0 0;transition:color .2s}
+.sh-advnote.warn{color:var(--down);font-weight:600}
+@keyframes shake{0%,100%{transform:translateX(0)}20%,60%{transform:translateX(-6px)}40%,80%{transform:translateX(6px)}}
+#lchart .stile.shake, #share .stile.shake{animation:shake .4s;border-color:var(--down);box-shadow:inset 0 0 0 1px var(--down);opacity:1}
+#lchart .pc-cross, #share .pc-cross{stroke:var(--ink-2);stroke-width:1}
+#lchart .pc-hdot, #share .pc-hdot{fill:var(--ink);stroke:var(--surface);stroke-width:2}
+#lchart .tip, #share .tip{position:absolute;pointer-events:none;background:var(--tip);color:var(--ink);border:1px solid var(--grid);border-radius:8px;padding:6px 9px;font-size:12.5px;line-height:1.35;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.25);font-variant-numeric:tabular-nums}
+#lchart .tip b, #share .tip b{display:block;font-size:14px}
+#lchart .tip .tt, #share .tip .tt, #lchart .tip .tx, #share .tip .tx{display:block;color:var(--ink-3)}
+#lchart .tip .tx:empty, #share .tip .tx:empty{display:none}
+dialog.share{position:fixed;inset:0;margin:auto;height:fit-content;background:var(--surface);color:var(--ink);border:1px solid var(--grid);border-radius:14px;padding:18px;width:min(1120px,96vw);max-height:94vh;overflow:auto;box-sizing:border-box}
+.sh-grid{display:grid;grid-template-columns:minmax(280px,430px) minmax(0,1fr);gap:20px;align-items:start}
+@media (max-width:860px){.sh-grid{grid-template-columns:1fr}.sh-imgbox{height:min(48vh,420px)}}
+dialog.share::backdrop{background:rgba(0,0,0,.55)}
+dialog.share h2{margin:0;font-size:18px}
+.sh-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.ib{width:42px;height:42px;display:inline-flex;align-items:center;justify-content:center;padding:0;border-radius:10px;background:var(--surface-2);color:var(--ink);border:1px solid var(--grid);cursor:pointer}
+.ib:hover{border-color:var(--accent);color:var(--accent)}
+.sh-close{width:34px;height:34px;border-radius:8px}
+.sh-imgbox{height:min(78vh,700px);display:flex;align-items:center;justify-content:center;background:var(--surface-2);border:1px solid var(--grid);border-radius:10px;overflow:hidden}
+.sh-img{display:block;width:auto;height:auto;max-width:100%;max-height:100%;border-radius:6px}
+.sh-text{width:100%;margin:6px 0 10px;background:var(--surface-2);color:var(--ink);border:1px solid var(--grid);border-radius:8px;padding:8px;font:inherit;font-size:13.5px;resize:vertical}
+.sh-row{display:flex;gap:14px;flex-wrap:wrap;justify-content:center;align-items:center;margin:4px 0 2px}
+.ib.big{width:56px;height:56px;border-radius:14px}
+.ib.big svg{width:26px;height:26px}
+.sh-row2{display:flex;align-items:center;gap:8px;margin-top:10px}
+.sh-spacer{flex:1}
+.seg{display:inline-flex;background:var(--surface-2);border:1px solid var(--grid);border-radius:9px;padding:2px}
+.segb{width:36px;height:32px;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:7px;background:transparent;color:var(--ink-3);cursor:pointer;padding:0}
+.segb.on{background:var(--accent);color:#fff}
+.sh-textwrap{position:relative}
+.sh-textwrap .sh-copytext{position:absolute;top:12px;right:8px}
+.sh-textwrap .sh-text{padding-right:52px}
+.ib.small{width:36px;height:36px;border-radius:9px;color:var(--ink-2)}
+.ib.small svg{width:17px;height:17px}
+body.modal{overflow:hidden}
+.sh-status{font-size:12px;color:var(--ink-3);margin:8px 0 0;min-height:16px}
+#lchart .prep, #share .prep{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.55);backdrop-filter:blur(3px)}
+#lchart .prep[hidden], #share .prep[hidden]{display:none}
+#lchart .prep-card, #share .prep-card{background:var(--surface);border:1px solid var(--grid);border-radius:16px;padding:26px 30px;text-align:center;max-width:380px;box-shadow:0 18px 50px rgba(0,0,0,.5)}
+#lchart .prep-ring, #share .prep-ring{position:relative;width:64px;height:64px;margin:0 auto 14px}
+#lchart .prep-ring svg, #share .prep-ring svg{width:64px;height:64px;transform:rotate(-90deg)}
+#lchart .prep-ring circle, #share .prep-ring circle{fill:none;stroke-width:4;stroke-linecap:round}
+#lchart .prep-ring .bg, #share .prep-ring .bg{stroke:var(--grid)}
+#lchart .prep-ring .fg, #share .prep-ring .fg{stroke:var(--accent)}
+#lchart .prep-c, #share .prep-c{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+#lchart .prep-t, #share .prep-t{font-size:17px;font-weight:700;margin-bottom:6px}
+#lchart .prep-t.ok, #share .prep-t.ok{color:var(--up)}
+#lchart .prep-t.warn, #share .prep-t.warn{color:var(--down)}
+#lchart .prep-s, #share .prep-s{font-size:13.5px;color:var(--ink-2);line-height:1.45}
+#lchart .prep-actions, #share .prep-actions{display:flex;gap:8px;justify-content:center;margin-top:16px}
+#lchart .prep-go, #share .prep-go{border-color:var(--accent);color:var(--accent);font-weight:600}
+.toast{position:absolute;transform:translate(-50%,-100%);max-width:320px;background:var(--tip);color:var(--ink);border:1px solid var(--accent);border-radius:9px;padding:7px 10px;font-size:12.5px;line-height:1.35;box-shadow:0 6px 20px rgba(0,0,0,.35);z-index:5;pointer-events:none;opacity:1;transition:opacity .3s}
+.toast.warn{border-color:var(--down)}
+.toast.out{opacity:0}
+.toast.below{transform:translate(-50%,0)}
+.toast.below::after{bottom:auto;top:-6px;border-right:0;border-bottom:0;border-left:1px solid var(--accent);border-top:1px solid var(--accent)}
+.toast.below.warn::after{border-color:var(--down)}
+.toast::after{content:"";position:absolute;left:50%;bottom:-6px;width:10px;height:10px;background:var(--tip);border-right:1px solid var(--accent);border-bottom:1px solid var(--accent);transform:translateX(-50%) rotate(45deg)}
+.toast.warn::after{border-color:var(--down)}
+.sh-status.ok, .sh-status.warn{font-size:13.5px;color:var(--ink);padding:10px 12px;border-radius:10px;margin-top:10px;line-height:1.4}
+.sh-status.ok{background:color-mix(in srgb,var(--accent) 16%,transparent);border:1px solid var(--accent)}
+.sh-status.warn{background:color-mix(in srgb,var(--down) 16%,transparent);border:1px solid var(--down)}
+body{display:flow-root;max-width:844px;margin:auto;padding:12px}
+#lchart{margin:0}
+#lchart h2{margin-top:0}
+footer a{color:var(--accent-light);font-size:13px}
+#lchart ~ .missing{display:none}
+  </style>
+</head>
+<body>
+  <section id="lchart" data-slug="{{slug}}" data-sec="{{seconds}}" aria-busy="true">
+    Loading CryptoListing.ws chart…
+  </section>
+  <p class="missing">CryptoListing.ws has no chart for this signal.</p>
+  <footer><a href="https://cryptolisting.ws/listings/{{slug}}/" rel="noopener noreferrer">Open on CryptoListing.ws ↗</a></footer>
+  <script>
+    const host = document.getElementById("lchart");
+    const resize = new ResizeObserver(() => {
+      parent.postMessage({type: "signal-chart-height", height: document.body.getBoundingClientRect().height}, "*");
+    });
+    resize.observe(document.body);
+
+    // Outside its own domain the native renderer requests its JSON under /data/.
+    const fetchResource = window.fetch.bind(window);
+    window.fetch = (url, options) => {
+      if (typeof url === "string" && url.startsWith("/data/")) {
+        url = "https://static.cryptolisting.ws/" + url.slice("/data/".length);
+      }
+      return fetchResource(url, {...options, credentials: "omit", signal: AbortSignal.timeout(20000)});
+    };
+
+    function unavailable() {
+      host.textContent = "The CryptoListing.ws chart could not load. Reopen this row to retry.";
+      host.removeAttribute("aria-busy");
+    }
+    window.addEventListener("error", event => {
+      if (event.target instanceof HTMLScriptElement) unavailable();
+    }, true);
+  </script>
+  <script src="/chart-core.js?v=5"></script>
+  <script>
+    if (window.ChartCore) {
+      // Localize absolute labels, including shared images. Keep all trade and range coordinates exact.
+      const core = window.ChartCore;
+      const offsetMs = 210 * 60 * 1000;
+      const formatUTC = core.fmtUsAbs;
+      const renderSVG = core.svg;
+      core.fmtUsAbs = (us, digits) => formatUTC(us + offsetMs * 1000, digits).replace(" UTC", " UTC+03:30");
+      core.svg = (data, ...args) => {
+        const chart = renderSVG(data, ...args);
+        const us = data.t0_us;
+        if (us) {
+          chart.inner = chart.inner.replace(formatUTC(us, 6), core.fmtUsAbs(us, 6));
+          data.meta.date = new Date(data.t0_ms + offsetMs).toLocaleDateString("en-GB", {
+            day: "2-digit", month: "short", year: "numeric", timeZone: "UTC",
+          });
+        }
+        return chart;
+      };
+      const renderer = document.createElement("script");
+      renderer.src = "/listing-chart.js?v=10";
+      document.body.append(renderer);
+    }
+  </script>
+</body>
+</html>

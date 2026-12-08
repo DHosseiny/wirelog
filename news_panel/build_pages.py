@@ -35,7 +35,7 @@ def build(output, repository):
     output = Path(output)
     assets = output / "static"
     assets.mkdir(parents=True, exist_ok=True)
-    for filename in ("app.js", "hosted.js", "style.css"):
+    for filename in ("app.js", "hosted.js", "style.css", "signal-chart.js", "signal-chart.html.txt"):
         shutil.copyfile(STATIC / filename, assets / filename)
     config = {
         "repository": repository, "headers": HEADERS, "date_range": True,
