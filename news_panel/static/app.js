@@ -267,22 +267,33 @@ function formatPeakTime(ms) {
   return [hours && `${hours} h`, minutes && `${minutes} min`, seconds && `${seconds} s`].filter(Boolean).join(" ");
 }
 
-function updatePeakMedian(idPrefix, selector) {
-  const times = Array.from(byId("signals-results").querySelectorAll(selector),
-    cell => Number(cell.dataset.peakTimeMs)).sort((a, b) => a - b);
+function updatePeakMedian(idPrefix, times, unit) {
   let value = "—";
   if (times.length) {
+    times.sort((a, b) => a - b);
     const middle = Math.floor(times.length / 2);
     const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
     value = formatPeakTime(median);
   }
   byId(`${idPrefix}-median`).textContent = value;
-  byId(`${idPrefix}-count`).textContent = `${number(times.length)} peak ${times.length === 1 ? "time" : "times"}`;
+  byId(`${idPrefix}-count`).textContent = `${number(times.length)} ${unit}${times.length === 1 ? "" : "s"}`;
 }
 
 function updatePeakMedians() {
-  updatePeakMedian("signal-peak", "[data-peak-time-ms]");
-  updatePeakMedian("signal-peak-1m", "[data-one-minute-peak][data-peak-time-ms]");
+  const allPeakTimes = [], firstMinutePeaks = [];
+  for (const row of signals.visibleRows) {
+    const metrics = signalCharts.metricsById.get(row.id);
+    if (!metrics) continue;
+    for (const tile of metrics.tiles) {
+      if (Number.isFinite(tile.peakTimeMs)) allPeakTimes.push(tile.peakTimeMs);
+    }
+    const {overallPeakTimeMs} = metrics;
+    if (Number.isFinite(overallPeakTimeMs) && overallPeakTimeMs >= 0 && overallPeakTimeMs <= 60_000) {
+      firstMinutePeaks.push(overallPeakTimeMs);
+    }
+  }
+  updatePeakMedian("signal-peak", allPeakTimes, "peak time");
+  updatePeakMedian("signal-peak-1m", firstMinutePeaks, "signal");
 }
 
 function updateSignalMetrics(detail, metrics, state = "unavailable", reset = false) {
@@ -295,7 +306,6 @@ function updateSignalMetrics(detail, metrics, state = "unavailable", reset = fal
       if (!reset && (cell.dataset.state === state || (state === "loading" && cell.dataset.state === "ready") ||
           (state === "deferred" && cell.dataset.state !== "loading"))) return;
       cell.dataset.state = state;
-      delete cell.dataset.peakTimeMs;
       cell.innerHTML = metricPlaceholder(state, index);
       return;
     }
@@ -306,8 +316,6 @@ function updateSignalMetrics(detail, metrics, state = "unavailable", reset = fal
     const value = `<strong class="signal-metric-value" data-direction="${direction}">${esc(metric.value)}</strong>`;
     const sub = metric.detail ? `<small class="signal-metric-detail">${esc(metric.detail)}</small>` : "";
     cell.dataset.state = "ready";
-    if (Number.isFinite(metric.peakTimeMs)) cell.dataset.peakTimeMs = metric.peakTimeMs;
-    else delete cell.dataset.peakTimeMs;
     cell.innerHTML = `<span class="signal-copy signal-metric-data" role="button" tabindex="0" title="Copy text">${[label, value, sub].filter(Boolean).join("\n")}</span>`;
   });
 }
@@ -324,10 +332,7 @@ function signalRow(row, index) {
     latest, previous, row.action, row.market || "—", row.currency || "—"];
   const chartId = `signal-chart-${index}`;
   const metricState = index < signalChartBatchSize ? "loading" : "deferred";
-  const metrics = metricHeaders.map((header, i) => {
-    const minutePeak = header === "Peak 1 min" ? " data-one-minute-peak" : "";
-    return `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}"${minutePeak}>${metricPlaceholder(metricState, i)}</span></td>`;
-  }).join("");
+  const metrics = metricHeaders.map((_, i) => `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}">${metricPlaceholder(metricState, i)}</span></td>`).join("");
   const toggle = `<button class="signal-action signal-toggle" type="button" data-signal-chart="${index}" aria-controls="${chartId}" aria-expanded="false"
     aria-label="CryptoListing.ws chart for ${esc(row.ticker)}" title="Show or hide CryptoListing.ws chart">
     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>`;
@@ -346,8 +351,8 @@ function signalTable(rows) {
   return `<div class="caption signal-peak-summaries">
     <p title="Median elapsed time across the four Peak columns in the displayed rows">Total best peak time
       <strong id="signal-peak-median">—</strong> · <span id="signal-peak-count">0 peak times</span></p>
-    <p title="Median elapsed time in the Peak 1 min column of the displayed rows">Total best peak time (1 min)
-      <strong id="signal-peak-1m-median">—</strong> · <span id="signal-peak-1m-count">0 peak times</span></p>
+    <p title="Median time to the chart’s overall peak for signals that peaked within the first 60 seconds">Total best peak time (within 1 min)
+      <strong id="signal-peak-1m-median">—</strong> · <span id="signal-peak-1m-count">0 signals</span></p>
     </div>
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
@@ -374,7 +379,7 @@ function updateSignalResults(refresh = false) {
         const metrics = signalCharts.metricsById.get(row.id);
         if (metrics || sameRows) {
           const state = retained || index < previousCount ? "loading" : "deferred";
-          updateSignalMetrics(detail, metrics, state, true);
+          updateSignalMetrics(detail, metrics?.tiles, state, true);
         }
       });
       updatePeakMedians();
@@ -464,12 +469,12 @@ async function mountSignalChart(index, detail) {
   signalCharts.mounted.set(detail, mount);
   updateSignalMetrics(detail, null, "loading");
   try {
-    await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden, metrics => {
+    await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden, (tiles, overallPeakTimeMs) => {
       if (controller.signal.aborted) return;
-      mount.metrics = metrics;
-      if (metrics) signalCharts.metricsById.set(row.id, metrics);
+      mount.metrics = tiles ? {tiles, overallPeakTimeMs} : null;
+      if (mount.metrics) signalCharts.metricsById.set(row.id, mount.metrics);
       else signalCharts.metricsById.delete(row.id);
-      updateSignalMetrics(detail, metrics);
+      updateSignalMetrics(detail, tiles);
       updatePeakMedians();
     });
     mount.ready = true;

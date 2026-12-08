@@ -53,21 +53,12 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
           const container = {dataset: {}, replaceChildren() {}};
           const index = Number(id.slice("signal-chart-".length));
           const metrics = Array.from({length: 9}, () => ({dataset: {state: index < 20 ? "loading" : "deferred"}}));
-          metrics[3].dataset.oneMinutePeak = "";
           const table = scroller;
           Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {
             querySelectorAll: () => metrics, getBoundingClientRect: () => ({top: table.rowTop(index)}),
           }});
         } else if (id === "signals-results") {
           element.querySelector = selector => selector === ".signal-scroll" ? scroller : null;
-          element.querySelectorAll = selector => {
-            const oneMinute = selector === "[data-one-minute-peak][data-peak-time-ms]";
-            assert.ok(oneMinute || selector === "[data-peak-time-ms]");
-            return [...fields.values()].filter(el => el.id.startsWith("signal-chart-"))
-              .flatMap(el => el.previousElementSibling.querySelectorAll(".signal-metric"))
-              .filter(cell => "peakTimeMs" in cell.dataset && (!oneMinute || "oneMinutePeak" in cell.dataset))
-              .map(cell => ({dataset: {peakTimeMs: String(cell.dataset.peakTimeMs)}}));
-          };
           Object.defineProperty(element, "innerHTML", {
             get() { return this.markup; },
             set(value) {
@@ -179,14 +170,13 @@ test("chart metrics show native labels, values, direction and supporting text on
   assert.doesNotMatch(table, /<th scope="col">Volume<\/th>/);
   const metricSpans = [...table.matchAll(/<span class="signal-metric"[^>]*>/g)];
   assert.equal(metricSpans.length, rows.length * expectedHeaders.length);
-  metricSpans.forEach(([tag], i) => assert.equal(tag.includes("data-one-minute-peak"), expectedHeaders[i % expectedHeaders.length] === "Peak 1 min"));
   function checkMedians(value, count, minuteValue, minuteCount) {
     assert.equal(panel.document.getElementById("signal-peak-median").textContent, value);
     assert.equal(panel.document.getElementById("signal-peak-count").textContent, count);
     assert.equal(panel.document.getElementById("signal-peak-1m-median").textContent, minuteValue);
     assert.equal(panel.document.getElementById("signal-peak-1m-count").textContent, minuteCount);
   }
-  checkMedians("—", "0 peak times", "—", "0 peak times");
+  checkMedians("—", "0 peak times", "—", "0 signals");
   const sample = expectedHeaders.map(label => ({label, value: "+1.2%", detail: "$0.123 · +600 ms", direction: "up"}));
   sample[0] = {label: "Price at detection", value: "$0.121", detail: "last trade −15 ms", direction: ""};
   sample.splice(1, 0, {label: "Volume so far", value: "$1.40M", detail: "1.2M TOKEN", direction: ""});
@@ -197,7 +187,7 @@ test("chart metrics show native labels, values, direction and supporting text on
     return sample.map((metric, i) => Number.isFinite(times[i - 3]) ? {...metric, peakTimeMs: times[i - 3]} : metric);
   }
   reports.get(rows[0].id)(peakTimes(0));
-  checkMedians("0 ms", "1 peak time", "—", "0 peak times");
+  checkMedians("0 ms", "1 peak time", "—", "0 signals");
   assert.ok(metrics(0).every(cell => cell.dataset.state === "ready"));
   assert.match(metrics(0)[0].innerHTML, /\$0\.121/);
   assert.match(metrics(0)[0].innerHTML, /last trade −15 ms/);
@@ -210,33 +200,38 @@ test("chart metrics show native labels, values, direction and supporting text on
   assert.match(metrics(0)[3].innerHTML, /data-direction="up">\+1\.2%/);
   assert.match(metrics(0)[8].innerHTML, /1\.5 h of data/);
   reports.get(rows[1].id)(null);
-  checkMedians("0 ms", "1 peak time", "—", "0 peak times");
+  checkMedians("0 ms", "1 peak time", "—", "0 signals");
   assert.ok(metrics(1).every(cell => cell.dataset.state === "unavailable"));
   assert.ok(metrics(2).every(cell => cell.dataset.state === "loading"));
   assert.ok(metrics(20).every(cell => cell.dataset.state === "deferred"));
   assert.equal(reports.has(rows[20].id), false);
   const low = peakTimes(undefined, 0);
   low[4] = {...low[4], label: "Low 1 min", direction: "down"};
-  reports.get(rows[3].id)(low);
-  checkMedians("0 ms", "2 peak times", "0 ms", "1 peak time");
-  reports.get(rows[2].id)(peakTimes(100, 800, 4000, 4000));
-  checkMedians("450 ms", "6 peak times", "400 ms", "2 peak times");
+  reports.get(rows[3].id)(low, 0);
+  checkMedians("0 ms", "2 peak times", "0 ms", "1 signal");
+  reports.get(rows[2].id)(peakTimes(100, 800, 4000, 4000), 60000);
+  checkMedians("450 ms", "6 peak times", "30 s", "2 signals");
+  [null, -1, NaN, Infinity, "100"].forEach((invalid, i) => reports.get(rows[5 + i].id)(peakTimes(), invalid));
+  checkMedians("450 ms", "6 peak times", "30 s", "2 signals");
   const later = chartControl(panel, 20);
   panel.document.getElementById("signals-results").querySelector(".signal-scroll").showThrough(17);
   await flush();
   assert.equal(later.detail.hidden, true, "scrolling loads the chart metrics in a collapsed row");
   assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
-  reports.get(rows[20].id)(peakTimes(10000, 15000));
+  reports.get(rows[20].id)(peakTimes(10000, 15000), 60000.001);
   assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"));
-  checkMedians("2.4 s", "8 peak times", "800 ms", "3 peak times");
+  checkMedians("2.4 s", "8 peak times", "30 s", "2 signals");
+  // All four horizons can point at the same trade. The one-minute summary counts its signal once.
+  reports.get(rows[4].id)(peakTimes(429.75, 429.75, 429.75, 429.75), 429.75);
+  checkMedians("430 ms", "12 peak times", "430 ms", "3 signals");
 
   const oldReport = reports.get(rows[0].id);
   panel.change("signal-exchange", "Binance");
-  checkMedians("—", "0 peak times", "—", "0 peak times");
+  checkMedians("—", "0 peak times", "—", "0 signals");
   reports.get(rows[1].id)(null);
-  oldReport(peakTimes(999, 888));
+  oldReport(peakTimes(999, 888), 999);
   assert.ok(metrics(0).every(cell => cell.dataset.state === "unavailable"));
-  checkMedians("—", "0 peak times", "—", "0 peak times");
+  checkMedians("—", "0 peak times", "—", "0 signals");
 });
 
 test("exchange changes immediately reuse measured rows while fresh lookups discard stale measurements", async () => {
@@ -258,35 +253,35 @@ test("exchange changes immediately reuse measured rows while fresh lookups disca
   }
   field("signal-count").value = String(rows.length);
   await panel.submit();
-  reports.get(rows[0].id)(peaks(100, 300));
-  reports.get(rows[1].id)(peaks(700, 900));
+  reports.get(rows[0].id)(peaks(100, 300), 15000);
+  reports.get(rows[1].id)(peaks(700, 900), 42000);
   const lateBinanceReport = reports.get(rows[2].id);
   const scroller = field("signals-results").querySelector(".signal-scroll");
   scroller.showThrough(17);
   await flush();
-  reports.get(rows[23].id)(peaks(200, 500));
+  reports.get(rows[23].id)(peaks(200, 500), 30000);
   scroller.showThrough(1);
-  const all = ["400 ms", "6 peak times", "500 ms", "3 peak times"];
+  const all = ["400 ms", "6 peak times", "30 s", "3 signals"];
   assert.deepEqual(summaries(), all);
 
   panel.change("signal-exchange", "Upbit");
-  const upbit = ["250 ms", "4 peak times", "400 ms", "2 peak times"];
+  const upbit = ["250 ms", "4 peak times", "22.5 s", "2 signals"];
   assert.deepEqual(summaries(), upbit);
   assert.ok(!panel.preloads.at(-1).rows.some(item => item.id === rows[23].id), "later measured row contributes outside the first batch");
-  lateBinanceReport(peaks(50, 60));
+  lateBinanceReport(peaks(50, 60), 50);
   assert.deepEqual(summaries(), upbit);
   panel.change("signal-exchange", "");
   assert.deepEqual(summaries(), all);
 
   await chartControl(panel, 0).click();
-  reports.get(rows[0].id)(peaks(100, 300));
+  reports.get(rows[0].id)(peaks(100, 300), 15000);
   await panel.submit();
-  assert.deepEqual(summaries(), ["200 ms", "2 peak times", "300 ms", "1 peak time"], "identical lookup retains the expanded chart's snapshot");
+  assert.deepEqual(summaries(), ["200 ms", "2 peak times", "15 s", "1 signal"], "identical lookup retains the expanded chart's snapshot");
   result = rows.slice(0, 3);
   await panel.submit();
-  assert.deepEqual(summaries(), ["—", "0 peak times", "—", "0 peak times"], "new result starts fresh even when it contains a previously measured row");
-  reports.get(rows[0].id)(peaks(20, 40));
-  assert.deepEqual(summaries(), ["30 ms", "2 peak times", "40 ms", "1 peak time"]);
+  assert.deepEqual(summaries(), ["—", "0 peak times", "—", "0 signals"], "new result starts fresh even when it contains a previously measured row");
+  reports.get(rows[0].id)(peaks(20, 40), 380);
+  assert.deepEqual(summaries(), ["30 ms", "2 peak times", "380 ms", "1 signal"]);
 });
 
 test("scrolling near each batch end preloads the next 20 rows, including after a jump", async () => {

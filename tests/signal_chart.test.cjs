@@ -138,7 +138,7 @@ test("overlapping preload batches share the queue, prioritize clicked rows and r
 });
 
 test("accepts ten native metrics once from the mounted frame and ignores late or malformed messages", async () => {
-  const slug = chartSlug(row), reported = [];
+  const slug = chartSlug(row), reported = [], overall = [];
   const chart = {tk: row.ticker, short: true, stats: {
     peak_10s: {at_ms: 0}, peak_1m: {at_ms: 9970.433}, peak_1h: null,
     peak_24h: {at_ms: 50219000}, peak_now: {at_ms: 77110000},
@@ -153,7 +153,10 @@ test("accepts ten native metrics once from the mounted frame and ignores late or
       source, origin, data: {type: "signal-chart-metrics", metrics: values},
     }));
   };
-  await api.mount(container, row, controller.signal, false, value => reported.push(value));
+  await api.mount(container, row, controller.signal, false, (value, peak) => {
+    reported.push(value);
+    overall.push(peak);
+  });
   report(metrics, {});
   report(metrics, frame.contentWindow, "https://cryptolisting.ws");
   report(metrics.slice(1));
@@ -165,6 +168,7 @@ test("accepts ten native metrics once from the mounted frame and ignores late or
   report(metrics);
   report(null);
   assert.deepEqual(reported, [metrics]);
+  assert.deepEqual(overall, [50219000]);
   assert.deepEqual(reported[0].flatMap((metric, i) => "peakTimeMs" in metric ? [[i, metric.peakTimeMs]] : []),
     [[3, 0], [4, 9970.433], [6, 50219000]]);
 
@@ -174,6 +178,31 @@ test("accepts ten native metrics once from the mounted frame and ignores late or
   report(metrics);
   assert.deepEqual(reported, [metrics]);
   controller.abort();
+});
+
+test("reports the chart headline peak from the cached document when the 24-hour record is incomplete", async () => {
+  const slug = chartSlug(row);
+  for (const [stats, expected] of [
+    [{peak_now: {at_ms: 0}, peak_1h: {at_ms: 1000}}, 0],
+    [{peak_24h: null, peak_1h: {at_ms: 60000.123}}, 60000.123],
+    [{peak_24h: {at_ms: null}, peak_now: {at_ms: 500}}, null],
+    [{peak_now: {at_ms: -1}, peak_1h: {at_ms: 500}}, null],
+    [{}, null],
+  ]) {
+    const chart = {encours: 1, stats: {peak_1m: {at_ms: 200}, ...stats}};
+    const {api, controller, frame, window, container, calls} = renderer(path =>
+      Response.json(path === "/peaks.json" ? {[slug]: [0, 0, 0]} : chart));
+    const received = [];
+    await api.preload([row], controller.signal);
+    await api.mount(container, row, controller.signal, false, (_metrics, peak) => received.push(peak));
+    window.dispatchEvent(Object.assign(new Event("message"), {
+      source: frame.contentWindow, origin: "null",
+      data: {type: "signal-chart-metrics", metrics: null, overallPeakTimeMs: 42},
+    }));
+    assert.deepEqual(received, [expected]);
+    assert.deepEqual(calls, ["/project/static/signal-chart.html.txt", "/peaks.json", "/charts/" + slug + ".json"]);
+    controller.abort();
+  }
 });
 
 test("retries failed chart data and picks up a newly published chart on refresh", async () => {
