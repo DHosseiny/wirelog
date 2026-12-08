@@ -25,7 +25,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
         if (id.startsWith("signal-chart-")) {
           const container = {dataset: {}, replaceChildren() {}};
           const index = Number(id.slice("signal-chart-".length));
-          const metrics = Array.from({length: 10}, () => ({dataset: {state: index < 20 ? "loading" : "deferred"}}));
+          const metrics = Array.from({length: 9}, () => ({dataset: {state: index < 20 ? "loading" : "deferred"}}));
           Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {querySelectorAll: () => metrics}});
         } else if (id === "signals-results") {
           Object.defineProperty(element, "innerHTML", {
@@ -100,26 +100,29 @@ test("chart metrics show native labels, values, direction and supporting text on
   panel.document.getElementById("signal-count").value = "21";
   await panel.submit();
   function metrics(index) { return chartControl(panel, index).detail.previousElementSibling.querySelectorAll(".signal-metric"); }
-  const expectedHeaders = ["Price at detection", "Volume", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h",
+  const expectedHeaders = ["Price at detection", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h",
     "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
   const table = panel.document.getElementById("signals-results").innerHTML;
-  assert.deepEqual([...table.matchAll(/<th scope="col">([^<]+)<\/th>/g)].slice(-10).map(match => match[1]), expectedHeaders);
-  const sample = expectedHeaders.map((label, i) => ({label, value: "+1.2%", detail: "$0.123 · +600 ms", direction: "up"}));
+  assert.deepEqual([...table.matchAll(/<th scope="col">([^<]+)<\/th>/g)].slice(-9).map(match => match[1]), expectedHeaders);
+  assert.doesNotMatch(table, /<th scope="col">Volume<\/th>/);
+  const sample = expectedHeaders.map(label => ({label, value: "+1.2%", detail: "$0.123 · +600 ms", direction: "up"}));
   sample[0] = {label: "Price at detection", value: "$0.121", detail: "last trade −15 ms", direction: ""};
-  sample[1] = {label: "Volume so far", value: "$1.40M", detail: "1.2M <TOKEN>", direction: ""};
+  sample.splice(1, 0, {label: "Volume so far", value: "$1.40M", detail: "1.2M TOKEN", direction: ""});
+  sample[2] = {label: "Retrace from 1 h low", value: "−4.4%", detail: "<detail>", direction: "down"};
   sample[3] = {label: "Low 10 s", value: "−2.3%", detail: "$0.118 · +400 ms", direction: "down"};
   sample[9] = {label: "After 24 h", value: "n/a", detail: "1.5 h of data", direction: ""};
   reports.get(rows[0].id)(sample);
   assert.ok(metrics(0).every(cell => cell.dataset.state === "ready"));
   assert.match(metrics(0)[0].innerHTML, /\$0\.121/);
   assert.match(metrics(0)[0].innerHTML, /last trade −15 ms/);
-  assert.match(metrics(0)[1].innerHTML, /Volume so far/);
-  assert.match(metrics(0)[1].innerHTML, /1\.2M &lt;TOKEN&gt;/);
-  assert.match(metrics(0)[3].innerHTML, /Low 10 s/);
-  assert.match(metrics(0)[3].innerHTML, /data-direction="down">−2\.3%/);
-  assert.match(metrics(0)[3].innerHTML, /\$0\.118 · \+400 ms/);
-  assert.match(metrics(0)[4].innerHTML, /data-direction="up">\+1\.2%/);
-  assert.match(metrics(0)[9].innerHTML, /1\.5 h of data/);
+  assert.match(metrics(0)[1].innerHTML, /Retrace from 1 h low/);
+  assert.match(metrics(0)[1].innerHTML, /−4\.4%/);
+  assert.match(metrics(0)[1].innerHTML, /&lt;detail&gt;/);
+  assert.match(metrics(0)[2].innerHTML, /Low 10 s/);
+  assert.match(metrics(0)[2].innerHTML, /data-direction="down">−2\.3%/);
+  assert.match(metrics(0)[2].innerHTML, /\$0\.118 · \+400 ms/);
+  assert.match(metrics(0)[3].innerHTML, /data-direction="up">\+1\.2%/);
+  assert.match(metrics(0)[8].innerHTML, /1\.5 h of data/);
   reports.get(rows[1].id)(null);
   assert.ok(metrics(1).every(cell => cell.dataset.state === "unavailable"));
   assert.ok(metrics(2).every(cell => cell.dataset.state === "loading"));
@@ -155,7 +158,7 @@ for (const isHosted of [false, true]) {
     assert.ok(mounts.every(mount => !mount.foreground));
     const markup = field("signals-results").innerHTML;
     assert.ok(markup.includes('data-signal-chart="19" aria-controls="signal-chart-19" aria-expanded="false"'));
-    assert.ok(markup.includes('id="signal-chart-19" hidden><td colspan="18">'));
+    assert.ok(markup.includes('id="signal-chart-19" hidden><td colspan="17">'));
 
     const twentieth = chartControl(panel, 19);
     assert.equal(twentieth.detail.hidden, true);

@@ -197,7 +197,7 @@ function historyPage(version) {
 }
 
 const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
-const metricHeaders = ["Price at detection", "Volume", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h", "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
+const metricHeaders = ["Price at detection", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h", "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
 const signalChartPreloadLimit = 20;
 const signalCharts = {session: null, mounted: new Map()};
@@ -259,8 +259,10 @@ function metricPlaceholder(state, index) {
 
 function updateSignalMetrics(detail, metrics, state = "unavailable") {
   const cells = detail.previousElementSibling.querySelectorAll(".signal-metric");
+  // The native chart sends volume as its second metric.
+  const tableMetrics = metrics?.filter((_, index) => index !== 1);
   cells.forEach((cell, index) => {
-    const metric = metrics?.[index];
+    const metric = tableMetrics?.[index];
     if (!metric) {
       if (cell.dataset.state === state || (state === "loading" && cell.dataset.state === "ready") ||
           (state === "deferred" && cell.dataset.state !== "loading")) return;
@@ -269,7 +271,7 @@ function updateSignalMetrics(detail, metrics, state = "unavailable") {
       return;
     }
 
-    // Keep per-chart labels such as "Volume so far" and "Low 10 s" visible in their shared columns.
+    // Keep per-chart labels such as "Low 10 s" visible in their shared columns.
     const label = metric.label !== metricHeaders[index] ? `<small class="signal-metric-label">${esc(metric.label)}</small>` : "";
     const direction = ["up", "down"].includes(metric.direction) ? metric.direction : "";
     const value = `<strong class="signal-metric-value" data-direction="${direction}">${esc(metric.value)}</strong>`;
