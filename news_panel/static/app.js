@@ -328,7 +328,9 @@ function signalRow(row, index) {
     const access = i === 4 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
     const content = i === 0 ? `<div class="signal-summary">${toggle}<div>${signalMessage(row)}</div></div>`
       : `<span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span>`;
-    return `<td><a class="signal-chart-link" href="${href}" ${access}></a>${content}</td>`;
+    const source = i === 1 && row.detected_source === "CryptoListing.ws" && value !== "—"
+      ? '<small class="signal-detection-source">CryptoListing.ws</small>' : "";
+    return `<td><a class="signal-chart-link" href="${href}" ${access}></a>${content}${source}</td>`;
   }).join("") + metrics + `</tr><tr class="signal-chart-row" id="${chartId}" hidden><td colspan="${cells.length + metricHeaders.length}"><div class="signal-chart-mount"></div></td></tr>`;
 }
 

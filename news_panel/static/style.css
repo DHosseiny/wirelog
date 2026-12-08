@@ -176,6 +176,7 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .signals-table td { position: relative; }
 .signals-table td:first-child { overflow-wrap: anywhere; }
 .signals-table td:nth-child(2), .signals-table td:nth-child(3) { white-space: nowrap; font: 13px var(--mono); }
+.signal-detection-source { display: block; color: var(--muted); font: 12px/1.35 var(--sans); }
 .signals-table td:nth-child(6), .signals-table td:nth-child(7) { white-space: pre; font: 13px/1.5 var(--mono); }
 .signals-table td:nth-child(7) { color: var(--muted); }
 .signals-table td:nth-child(5) { font: 600 14px var(--mono); color: var(--green); }

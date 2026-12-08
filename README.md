@@ -8,7 +8,7 @@ Open **Listing Signals**, enter a count (default **20**), select an exchange or 
 
 Wirelog recognizes Bithumb spot listings alongside the Listing Trader bot’s headline rules for Binance spot, futures and Alpha 2.0, Coinbase spot and roadmap, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.
 
-**Detected time** shows when New Listings Feed detected the listing, as reported on the linked coin page, in UTC+03:30. A dash means that time was unavailable. **Message timestamp** shows when the Telegram post was published.
+**Detected time** shows when New Listings Feed detected the listing, in UTC+03:30. Wirelog checks the linked coin page and, for Upbit, the feed’s public listing records. If those sources lack a time, a matching CryptoListing.ws detection appears with its source beneath it. A dash means neither source provided a confirmed match. **Message timestamp** shows when the Telegram post was published.
 
 **Latest trade time** shows the announced trading start for the row’s ticker and market. **Previous trade times** lists the published times it replaced. Both use UTC+03:30. **From** marks the earliest possible opening when the exchange says “on or after.” **Time pending** means the announced start is awaiting a time. A dash means no confirmed time was found. Choose **Load signals** again to check for announcement updates.
 

@@ -11,19 +11,13 @@ from .announcement_currency import (
     DETAIL_HOST, announcement_details, announcement_urls, listing_details, resolve_announcement_url, revised_trade_times,
 )
 from .listing_currency import listing_currency
+from .newlistings_detection import fill_newlistings_detection_times
+from .signal_detection import CHART_EVENTS, fill_chart_detection_times
 from .sources.base import HTTP
 
 
 FEED_URL = "https://t.me/s/NewListingsFeed"
 CHART_INDEX_URL = "https://static.cryptolisting.ws/peaks.json"
-# Event prefixes accepted by the embedded CryptoListing.ws chart.
-CHART_EVENTS = {
-    ("Binance", "Spot"): "binance-spot-listing",
-    ("Binance", "Futures"): "binance-futures-listing",
-    ("Bithumb", "Spot"): "bithumb-spot-listing",
-    ("Upbit", "Spot"): "upbit-spot-listing",
-    ("Robinhood", None): "robinhood-wallet-listing",
-}
 NOTICES = {
     "added to Robinhood assets": ("Robinhood", "Listing", None),
     "live on Binance Alpha 2.0": ("Binance", "Listing", "Alpha"),
@@ -216,4 +210,7 @@ def collect_signals(count, exchange=None):
                 break
             before = older
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return {"rows": list(pool.map(_fill_listing_details, rows))}
+        rows = list(pool.map(_fill_listing_details, rows))
+    fill_newlistings_detection_times(rows)
+    fill_chart_detection_times(rows)
+    return {"rows": rows}

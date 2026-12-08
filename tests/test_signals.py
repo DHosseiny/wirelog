@@ -63,12 +63,16 @@ def chart_index(*listings, day="2026-11-13"):
     return {f"{listing}-{day}": [12.4, 54000, 0] for listing in listings}
 
 
-def mock_feeds(monkeypatch, pages, index=None):
+def mock_feeds(monkeypatch, pages, index=None, chart_events=()):
     calls = SimpleNamespace(chart_index=0, cursors=[])
     if index is None:
         index = chart_index("upbit-spot-listing-one")
 
     def get(self, url, params=None):
+        if url == "https://newlistings.pro/upbit-websocket-listings":
+            return SimpleNamespace(content=b"")
+        if url == "https://cryptolisting.ws/data/recent-announcements.json":
+            return SimpleNamespace(json=lambda: {"events": chart_events})
         if url == "https://static.cryptolisting.ws/peaks.json":
             calls.chart_index += 1
             if isinstance(index, Exception):
@@ -169,6 +173,15 @@ def test_unavailable_coin_page_keeps_signal_without_detection_time(monkeypatch):
     row, = signals.collect_signals(1)["rows"]
     assert row["detected_at"] is None
     assert row["timestamp"] == "2026-11-13T04:46:42Z" and row["currency"] == "KRW"
+
+
+def test_linkless_signal_recovers_detection_before_returning_the_table(monkeypatch):
+    event = {"cex": "upbit", "ticker": "ONE", "type": "spot_listing", "detected_at_us": 1794545202123456}
+    mock_feeds(monkeypatch, {None: page(message(5, "$ONE listed on Upbit spot"))}, chart_events=[event])
+    row, = signals.collect_signals(1)["rows"]
+    assert row["detected_at"] == "2026-11-13T04:46:42.123456Z"
+    assert row["detected_source"] == "CryptoListing.ws"
+    assert row["timestamp"] == "2026-11-13T04:46:42Z"
 
 
 def test_refresh_rereads_exchange_notice_linked_only_from_coin_page(monkeypatch):

@@ -121,6 +121,16 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   assert.equal([...table.matchAll(/<button\b[^>]*\bdata-copy-message\b/g)].length, 2);
 });
 
+test("chart-sourced detection times retain microseconds and show their source beside the copy control", async () => {
+  const rows = [row, {...row, id: 43, detected_source: "CryptoListing.ws"}];
+  const panel = await openPanel(false, new Map(), async () => ({rows}));
+  panel.document.getElementById("signal-count").value = "2";
+  await panel.submit();
+  const table = panel.document.getElementById("signals-results").innerHTML;
+  assert.equal((table.match(/class="signal-detection-source"/g) || []).length, 1);
+  assert.match(table, /2026-12-03 00:45:06\.123456<\/span><small class="signal-detection-source">CryptoListing\.ws<\/small>/);
+});
+
 test("legacy signal snapshots restore the form without displaying unverified rows", async () => {
   const saved = {requested: 7, exchange: "Upbit", rows: [row]};
   const storage = new Map([["wirelog.listingSignals", JSON.stringify(saved)]]);
