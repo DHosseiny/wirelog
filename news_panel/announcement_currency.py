@@ -1,5 +1,6 @@
 import json
 import re
+from datetime import datetime, timedelta
 from functools import lru_cache
 from threading import Lock
 from time import monotonic
@@ -24,6 +25,7 @@ SOCIAL_ACCOUNTS = {
     "Robinhood": {"robinhoodapp"},
 }
 DETAIL_HOST = "newlistings.pro"
+PAPER_NOTICES = "https://www.web3paper.net/api/proxy/exchange-announcements"
 _BITHUMB_LOCK = Lock()
 
 
@@ -55,7 +57,8 @@ def announcement_urls(links, exchange):
 def _download(url):
     # Only requested notice URLs and fixed official endpoints reach this function.
     # Redirect targets are not trusted. Keep large or unavailable pages bounded.
-    with requests.get(url, timeout=(3, 5), allow_redirects=False, stream=True) as response:
+    headers = {"Accept-Language": "ko"} if url.startswith(PAPER_NOTICES) else None
+    with requests.get(url, headers=headers, timeout=(3, 5), allow_redirects=False, stream=True) as response:
         if response.status_code != 200:
             return b""
         body = bytearray()
@@ -104,6 +107,76 @@ def _json(url):
         return json.loads(_download(url))
     except (requests.RequestException, ValueError, RecursionError):
         return None
+
+
+def _upbit_notice_id(parts):
+    if parts.scheme == "https" and parts.netloc.lower() in EXCHANGE_HOSTS["Upbit"] and parts.path.rstrip("/") == "/service_center/notice":
+        notice_id = parse_qs(parts.query).get("id", [""])[0]
+        if re.fullmatch(r"[a-fA-F0-9-]{1,36}", notice_id):
+            return notice_id
+    return None
+
+
+def _upbit_channel_post(notice_id):
+    content = _download(f"https://t.me/s/upbit_news?q={notice_id}")
+    soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
+    for post in soup.select(".tgme_widget_message"):
+        body = post.select_one(".tgme_widget_message_text")
+        published = post.select_one(".tgme_widget_message_date time[datetime]")
+        if not body or not published:
+            continue
+        if not any(_upbit_notice_id(urlsplit(a["href"])) == notice_id for a in body.select("a[href]")):
+            continue
+        for br in body.select("br"):
+            br.replace_with("\n")
+        headline = body.get_text().partition("\n")[0].strip()
+        if headline.startswith("[거래]"):
+            return headline.removeprefix("[거래]").strip(), datetime.fromisoformat(published["datetime"])
+    return None
+
+
+@lru_cache(maxsize=16)
+def _paper_upbit_page(page, minute):
+    # Share the paginated index across rows while allowing new notices to appear.
+    return _json(f"{PAPER_NOTICES}?exchange=UPBIT&page={page}&size=100")
+
+
+def _archived_upbit_currency(notice_id, ticker):
+    post = _upbit_channel_post(notice_id)
+    if not post:
+        return None
+    title, posted_at = post
+    currency = listing_currency(title, ticker)
+    if currency:
+        return currency
+    # PAPER publishes the original market table under Upbit's numeric notice ID.
+    # Match the title and publication time to the official post linked by UUID.
+    margin = timedelta(minutes=2)
+    minute = int(monotonic() // 60)
+    page = 0
+    while True:
+        index = _paper_upbit_page(page, minute)
+        if not isinstance(index, dict) or not index.get("announcements"):
+            return None
+        for item in index["announcements"]:
+            published = datetime.fromisoformat(item["publishedAt"])
+            if published < posted_at - margin:
+                return None  # The index is newest first.
+            if item.get("exchange") != "UPBIT" or item.get("title") != title or abs(published - posted_at) > margin:
+                continue
+            link = item.get("link")
+            if not isinstance(link, str) or type(item.get("id")) is not int:
+                continue
+            source_id = _upbit_notice_id(urlsplit(link))
+            if source_id != notice_id and (not source_id or not source_id.isdecimal() or notice_id.isdecimal()):
+                continue
+            article = _json(f"{PAPER_NOTICES}/{item['id']}")
+            if (isinstance(article, dict) and article.get("link") == link and article.get("title") == title
+                    and isinstance(article.get("content"), str)):
+                return _market_table_currency(BeautifulSoup(article["content"], "lxml"), ticker)
+        if index.get("last") or page + 1 >= index.get("totalPages", 0):
+            return None
+        page += 1
 
 
 @lru_cache(maxsize=1)
@@ -167,19 +240,17 @@ def _html_currency(content, ticker, exchange, host):
             or _text_currency(soup, ('meta[property="og:description"]', "article", "main"), ticker))
 
 
-def _publisher_currency(parts, ticker):
-    if parts.hostname in EXCHANGE_HOSTS["Upbit"] and parts.path.rstrip("/") == "/service_center/notice":
-        notice_id = parse_qs(parts.query).get("id", [""])[0]
-        if re.fullmatch(r"[a-fA-F0-9-]{1,36}", notice_id):
-            data = _json(f"https://api-manager.upbit.com/api/v1/announcements/{notice_id}")
-            if isinstance(data, dict) and isinstance(data.get("data"), dict):
-                notice = data["data"]
-                body = notice.get("body")
-                if isinstance(body, str):
-                    currency = _market_table_currency(BeautifulSoup(body, "lxml"), ticker)
-                    if currency:
-                        return currency
-                return listing_currency(notice.get("title") or "", ticker)
+def _publisher_currency(parts, ticker, upbit_notice_id):
+    if upbit_notice_id:
+        data = _json(f"https://api-manager.upbit.com/api/v1/announcements/{upbit_notice_id}")
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            notice = data["data"]
+            body = notice.get("body")
+            if isinstance(body, str):
+                currency = _market_table_currency(BeautifulSoup(body, "lxml"), ticker)
+                if currency:
+                    return currency
+            return listing_currency(notice.get("title") or "", ticker)
     if parts.hostname == "feed.bithumb.com" and re.fullmatch(r"/notice/[0-9]+", parts.path):
         return _bithumb_currency(parts.path, ticker)
     if parts.hostname in EXCHANGE_HOSTS["Binance"] and "/support/announcement/" in parts.path:
@@ -214,13 +285,20 @@ def announcement_currency(url, ticker, exchange):
     if not _supported(url, exchange):
         return None
     parts = urlsplit(url)
+    upbit_notice_id = _upbit_notice_id(parts)
     try:
-        currency = _publisher_currency(parts, ticker)
+        currency = _publisher_currency(parts, ticker, upbit_notice_id)
     except (requests.RequestException, ValueError, TypeError, RecursionError, ParserRejectedMarkup):
         currency = None
     if currency:
         return currency
     try:
-        return _html_currency(_download(url), ticker, exchange, parts.hostname)
+        currency = _html_currency(_download(url), ticker, exchange, parts.hostname)
     except (requests.RequestException, ValueError, ParserRejectedMarkup):
-        return None
+        currency = None
+    if not currency and upbit_notice_id:
+        try:
+            return _archived_upbit_currency(upbit_notice_id, ticker)
+        except (requests.RequestException, KeyError, TypeError, ValueError, ParserRejectedMarkup):
+            return None
+    return currency

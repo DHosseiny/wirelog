@@ -41,6 +41,8 @@ def test_shared_upbit_notice_reads_each_assets_market_from_html(monkeypatch):
     def download(source):
         if source == url:
             return html.encode()
+        if source == f"https://t.me/s/upbit_news?q={notice_id}":
+            return b""
         assert source == f"https://api-manager.upbit.com/api/v1/announcements/{notice_id}"
         raise requests.Timeout()
 
