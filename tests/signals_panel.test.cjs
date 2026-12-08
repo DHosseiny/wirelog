@@ -434,7 +434,7 @@ for (const isHosted of [false, true]) {
     const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));
     assert.match(table, /<th scope="col">Currency<\/th>/);
     assert.match(table, /<th scope="col">Detected time<\/th><th scope="col">Message timestamp<\/th>/);
-    assert.match(table, /Latest trade time \(UTC\+03:30\).*Previous trade times \(UTC\+03:30\)/);
+    assert.ok(table.includes('<th scope="col">Latest trade time</th><th scope="col">Previous trade times</th>'));
     assert.equal(links.length, 10);
     assert.ok(links.every(Boolean), "Every cell has a separate chart link for its empty space");
     assert.equal(new Set(links.map(link => link[1])).size, 1);

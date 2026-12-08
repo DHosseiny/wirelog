@@ -197,7 +197,7 @@ function historyPage(version) {
 }
 
 const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Exchange name", "Ticker",
-  `Latest trade time (${displayZone})`, `Previous trade times (${displayZone})`, "Listing/Delisting", "Market", "Currency"];
+  "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h", "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
 const signalChartBatchSize = 20;
