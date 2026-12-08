@@ -239,6 +239,56 @@ test("chart metrics show native labels, values, direction and supporting text on
   checkMedians("—", "0 peak times", "—", "0 peak times");
 });
 
+test("exchange changes immediately reuse measured rows while fresh lookups discard stale measurements", async () => {
+  const rows = Array.from({length: 24}, (_, i) => ({...row, id: i + 1, ticker: `C${i}`,
+    exchange: [1, 2].includes(i) ? "Binance" : "Upbit"}));
+  let result = rows;
+  const reports = new Map();
+  const panel = await openPanel(false, new Map(), async () => ({rows: result}), (_, data, signal, foreground, report) => {
+    reports.set(data.id, report);
+  });
+  const field = id => panel.document.getElementById(id);
+  const summaries = () => ["signal-peak-median", "signal-peak-count", "signal-peak-1m-median", "signal-peak-1m-count"]
+    .map(id => field(id).textContent);
+  function peaks(tenSeconds, oneMinute) {
+    const tiles = Array.from({length: 10}, () => ({label: "Price", value: "$1", detail: "", direction: ""}));
+    tiles[3] = {...tiles[3], label: "Peak 10 s", peakTimeMs: tenSeconds};
+    tiles[4] = {...tiles[4], label: "Peak 1 min", peakTimeMs: oneMinute};
+    return tiles;
+  }
+  field("signal-count").value = String(rows.length);
+  await panel.submit();
+  reports.get(rows[0].id)(peaks(100, 300));
+  reports.get(rows[1].id)(peaks(700, 900));
+  const lateBinanceReport = reports.get(rows[2].id);
+  const scroller = field("signals-results").querySelector(".signal-scroll");
+  scroller.showThrough(17);
+  await flush();
+  reports.get(rows[23].id)(peaks(200, 500));
+  scroller.showThrough(1);
+  const all = ["400 ms", "6 peak times", "500 ms", "3 peak times"];
+  assert.deepEqual(summaries(), all);
+
+  panel.change("signal-exchange", "Upbit");
+  const upbit = ["250 ms", "4 peak times", "400 ms", "2 peak times"];
+  assert.deepEqual(summaries(), upbit);
+  assert.ok(!panel.preloads.at(-1).rows.some(item => item.id === rows[23].id), "later measured row contributes outside the first batch");
+  lateBinanceReport(peaks(50, 60));
+  assert.deepEqual(summaries(), upbit);
+  panel.change("signal-exchange", "");
+  assert.deepEqual(summaries(), all);
+
+  await chartControl(panel, 0).click();
+  reports.get(rows[0].id)(peaks(100, 300));
+  await panel.submit();
+  assert.deepEqual(summaries(), ["200 ms", "2 peak times", "300 ms", "1 peak time"], "identical lookup retains the expanded chart's snapshot");
+  result = rows.slice(0, 3);
+  await panel.submit();
+  assert.deepEqual(summaries(), ["—", "0 peak times", "—", "0 peak times"], "new result starts fresh even when it contains a previously measured row");
+  reports.get(rows[0].id)(peaks(20, 40));
+  assert.deepEqual(summaries(), ["30 ms", "2 peak times", "40 ms", "1 peak time"]);
+});
+
 test("scrolling near each batch end preloads the next 20 rows, including after a jump", async () => {
   const rows = Array.from({length: 84}, (_, i) => ({...row, id: i + 1, exchange: i % 2 ? "Binance" : "Upbit"}));
   const mounts = [];

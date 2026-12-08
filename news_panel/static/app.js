@@ -201,7 +201,7 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h", "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
 const signalChartBatchSize = 20;
-const signalCharts = {session: null, preloaded: 0, mounted: new Map()};
+const signalCharts = {session: null, preloaded: 0, mounted: new Map(), metricsById: new Map()};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
 const signalCacheVersion = 2;
@@ -280,15 +280,20 @@ function updatePeakMedian(idPrefix, selector) {
   byId(`${idPrefix}-count`).textContent = `${number(times.length)} peak ${times.length === 1 ? "time" : "times"}`;
 }
 
-function updateSignalMetrics(detail, metrics, state = "unavailable") {
+function updatePeakMedians() {
+  updatePeakMedian("signal-peak", "[data-peak-time-ms]");
+  updatePeakMedian("signal-peak-1m", "[data-one-minute-peak][data-peak-time-ms]");
+}
+
+function updateSignalMetrics(detail, metrics, state = "unavailable", reset = false) {
   const cells = detail.previousElementSibling.querySelectorAll(".signal-metric");
   // The native chart sends volume as its second metric.
   const tableMetrics = metrics?.filter((_, index) => index !== 1);
   cells.forEach((cell, index) => {
     const metric = tableMetrics?.[index];
     if (!metric) {
-      if (cell.dataset.state === state || (state === "loading" && cell.dataset.state === "ready") ||
-          (state === "deferred" && cell.dataset.state !== "loading")) return;
+      if (!reset && (cell.dataset.state === state || (state === "loading" && cell.dataset.state === "ready") ||
+          (state === "deferred" && cell.dataset.state !== "loading"))) return;
       cell.dataset.state = state;
       delete cell.dataset.peakTimeMs;
       cell.innerHTML = metricPlaceholder(state, index);
@@ -305,10 +310,6 @@ function updateSignalMetrics(detail, metrics, state = "unavailable") {
     else delete cell.dataset.peakTimeMs;
     cell.innerHTML = `<span class="signal-copy signal-metric-data" role="button" tabindex="0" title="Copy text">${[label, value, sub].filter(Boolean).join("\n")}</span>`;
   });
-  if (metrics || state === "unavailable") {
-    updatePeakMedian("signal-peak", "[data-peak-time-ms]");
-    updatePeakMedian("signal-peak-1m", "[data-one-minute-peak][data-peak-time-ms]");
-  }
 }
 
 function signalRow(row, index) {
@@ -364,7 +365,21 @@ function updateSignalResults(refresh = false) {
     const reopen = closeSignalCharts(sameRows);
     if (!sameRows) byId("signals-results").innerHTML = signalTable(visible);
     signals.visibleRows = visible;
-    if (visible.length) preloadSignalCharts(visible, previousCount);
+    if (visible.length) {
+      visible.forEach((row, index) => {
+        const detail = byId(`signal-chart-${index}`);
+        // An expanded chart kept across a refresh still displays its own measurements.
+        const retained = signalCharts.mounted.get(detail);
+        if (retained?.metrics) signalCharts.metricsById.set(row.id, retained.metrics);
+        const metrics = signalCharts.metricsById.get(row.id);
+        if (metrics || sameRows) {
+          const state = retained || index < previousCount ? "loading" : "deferred";
+          updateSignalMetrics(detail, metrics, state, true);
+        }
+      });
+      updatePeakMedians();
+      preloadSignalCharts(visible, previousCount);
+    }
     for (const {index, detail} of reopen) mountSignalChart(index, detail);
   }
   updateSignalStatus(visible.length);
@@ -450,12 +465,17 @@ async function mountSignalChart(index, detail) {
   updateSignalMetrics(detail, null, "loading");
   try {
     await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden, metrics => {
-      if (!controller.signal.aborted) updateSignalMetrics(detail, metrics);
+      if (controller.signal.aborted) return;
+      mount.metrics = metrics;
+      if (metrics) signalCharts.metricsById.set(row.id, metrics);
+      else signalCharts.metricsById.delete(row.id);
+      updateSignalMetrics(detail, metrics);
+      updatePeakMedians();
     });
     mount.ready = true;
   } catch (error) {
     if (!controller.signal.aborted) {
-      updateSignalMetrics(detail, null);
+      if (!signalCharts.metricsById.has(row.id)) updateSignalMetrics(detail, null);
       failure(container, error);
       container.dataset.chartRetry = "true";
     }
@@ -536,6 +556,7 @@ async function loadSignals() {
     const exchange = signals.exchange;
     if (exchange) params.set("exchange", exchange);
     const {rows} = await request(`/api/signals?${params}`);
+    signalCharts.metricsById.clear();
     signals.result = {requested: count, rows, loadedExchange: exchange};
     cacheSignals();
   } catch (error) {
