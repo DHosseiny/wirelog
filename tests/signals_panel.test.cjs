@@ -17,6 +17,24 @@ const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timest
 
 async function openPanel(isHosted, storage, request, mountChart = () => {}) {
   const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [];
+  let scroller;
+  const rowHeight = 40;
+  class ResizeObserver {
+    constructor(notify) { this.notify = notify; this.controller = new AbortController(); }
+    observe(target) { target.addEventListener("resize", this.notify, {signal: this.controller.signal}); }
+    disconnect() { this.controller.abort(); }
+  }
+  function makeScroller() {
+    return Object.assign(new EventTarget(), {
+      scrollTop: 0, clientTop: 1, clientHeight: 8 * rowHeight, firstElementChild: new EventTarget(),
+      getBoundingClientRect() { return {top: 100}; },
+      rowTop(index) { return this.getBoundingClientRect().top + this.clientTop + (index + 1) * rowHeight - this.scrollTop; },
+      showThrough(rowNumber) {
+        this.scrollTop = Math.max(0, rowNumber * rowHeight - this.clientHeight + 1);
+        this.dispatchEvent(new Event("scroll"));
+      },
+    });
+  }
   const location = {hash: "#signals"};
   const document = {
     querySelector: () => main, querySelectorAll: () => [],
@@ -28,8 +46,12 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
           const container = {dataset: {}, replaceChildren() {}};
           const index = Number(id.slice("signal-chart-".length));
           const metrics = Array.from({length: 9}, () => ({dataset: {state: index < 20 ? "loading" : "deferred"}}));
-          Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {querySelectorAll: () => metrics}});
+          const table = scroller;
+          Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {
+            querySelectorAll: () => metrics, getBoundingClientRect: () => ({top: table.rowTop(index)}),
+          }});
         } else if (id === "signals-results") {
+          element.querySelector = selector => selector === ".signal-scroll" ? scroller : null;
           element.querySelectorAll = selector => {
             assert.equal(selector, "[data-peak-time-ms]");
             return [...fields.values()].filter(el => el.id.startsWith("signal-chart-"))
@@ -41,6 +63,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
             get() { return this.markup; },
             set(value) {
               this.markup = value;
+              scroller = makeScroller();
               for (const key of fields.keys()) if (key.startsWith("signal-chart-")) fields.delete(key);
               for (const [, name, text] of value.matchAll(/id="(signal-peak-median|signal-peak-count)">([^<]+)</g)) {
                 document.getElementById(name).textContent = text;
@@ -54,10 +77,10 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
     },
     body: {classList: {toggle() {}}},
   };
-  const window = {addEventListener() {}, getSelection: () => ({isCollapsed: true})};
+  const window = {ResizeObserver, addEventListener() {}, getSelection: () => ({isCollapsed: true})};
   window.wirelogSignalChart = {mount: mountChart, preload: (rows, signal) => preloads.push({rows, signal})};
   if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request};
-  const context = vm.createContext({document, window, location, URL, URLSearchParams, AbortController, clearTimeout, setTimeout: () => 0,
+  const context = vm.createContext({document, window, location, URL, URLSearchParams, AbortController, ResizeObserver, clearTimeout, setTimeout: () => 0,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
     sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val)},
     fetch: async path => Response.json(path === "/api/config" ? config :
@@ -168,10 +191,10 @@ test("chart metrics show native labels, values, direction and supporting text on
   reports.get(rows[2].id)(peakTimes(100, 800, 4000, 4000));
   checkMedian("800 ms", "5 peak times");
   const later = chartControl(panel, 20);
-  await later.click();
+  panel.document.getElementById("signals-results").querySelector(".signal-scroll").showThrough(17);
+  assert.equal(later.detail.hidden, true, "scrolling loads the chart metrics in a collapsed row");
   assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
   reports.get(rows[20].id)(peakTimes(10000));
-  await later.click();
   assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"));
   checkMedian("2.4 s", "6 peak times");
 
@@ -184,8 +207,55 @@ test("chart metrics show native labels, values, direction and supporting text on
   checkMedian("—", "0 peak times");
 });
 
+test("scrolling near each batch end preloads the next 20 rows, including after a jump", async () => {
+  const rows = Array.from({length: 84}, (_, i) => ({...row, id: i + 1, exchange: i % 2 ? "Binance" : "Upbit"}));
+  const mounts = [];
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (container, data, signal) => {
+    mounts.push({id: data.id, signal});
+  });
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = String(rows.length);
+  await panel.submit();
+  const scroll = field("signals-results").querySelector(".signal-scroll");
+  const sizes = () => panel.preloads.map(batch => batch.rows.length);
+  scroll.showThrough(16);
+  assert.deepEqual(sizes(), [20]);
+  scroll.clientHeight += 40;
+  scroll.firstElementChild.dispatchEvent(new Event("resize"));
+  assert.deepEqual(sizes(), [20, 20], "layout changes also recheck the viewport threshold");
+  scroll.showThrough(17);
+  scroll.showThrough(36);
+  assert.deepEqual(sizes(), [20, 20]);
+  const prepared = chartControl(panel, 36);
+  assert.equal(prepared.detail.hidden, true);
+  await prepared.click();
+  await prepared.click();
+  assert.equal(mounts.length, 40);
+  assert.equal(mounts[36].signal.aborted, false, "scroll-prepared rows retain their frame on collapse");
+  scroll.showThrough(37);
+  assert.deepEqual(sizes(), [20, 20, 20]);
+  scroll.showThrough(81);
+  scroll.showThrough(84);
+  assert.deepEqual(sizes(), [20, 20, 20, 20, 4]);
+  assert.deepEqual(mounts.map(mount => mount.id), rows.map(item => item.id));
+  const session = panel.preloads[0].signal;
+  assert.ok(panel.preloads.every(batch => batch.signal === session));
+
+  panel.change("signal-exchange", "Upbit");
+  assert.equal(session.aborted, true);
+  assert.deepEqual(Array.from(panel.preloads[5].rows, item => item.id), rows.filter(item => item.exchange === "Upbit").slice(0, 20).map(item => item.id));
+  scroll.showThrough(37);
+  assert.equal(panel.preloads.length, 6);
+  const filtered = field("signals-results").querySelector(".signal-scroll");
+  panel.location.hash = "#google";
+  await panel.navigate();
+  assert.equal(panel.preloads[5].signal.aborted, true);
+  filtered.showThrough(37);
+  assert.equal(panel.preloads.length, 6);
+});
+
 for (const isHosted of [false, true]) {
-  test(`${isHosted ? "hosted" : "local"} preloads only the first 20 displayed rows and expands later rows on demand`, async () => {
+  test(`${isHosted ? "hosted" : "local"} initially preloads 20 displayed rows and expands later rows on demand`, async () => {
     const rows = Array.from({length: 24}, (_, i) => ({...row, id: 100 - i, exchange: i === 0 ? "Coinbase" : "Upbit"}));
     const mounts = [];
     const panel = await openPanel(isHosted, new Map(), async () => ({rows}), (container, data, signal, foreground) => {

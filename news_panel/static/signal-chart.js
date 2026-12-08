@@ -104,10 +104,11 @@ function signalChartSlug(row) {
   }
 
   function preload(rows, signal) {
-    const session = current = chartSession(signal);
+    if (signal.aborted) return;
+    if (current?.signal !== signal) current = chartSession(signal);
     const slugs = new Set(rows.map(signalChartSlug).filter(Boolean));
-    if (!slugs.size || signal.aborted) return;
-    return Promise.allSettled([template(), ...Array.from(slugs, slug => session.data(slug))]);
+    if (!slugs.size) return;
+    return Promise.allSettled([template(), ...Array.from(slugs, slug => current.data(slug))]);
   }
 
   async function mount(container, row, signal, foreground = true, onMetrics) {

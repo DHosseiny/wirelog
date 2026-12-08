@@ -100,17 +100,20 @@ test("mounts the matching chart in an isolated frame under a hosted project path
   assert.equal(frame.height, "450");
 });
 
-test("bounds background requests, prioritizes a clicked row and shares its in-flight request", async () => {
+test("overlapping preload batches share the queue, prioritize clicked rows and reuse completed requests", async () => {
   const rows = ["A", "B", "C", "D", "E", "F"].map(ticker => ({...row, ticker}));
   const slugs = rows.map(chartSlug);
   const pending = new Map(), started = [];
-  const {api, controller, container} = renderer(path => {
+  const {api, controller, container, calls} = renderer(path => {
     if (path === "/peaks.json") return Response.json(Object.fromEntries(slugs.map(slug => [slug, [1]])));
     const slug = path.slice("/charts/".length, -".json".length);
     started.push(slug);
     return new Promise(resolve => pending.set(slug, () => resolve(Response.json({slug}))));
   });
-  const warm = api.preload(rows, controller.signal);
+  const firstBatch = api.preload(rows.slice(0, 4), controller.signal);
+  await nextTurn();
+  assert.deepEqual(started, slugs.slice(0, 3));
+  const secondBatch = api.preload(rows.slice(1), controller.signal);
   await nextTurn();
   assert.deepEqual(started, slugs.slice(0, 3));
   const mounted = api.mount(container, rows[5], controller.signal);
@@ -125,7 +128,12 @@ test("bounds background requests, prioritizes a clicked row and shares its in-fl
     pending.get(slug)();
     await nextTurn();
   }
-  await warm;
+  await Promise.all([firstBatch, secondBatch]);
+  await api.preload(rows, controller.signal);
+  await api.mount(container, rows[1], controller.signal);
+  assert.equal(calls.filter(path => path === "/peaks.json").length, 1);
+  assert.equal(calls.filter(path => path.endsWith("signal-chart.html.txt")).length, 1);
+  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, rows.length);
   assert.deepEqual(started.sort(), slugs.sort());
 });
 

@@ -200,8 +200,8 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   `Latest trade time (${displayZone})`, `Previous trade times (${displayZone})`, "Listing/Delisting", "Market", "Currency"];
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h", "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
-const signalChartPreloadLimit = 20;
-const signalCharts = {session: null, mounted: new Map()};
+const signalChartBatchSize = 20;
+const signalCharts = {session: null, preloaded: 0, mounted: new Map()};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
 const signalCacheVersion = 2;
@@ -254,8 +254,8 @@ function signalTime(value) {
 }
 
 function metricPlaceholder(state, index) {
-  const label = {loading: "Loading chart metrics", deferred: "Expand the row to load chart metrics", unavailable: "Chart metric unavailable"}[state];
-  const text = state === "loading" ? "…" : state === "deferred" && index === 0 ? "Expand to load" : "—";
+  const label = {loading: "Loading chart metrics", deferred: "Chart metrics load as you scroll or expand the row", unavailable: "Chart metric unavailable"}[state];
+  const text = state === "loading" ? "…" : state === "deferred" && index === 0 ? "Scroll to load" : "—";
   return `<span class="signal-metric-state" title="${label}" aria-label="${label}">${text}</span>`;
 }
 
@@ -319,7 +319,7 @@ function signalRow(row, index) {
   const cells = [row.text, signalTime(row.detected_at), at.replace("T", " "), row.exchange, row.ticker,
     latest, previous, row.action, row.market || "—", row.currency || "—"];
   const chartId = `signal-chart-${index}`;
-  const metricState = index < signalChartPreloadLimit ? "loading" : "deferred";
+  const metricState = index < signalChartBatchSize ? "loading" : "deferred";
   const metrics = metricHeaders.map((_, i) => `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}">${metricPlaceholder(metricState, i)}</span></td>`).join("");
   const toggle = `<button class="signal-action signal-toggle" type="button" data-signal-chart="${index}" aria-controls="${chartId}" aria-expanded="false"
     aria-label="CryptoListing.ws chart for ${esc(row.ticker)}" title="Show or hide CryptoListing.ws chart">
@@ -348,26 +348,52 @@ function updateSignalResults(refresh = false) {
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
   if (!sameRows || refresh) {
     // Keep an expanded chart's range when a fresh lookup returns the same rows.
+    const previousCount = sameRows ? signalCharts.preloaded : 0;
     const reopen = closeSignalCharts(sameRows);
     if (!sameRows) byId("signals-results").innerHTML = signalTable(visible);
     signals.visibleRows = visible;
-    if (visible.length) preloadSignalCharts(visible);
+    if (visible.length) preloadSignalCharts(visible, previousCount);
     for (const {index, detail} of reopen) mountSignalChart(index, detail);
   }
   updateSignalStatus(visible.length);
 }
 
-function preloadSignalCharts(rows) {
+function preloadSignalCharts(rows, previousCount) {
   signalCharts.session = new AbortController();
-  const firstRows = rows.slice(0, signalChartPreloadLimit);
-  window.wirelogSignalChart.preload(firstRows, signalCharts.session.signal);
-  for (let index = 0; index < firstRows.length; index++) mountSignalChart(index, byId(`signal-chart-${index}`));
+  const {signal} = signalCharts.session;
+  function nextBatch() {
+    const start = signalCharts.preloaded;
+    const end = Math.min(start + signalChartBatchSize, rows.length);
+    signalCharts.preloaded = end;
+    window.wirelogSignalChart.preload(rows.slice(start, end), signal);
+    for (let index = start; index < end; index++) mountSignalChart(index, byId(`signal-chart-${index}`));
+  }
+  do { nextBatch(); } while (signalCharts.preloaded < previousCount);
+  if (signalCharts.preloaded === rows.length) return;
+
+  const scroller = byId("signals-results").querySelector(".signal-scroll");
+  function preloadVisibleBatches() {
+    if (signal.aborted || signalCharts.preloaded === rows.length) return;
+    const bottom = scroller.getBoundingClientRect().top + scroller.clientTop + scroller.clientHeight;
+    while (signalCharts.preloaded < rows.length) {
+      // Row 17 has index 16. A scrollbar jump can pass several batch boundaries at once.
+      const trigger = byId(`signal-chart-${signalCharts.preloaded - 4}`).previousElementSibling;
+      if (trigger.getBoundingClientRect().top >= bottom) break;
+      nextBatch();
+    }
+  }
+  scroller.addEventListener("scroll", preloadVisibleBatches, {passive: true, signal});
+  const resize = new ResizeObserver(preloadVisibleBatches);
+  resize.observe(scroller.firstElementChild);
+  signal.addEventListener("abort", () => resize.disconnect(), {once: true});
+  preloadVisibleBatches();
 }
 
 function closeSignalCharts(keepExpanded = false) {
   const reopen = [];
   signalCharts.session?.abort();
   signalCharts.session = null;
+  signalCharts.preloaded = 0;
   for (const [detail, mount] of signalCharts.mounted) {
     if (keepExpanded && !detail.hidden) {
       if (mount.ready && !detail.querySelector(".signal-chart-mount").dataset.chartRetry) continue;
@@ -417,7 +443,7 @@ async function toggleSignalChart(button) {
   if (expanding) {
     if (detail.querySelector(".signal-chart-mount").dataset.chartRetry === "true") removeSignalChart(detail);
     await mountSignalChart(index, detail);
-  } else if (index >= signalChartPreloadLimit) {
+  } else if (index >= signalCharts.preloaded) {
     removeSignalChart(detail);
     updateSignalMetrics(detail, null, "deferred");
   }
