@@ -363,26 +363,42 @@ function updateSignalResults(refresh = false) {
 function preloadSignalCharts(rows, previousCount) {
   signalCharts.session = new AbortController();
   const {signal} = signalCharts.session;
-  function nextBatch() {
-    const start = signalCharts.preloaded;
-    const end = Math.min(start + signalChartBatchSize, rows.length);
-    signalCharts.preloaded = end;
-    window.wirelogSignalChart.preload(rows.slice(start, end), signal);
-    for (let index = start; index < end; index++) mountSignalChart(index, byId(`signal-chart-${index}`));
+  let requested = Math.min(rows.length, Math.max(signalChartBatchSize, previousCount));
+  let loading = false;
+
+  async function loadRequestedBatches() {
+    if (loading) return;
+    loading = true;
+    try {
+      while (!signal.aborted && signalCharts.preloaded < requested) {
+        const start = signalCharts.preloaded;
+        const batch = rows.slice(start, start + signalChartBatchSize);
+        signalCharts.preloaded += batch.length;
+        const data = window.wirelogSignalChart.preload(batch, signal);
+        const mounts = batch.map((_, offset) => {
+          const index = start + offset;
+          return mountSignalChart(index, byId(`signal-chart-${index}`));
+        });
+        await Promise.allSettled([data, ...mounts]);
+      }
+    } finally {
+      loading = false;
+    }
   }
-  do { nextBatch(); } while (signalCharts.preloaded < previousCount);
-  if (signalCharts.preloaded === rows.length) return;
+  loadRequestedBatches();
+  if (requested === rows.length) return;
 
   const scroller = byId("signals-results").querySelector(".signal-scroll");
   function preloadVisibleBatches() {
-    if (signal.aborted || signalCharts.preloaded === rows.length) return;
+    if (signal.aborted || requested === rows.length) return;
     const bottom = scroller.getBoundingClientRect().top + scroller.clientTop + scroller.clientHeight;
-    while (signalCharts.preloaded < rows.length) {
-      // Row 17 has index 16. A scrollbar jump can pass several batch boundaries at once.
-      const trigger = byId(`signal-chart-${signalCharts.preloaded - 4}`).previousElementSibling;
+    // Keep the furthest threshold crossed while the active batch is loading.
+    while (requested < rows.length) {
+      const trigger = byId(`signal-chart-${requested - 4}`).previousElementSibling;
       if (trigger.getBoundingClientRect().top >= bottom) break;
-      nextBatch();
+      requested = Math.min(requested + signalChartBatchSize, rows.length);
     }
+    if (signalCharts.preloaded < requested) loadRequestedBatches();
   }
   scroller.addEventListener("scroll", preloadVisibleBatches, {passive: true, signal});
   const resize = new ResizeObserver(preloadVisibleBatches);

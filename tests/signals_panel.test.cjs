@@ -15,7 +15,14 @@ const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timest
   announcement_url: "https://upbit.com/service_center/notice?id=1234",
   newlistings_url: "https://newlistings.pro/listings/upbit/one-F7Qr29"};
 
-async function openPanel(isHosted, storage, request, mountChart = () => {}) {
+const flush = () => new Promise(resolve => setImmediate(resolve));
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return {promise, resolve, reject};
+}
+
+async function openPanel(isHosted, storage, request, mountChart = () => {}, preloadChart = () => {}) {
   const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [];
   let scroller;
   const rowHeight = 40;
@@ -78,7 +85,10 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
     body: {classList: {toggle() {}}},
   };
   const window = {ResizeObserver, addEventListener() {}, getSelection: () => ({isCollapsed: true})};
-  window.wirelogSignalChart = {mount: mountChart, preload: (rows, signal) => preloads.push({rows, signal})};
+  window.wirelogSignalChart = {mount: mountChart, preload(rows, signal) {
+    preloads.push({rows, signal});
+    return preloadChart(rows, signal);
+  }};
   if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request};
   const context = vm.createContext({document, window, location, URL, URLSearchParams, AbortController, ResizeObserver, clearTimeout, setTimeout: () => 0,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
@@ -87,7 +97,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}) {
       path === "/static/odaily-filters.json" ? null : await request(path)),
   });
   vm.runInContext(script, context);
-  await new Promise(resolve => setImmediate(resolve));
+  await flush();
   return {main, document, location, copied, preloads, navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
@@ -202,6 +212,7 @@ test("chart metrics show native labels, values, direction and supporting text on
   checkMedian("800 ms", "5 peak times");
   const later = chartControl(panel, 20);
   panel.document.getElementById("signals-results").querySelector(".signal-scroll").showThrough(17);
+  await flush();
   assert.equal(later.detail.hidden, true, "scrolling loads the chart metrics in a collapsed row");
   assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
   reports.get(rows[20].id)(peakTimes(10000));
@@ -232,6 +243,7 @@ test("scrolling near each batch end preloads the next 20 rows, including after a
   assert.deepEqual(sizes(), [20]);
   scroll.clientHeight += 40;
   scroll.firstElementChild.dispatchEvent(new Event("resize"));
+  await flush();
   assert.deepEqual(sizes(), [20, 20], "layout changes also recheck the viewport threshold");
   scroll.showThrough(17);
   scroll.showThrough(36);
@@ -243,9 +255,11 @@ test("scrolling near each batch end preloads the next 20 rows, including after a
   assert.equal(mounts.length, 40);
   assert.equal(mounts[36].signal.aborted, false, "scroll-prepared rows retain their frame on collapse");
   scroll.showThrough(37);
+  await flush();
   assert.deepEqual(sizes(), [20, 20, 20]);
   scroll.showThrough(81);
   scroll.showThrough(84);
+  await flush();
   assert.deepEqual(sizes(), [20, 20, 20, 20, 4]);
   assert.deepEqual(mounts.map(mount => mount.id), rows.map(item => item.id));
   const session = panel.preloads[0].signal;
@@ -262,6 +276,73 @@ test("scrolling near each batch end preloads the next 20 rows, including after a
   assert.equal(panel.preloads[5].signal.aborted, true);
   filtered.showThrough(37);
   assert.equal(panel.preloads.length, 6);
+});
+
+test("scroll demand queues behind both transport and mounting, even after scrolling back", async () => {
+  const rows = Array.from({length: 65}, (_, i) => ({...row, id: i + 1}));
+  const mountIds = [], transports = [], firstMount = deferred();
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (container, data) => {
+    mountIds.push(data.id);
+    if (data.id === rows[0].id) return firstMount.promise;
+  }, () => {
+    const transport = deferred();
+    transports.push(transport);
+    return transport.promise;
+  });
+  panel.document.getElementById("signal-count").value = String(rows.length);
+  await panel.submit();
+  const scroll = panel.document.getElementById("signals-results").querySelector(".signal-scroll");
+  const started = () => panel.preloads.map(batch => batch.rows.length);
+  for (const visible of [17, 37, 17, 57, 8]) {
+    scroll.showThrough(visible);
+    scroll.firstElementChild.dispatchEvent(new Event("resize"));
+  }
+  await flush();
+  assert.deepEqual(started(), [20]);
+  transports[0].resolve();
+  await flush();
+  assert.deepEqual(started(), [20], "one unfinished mount keeps its batch active");
+  firstMount.resolve();
+  await flush();
+  assert.deepEqual(started(), [20, 20]);
+  transports[1].reject(Error("Temporary failure"));
+  await flush();
+  assert.deepEqual(started(), [20, 20, 20], "a failed batch releases the next requested one");
+  transports[2].resolve();
+  await flush();
+  assert.deepEqual(started(), [20, 20, 20, 5]);
+  transports[3].resolve();
+  await flush();
+  const ids = rows.map(item => item.id);
+  assert.deepEqual(mountIds, ids);
+  assert.deepEqual(panel.preloads.flatMap(batch => Array.from(batch.rows, item => item.id)), ids);
+});
+
+test("settling an obsolete batch cannot release queued work after a filter change or navigation", async () => {
+  const rows = Array.from({length: 85}, (_, i) => ({...row, id: i + 1, exchange: i % 2 ? "Binance" : "Upbit"}));
+  const transports = [];
+  const panel = await openPanel(false, new Map(), async () => ({rows}), undefined, () => {
+    const transport = deferred();
+    transports.push(transport);
+    return transport.promise;
+  });
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = String(rows.length);
+  await panel.submit();
+  field("signals-results").querySelector(".signal-scroll").showThrough(57);
+  panel.change("signal-exchange", "Upbit");
+  field("signals-results").querySelector(".signal-scroll").showThrough(37);
+  assert.equal(panel.preloads.length, 2);
+  assert.equal(panel.preloads[0].signal.aborted, true);
+  transports[0].resolve();
+  await flush();
+  assert.equal(panel.preloads.length, 2, "the current session still has an active batch");
+  panel.location.hash = "#google";
+  await panel.navigate();
+  assert.equal(panel.preloads[1].signal.aborted, true);
+  transports[1].resolve();
+  await flush();
+  assert.equal(panel.preloads.length, 2);
 });
 
 for (const isHosted of [false, true]) {
