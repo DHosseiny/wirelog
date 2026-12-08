@@ -196,7 +196,7 @@ function historyPage(version) {
   loadHistory(version);
 }
 
-const signalHeaders = ["Message text", `Detected time (${displayZone})`, `Message timestamp (${displayZone})`, "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
+const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Exchange name", "Ticker", "Listing/Delisting", "Market", "Currency"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
 const openSignalCharts = new Map();
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.

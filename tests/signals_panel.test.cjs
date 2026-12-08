@@ -212,7 +212,7 @@ for (const isHosted of [false, true]) {
     const cells = [...table.matchAll(/<td>(.*?)<\/td>/gs)].map(match => match[1]);
     const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));
     assert.match(table, /<th scope="col">Currency<\/th>/);
-    assert.match(table, /<th scope="col">Detected time \(UTC\+03:30\)<\/th><th scope="col">Message timestamp \(UTC\+03:30\)<\/th>/);
+    assert.match(table, /<th scope="col">Detected time<\/th><th scope="col">Message timestamp<\/th>/);
     assert.equal(links.length, 8);
     assert.ok(links.every(Boolean), "Every cell has a separate chart link for its empty space");
     assert.equal(new Set(links.map(link => link[1])).size, 1);
