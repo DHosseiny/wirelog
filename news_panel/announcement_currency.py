@@ -1,7 +1,7 @@
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from html import escape
 from threading import Lock
@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup, ParserRejectedMarkup
 
 from .listing_currency import listing_currency
 from .trade_times_binance import binance_index_article, binance_trade_time_updates, parse_binance_trade_times
-from .trade_times_korea import bithumb_channel_trade_times, bithumb_preview_trade_times, parse_korean_trade_times
+from .trade_times_korea import KST, bithumb_channel_trade_times, bithumb_preview_trade_times, parse_korean_trade_times
 from .trade_times_us import parse_us_trade_times
 
 
@@ -133,9 +133,10 @@ def _upbit_notice_id(parts):
     return None
 
 
-def _upbit_channel_post(notice_id):
+def _upbit_channel_posts(notice_id):
     content = _download(f"https://t.me/s/upbit_news?q={notice_id}")
     soup = BeautifulSoup(content, "lxml", from_encoding="utf-8")
+    posts = []
     for post in soup.select(".tgme_widget_message"):
         body = post.select_one(".tgme_widget_message_text")
         published = post.select_one(".tgme_widget_message_date time[datetime]")
@@ -147,8 +148,8 @@ def _upbit_channel_post(notice_id):
             br.replace_with("\n")
         headline = body.get_text().partition("\n")[0].strip()
         if headline.startswith("[거래]"):
-            return headline.removeprefix("[거래]").strip(), datetime.fromisoformat(published["datetime"])
-    return None
+            posts.append((datetime.fromisoformat(published["datetime"]), headline.removeprefix("[거래]").strip()))
+    return sorted(posts)
 
 
 @lru_cache(maxsize=16)
@@ -157,14 +158,7 @@ def _paper_upbit_page(page, minute):
     return _json(f"{PAPER_NOTICES}?exchange=UPBIT&page={page}&size=100")
 
 
-def _archived_upbit_currency(notice_id, ticker):
-    post = _upbit_channel_post(notice_id)
-    if not post:
-        return None
-    title, posted_at = post
-    currency = listing_currency(title, ticker)
-    if currency:
-        return currency
+def _archived_upbit_article(notice_id, title, posted_at):
     # PAPER publishes the original market table under Upbit's numeric notice ID.
     # Match the title and publication time to the official post linked by UUID.
     margin = timedelta(minutes=2)
@@ -189,10 +183,75 @@ def _archived_upbit_currency(notice_id, ticker):
             article = _json(f"{PAPER_NOTICES}/{item['id']}")
             if (isinstance(article, dict) and article.get("link") == link and article.get("title") == title
                     and isinstance(article.get("content"), str)):
-                return _market_table_currency(BeautifulSoup(article["content"], "lxml"), ticker)
+                return BeautifulSoup(article["content"], "lxml")
         if index.get("last") or page + 1 >= index.get("totalPages", 0):
             return None
         page += 1
+
+
+@lru_cache(maxsize=12)
+def _upbit_calendar(month, minute):
+    content = _download(f"https://www.kimpchart.com/delistings?month={month}&detail=Upbit")
+    return BeautifulSoup(content, "lxml", from_encoding="utf-8")
+
+
+def _upbit_calendar_times(notice_id, ticker, title, months):
+    pairs = {ticker, f"{ticker}-KRW", f"{ticker}-BTC", f"{ticker}-USDT"}
+    current = []
+    for month in months:
+        page = _upbit_calendar(month, int(monotonic() // 60))
+        for event in page.select("article"):
+            if not event.select_one('[aria-label="신규 상장"]'):
+                continue
+            heading = event.select_one("h3")
+            if not heading or heading.get_text(" ", strip=True) != title:
+                continue
+            if not any(_upbit_notice_id(urlsplit(a["href"])) == notice_id for a in event.select("a[href]")):
+                continue
+            if not any(s.get_text(strip=True) in pairs for s in event.select('[class*="listingSymbol"]')):
+                continue
+            for stamp in event.select("time[datetime]"):
+                label = stamp.find_previous_sibling("span")
+                if label is None or label.get_text(strip=True) != "상장":
+                    continue
+                value = datetime.fromisoformat(stamp["datetime"])
+                if value.tzinfo is not None:
+                    current.append(value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"))
+    return {"current": list(dict.fromkeys(current)), "previous": []} if current else None
+
+
+def _upbit_fallback(notice_id, ticker, need_times):
+    posts = _upbit_channel_posts(notice_id)
+    if not posts:
+        return None, None
+    posted_at, title = posts[0]
+    currency = listing_currency(title, ticker)
+    if currency and not need_times:
+        return currency, None
+    # PAPER keeps the original notice. An updated title on Upbit's own channel
+    # means that original alone cannot establish the latest opening.
+    original = None
+    try:
+        article = _archived_upbit_article(notice_id, title, posted_at)
+        if article is not None:
+            currency = _market_table_currency(article, ticker) or currency
+            if need_times:
+                original = parse_korean_trade_times(article, ticker, "Upbit", posted_at.isoformat())
+    except (*NOTICE_ERRORS, KeyError):
+        pass
+    latest = None
+    if need_times:
+        updated_at, latest_title = posts[-1]
+        # A late-month notice can schedule trading for the following day.
+        local = updated_at.astimezone(KST)
+        months = {local.strftime("%Y-%m"), (local + timedelta(days=1)).strftime("%Y-%m")}
+        try:
+            latest = _upbit_calendar_times(notice_id, ticker, latest_title, sorted(months))
+        except NOTICE_ERRORS:
+            pass
+    if latest:
+        return currency, revised_trade_times(original, latest)
+    return currency, original if len(posts) == 1 and "변경" not in title else None
 
 
 @lru_cache(maxsize=1)
@@ -428,9 +487,11 @@ def announcement_details(url, ticker, exchange, market, published_at, *, need_cu
             times = times or channel_times
         except NOTICE_ERRORS:
             pass
-    if need_currency and not currency and upbit_notice_id:
+    if upbit_notice_id and ((need_times and times is None) or (need_currency and not currency)):
         try:
-            currency = _archived_upbit_currency(upbit_notice_id, ticker)
+            fallback_currency, fallback_times = _upbit_fallback(upbit_notice_id, ticker, need_times and times is None)
+            currency = currency or fallback_currency
+            times = times or fallback_times
         except (*NOTICE_ERRORS, KeyError):
             pass
     if exchange == "Binance" and published_at:
