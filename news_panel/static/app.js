@@ -224,7 +224,10 @@ function signalMessage(row) {
     ? `<a class="signal-action" href="${esc(announcement.href)}" ${newTab} aria-label="Open announcement" title="Open announcement">↗</a>`
     : "";
   return `<a class="signal-message" href="https://t.me/NewListingsFeed/${query(row.id)}" ${newTab} title="Open message in Telegram">${esc(row.text)}</a> ` +
-    `<span class="signal-actions">${arrow}<button class="signal-action signal-copy" type="button" data-copy-message aria-label="Copy message text" title="Copy message text">Copy</button></span>`;
+    `<span class="signal-actions">${arrow}<button class="signal-action signal-copy" type="button" data-copy-message aria-label="Copy message text" title="Copy message text">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <rect x="5.5" y="5.5" width="8" height="9" rx="1.5"/><path d="M10.5 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v7A1.5 1.5 0 0 0 3 11.5h.5"/>
+      </svg></button></span>`;
 }
 
 function signalRow(row) {

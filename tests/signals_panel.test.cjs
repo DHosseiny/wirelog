@@ -137,11 +137,13 @@ for (const isHosted of [false, true]) {
     }
     const messageText = message[2].replaceAll("&lt;", "<").replaceAll("&gt;", ">");
     assert.equal(messageText, row.text);
-    const button = cells[0].match(/<button\b([^>]*\bdata-copy-message\b[^>]*)>/);
+    const button = cells[0].match(/<button\b([^>]*\bdata-copy-message\b[^>]*)>(.*?)<\/button>/s);
     assert.ok(button);
     assert.match(button[1], /\bsignal-copy\b/);
+    assert.match(button[1], /aria-label="Copy message text"/);
+    assert.match(button[2], /^\s*<svg\b[^>]*\baria-hidden="true"[^>]*>.*<\/svg>\s*$/s);
     const messageControl = {
-      textContent: "Copy",
+      textContent: "",
       hasAttribute: attribute => attribute === "data-copy-message",
       closest(selector) {
         if (selector === ".signal-copy") return this;
@@ -149,7 +151,8 @@ for (const isHosted of [false, true]) {
         return null;
       },
     };
-    await panel.click(messageControl);
+    const copyIcon = {closest: selector => selector === ".signal-copy" ? messageControl : null};
+    await panel.click(copyIcon);
     for (const cell of cells.slice(1)) {
       const span = cell.match(/<span\b([^>]*)>(.*?)<\/span>/s);
       assert.ok(span, "Each displayed field has a copy control");
