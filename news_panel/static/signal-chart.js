@@ -56,19 +56,14 @@ function signalChartSlug(row) {
         const job = queue.shift();
         running++;
         json("/charts/" + job.slug + ".json").then(doc => {
-          const stats = doc?.stats;
           // The native tile rounds this elapsed time for display. Keep the published milliseconds.
           const peakTimes = new Map();
           for (const [period, key] of Object.entries(peakStats)) {
-            const ms = stats?.[key]?.at_ms;
+            const ms = doc?.stats?.[key]?.at_ms;
             if (Number.isFinite(ms) && ms >= 0) peakTimes.set((doc.short ? "Low " : "Peak ") + period, ms);
           }
-          // Use the same record as the chart headline, including its fallback during collection.
-          const overall = stats?.peak_24h || stats?.peak_now || stats?.peak_1h;
-          const ms = overall?.at_ms;
-          const overallPeakTimeMs = Number.isFinite(ms) && ms >= 0 ? ms : null;
           // Keep the published JSON as inert text until the frame needs it.
-          job.resolve({json: JSON.stringify(doc).replaceAll("<", "\\u003c"), peakTimes, overallPeakTimeMs});
+          job.resolve({json: JSON.stringify(doc).replaceAll("<", "\\u003c"), peakTimes});
         }).catch(error => {
           charts.delete(job.slug);
           job.reject(error);
@@ -164,7 +159,7 @@ function signalChartSlug(row) {
             if (data.peakTimes.has(metric.label)) metric.peakTimeMs = data.peakTimes.get(metric.label);
           }
         }
-        onMetrics(metrics, data.overallPeakTimeMs);
+        onMetrics(metrics);
         onMetrics = null;
       }
       if (event.data?.type !== "signal-chart-height") return;
