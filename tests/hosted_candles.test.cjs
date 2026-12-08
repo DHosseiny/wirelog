@@ -67,19 +67,23 @@ test("shows provider errors, unsuccessful conclusions and missing results", asyn
 });
 
 test("caller, navigation, disconnect and queue timeout cancel pending lookups", async () => {
-  for (const action of ["caller", "navigation", "disconnect", "timeout"]) {
+  for (const action of ["caller", "initial 404", "navigation", "disconnect", "timeout"]) {
     let started, polls = 0;
     const polling = new Promise(resolve => { started = resolve; });
     const caller = new AbortController();
-    const timer = (fn, delay) => setTimeout(fn, action === "timeout" && delay === 600000 ? 10 : delay);
+    const timer = (fn, delay) => {
+      if (delay === 5000) started();
+      return setTimeout(fn, action === "timeout" && delay === 600000 ? 10 : delay);
+    };
     const app = await connected(path => {
       if (path.endsWith("dispatches")) return Response.json({workflow_run_id: 538});
       assert.ok(path.endsWith("actions/runs/538"));
-      polls++; started(); return Response.json({status: "queued"});
+      polls++;
+      return action === "initial 404" ? Response.json({}, {status: 404}) : Response.json({status: "queued"});
     }, timer);
     const result = app.candles(query, caller.signal);
-    await polling;
-    if (action === "caller") caller.abort();
+    await Promise.race([polling, result]);
+    if (action === "caller" || action === "initial 404") caller.abort();
     if (action === "navigation") app.cancelCandles();
     if (action === "disconnect") app.disconnect();
     await assert.rejects(result, action === "timeout" ? /Timed out/ : {name: "AbortError"});
@@ -87,17 +91,21 @@ test("caller, navigation, disconnect and queue timeout cancel pending lookups", 
   }
 });
 
-test("the signals tab requests the selected exchange and count and reads that run's rows", async () => {
+test("the signals tab dispatches once and reads the requested rows after initial run status 404s", async () => {
   const rows = [{ticker: "XYZ", exchange: "Upbit"}];
-  let polls = 0;
+  let dispatches = 0, polls = 0;
   const app = await connected((path, options) => {
     if (path.endsWith("signals.yml/dispatches")) {
+      dispatches++;
+      assert.equal(options.method, "POST");
       assert.deepEqual(JSON.parse(options.body), {ref: "main", inputs: {request: '{"count":37,"exchange":"Upbit"}'}});
       return Response.json({workflow_run_id: 902});
     }
     if (path.endsWith("actions/runs/902")) {
+      assert.equal(options.method, "GET");
       polls++;
-      return Response.json(polls === 1 ? {status: "queued"} : {status: "completed", conclusion: "success"});
+      if (polls <= 2 || polls === 4) return Response.json({message: "Not Found"}, {status: 404});
+      return Response.json(polls === 3 ? {status: "queued"} : {status: "completed", conclusion: "success"});
     }
     assert.equal(path, "/repos/owner/wirelog/contents/signals/902.json");
     return Response.json({rows});
@@ -105,7 +113,31 @@ test("the signals tab requests the selected exchange and count and reads that ru
   const lookup = app.request("/api/signals?count=37&exchange=Upbit");
   app.cancelCandles();
   assert.deepEqual(await lookup, {rows});
-  assert.equal(polls, 2);
+  assert.equal(dispatches, 1);
+  assert.equal(polls, 5);
+});
+
+test("only status 404s receive extra polls, bounded to six consecutive waits", async () => {
+  for (const [phase, status] of [["dispatch", 404], ["poll", 404], ["poll", 500]]) {
+    let dispatches = 0, polls = 0, waits = 0;
+    const app = await connected(path => {
+      if (path.endsWith("signals.yml/dispatches")) {
+        dispatches++;
+        if (phase !== "dispatch") return Response.json({workflow_run_id: 902});
+      } else {
+        assert.ok(path.endsWith("actions/runs/902"));
+        polls++;
+      }
+      return Response.json({message: "Test failure"}, {status});
+    }, (fn, delay) => {
+      if (delay === 5000) assert.ok(++waits <= 6, "run visibility retries must stop");
+      return fastPoll(fn, delay);
+    });
+    await assert.rejects(app.request("/api/signals"), new RegExp(`GitHub returned ${status}`));
+    assert.equal(dispatches, 1);
+    assert.equal(waits, phase === "poll" && status === 404 ? 6 : 0);
+    assert.equal(polls, phase === "dispatch" ? 0 : waits + 1);
+  }
 });
 
 test("signals lookup rejects invalid counts before dispatch and surfaces archived feed errors", async () => {

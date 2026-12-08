@@ -152,8 +152,19 @@ window.wirelogHosted = (() => {
     try {
       signal.throwIfAborted();
       const id = await dispatchRun(`actions/workflows/${kind}.yml`, spec, `GitHub accepted the ${type.name} lookup but returned no run ID.`, signal);
+      // GitHub can briefly return 404 for the status of an accepted run.
+      let consecutiveMisses = 0;
       for (;;) {
-        const run = await (await github(`actions/runs/${id}`, {signal})).json();
+        let run;
+        try {
+          run = await (await github(`actions/runs/${id}`, {signal})).json();
+        } catch (error) {
+          if (error.status !== 404 || consecutiveMisses >= 6) throw error;
+          consecutiveMisses++;
+          await nextPoll(signal);
+          continue;
+        }
+        consecutiveMisses = 0;
         if (run.status === "completed") {
           const file = await archive(`${kind}/${id}.json`, true, signal);
           const result = file && await file.json();
