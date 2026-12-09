@@ -285,10 +285,15 @@ function updatePeakMedian(idPrefix, times) {
 
 function updatePeakMedians() {
   const groups = new Map(Object.values(peakColumns).map(period => [period, []]));
+  const peaksByRow = new Map();
   for (const cell of byId("signals-results").querySelectorAll("[data-peak-time-ms]")) {
-    groups.get(cell.dataset.peakPeriod)?.push(Number(cell.dataset.peakTimeMs));
+    const time = Number(cell.dataset.peakTimeMs);
+    groups.get(cell.dataset.peakPeriod)?.push(time);
+    const row = cell.closest("tr");
+    if (!peaksByRow.has(row)) peaksByRow.set(row, new Set());
+    peaksByRow.get(row).add(time);
   }
-  updatePeakMedian("signal-peak", [...groups.values()].flat());
+  updatePeakMedian("signal-peak", [...peaksByRow.values()].flatMap(times => [...times]));
   for (const [period, times] of groups) updatePeakMedian(`signal-peak-${period}`, times);
 }
 
@@ -354,7 +359,7 @@ function signalTable(rows) {
     `<p title="Median elapsed time in the ${header} column of the displayed rows">Total best peak time (${header.replace("Peak ", "")})<br>
       <strong id="signal-peak-${period}-median">—</strong> · <span id="signal-peak-${period}-count">0 peak times</span></p>`).join("");
   return `<div class="caption signal-peak-summaries">
-    <p title="Median elapsed time across the four Peak columns in the displayed rows">Total best peak time<br>
+    <p title="Median across all four Peak columns, counting each distinct peak time once per signal">Total best peak time<br>
       <strong id="signal-peak-median">—</strong> · <span id="signal-peak-count">0 peak times</span></p>
     ${summaries}
     </div>

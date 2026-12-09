@@ -64,9 +64,10 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
           element.querySelectorAll = selector => {
             assert.equal(selector, "[data-peak-time-ms]");
             return [...fields.values()].filter(el => el.id.startsWith("signal-chart-"))
-              .flatMap(el => el.previousElementSibling.querySelectorAll(".signal-metric"))
-              .filter(cell => "peakTimeMs" in cell.dataset)
-              .map(cell => ({dataset: {...cell.dataset, peakTimeMs: String(cell.dataset.peakTimeMs)}}));
+              .flatMap(el => el.previousElementSibling.querySelectorAll(".signal-metric")
+                .filter(cell => "peakTimeMs" in cell.dataset)
+                .map(cell => ({closest: () => el.previousElementSibling,
+                  dataset: {...cell.dataset, peakTimeMs: String(cell.dataset.peakTimeMs)}})));
           };
           Object.defineProperty(element, "innerHTML", {
             get() { return this.markup; },
@@ -234,7 +235,10 @@ test("chart metrics show native labels, values, direction and supporting text on
   assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
   reports.get(rows[20].id)(peakTimes(10000, 15000, 16000, 20000));
   assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"));
-  const loaded = {all: ["6 s", 10], "10s": ["100 ms", 3], "1m": ["800 ms", 3], "1h": ["10 s", 2], "24h": ["14 s", 2]};
+  checkMedians({all: ["6 s", 10], "10s": ["100 ms", 3], "1m": ["800 ms", 3], "1h": ["10 s", 2], "24h": ["14 s", 2]});
+  // This signal repeats 100 ms in three columns. Another signal also peaked at 100 ms.
+  reports.get(rows[4].id)(peakTimes(100, 100, 100, 5000));
+  const loaded = {all: ["4.5 s", 12], "10s": ["100 ms", 4], "1m": ["450 ms", 4], "1h": ["4 s", 3], "24h": ["8 s", 3]};
   checkMedians(loaded);
 
   const oldReport = reports.get(rows[0].id);
