@@ -137,7 +137,8 @@ class GoogleSheets:
 
         batch, size, start = [HEADERS], 256, 1
         for offset in range(0, row_count, 250):
-            for row in store.rows(jid, offset, 250):
+            for saved_row in store.rows(jid, offset, 250):
+                row = saved_row[:len(HEADERS)]  # Omit optional history-only metadata.
                 if any(isinstance(v, str) and len(v) > 50_000 for v in row):
                     raise ValueError(f"Post {row[6]} exceeds the Google Sheets cell limit. Its full text is saved locally.")
                 row_size = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))

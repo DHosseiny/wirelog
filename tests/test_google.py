@@ -92,6 +92,7 @@ def test_export_retries_reuse_one_spreadsheet_and_write_literal_values(tmp_path)
     def stream(filters, cutoff, http):
         row = Post(channel="tree", native_id=native_id, timestamp=cutoff, text=text,
                    link="https://example.org/post", important=False, tickers=("BTC", "ETH"),
+                   source_link="https://example.org/original", source_timestamp=cutoff - 10_000,
                    raw={"nativeText": text, "id": native_id})
         yield "main", iter([[row]])
 
@@ -112,7 +113,8 @@ def test_export_retries_reuse_one_spreadsheet_and_write_literal_values(tmp_path)
     ]
     assert list(sheets.cells) == [1, 2]
     row = store.rows(jid, 0, 1)[0]
-    assert sheets.cells[2] == row and row[0] == text and row[6] == native_id
+    assert row[9] == job["created"] - 10_000
+    assert sheets.cells[2] == row[:9] and row[0] == text and row[6] == native_id
     assert row[5] is False and row[8] == "BTC, ETH"
 
 

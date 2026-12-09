@@ -23,12 +23,14 @@ class Sheets:
         return {"configured": True, "connected": True}
 
     def export(self, store, jid):
-        assert store.rows(jid, 0, 100)[0][0] == "Test news"
+        row = store.rows(jid, 0, 100)[0]
+        assert row[0] == "Test news" and row[9] == store.get(jid)["created"] - 20_000
         store.update(jid, sheet_id="fake-sheet")
 
 
 def fixture_feed(filters, cutoff, http):
-    post = Post("tree", "x", cutoff, "Test news", "https://example.org", raw={"body": "Original"})
+    post = Post("tree", "x", cutoff, "Test news", "https://example.org", raw={"body": "Original"},
+                source_link="https://example.org/original", source_timestamp=cutoff - 20_000)
     yield "Recent", iter([[post]])
 
 

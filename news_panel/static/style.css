@@ -160,7 +160,8 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .rows-table th { position: sticky; top: 0; z-index: 1; }
 .rows-table td { min-width: 84px; max-width: 270px; vertical-align: top; font-size: 13px; overflow-wrap: anywhere; }
 .rows-table td:first-child { width: 390px; min-width: 270px; max-width: 440px; }
-.rows-table td:nth-child(2), .rows-table td:nth-child(7) { font-family: var(--mono); }
+.rows-table td:nth-child(2), .rows-table td:nth-child(3), .rows-table td:nth-child(8) { font-family: var(--mono); }
+.rows-table td:nth-child(3) { white-space: nowrap; }
 .result-link { font-size: inherit; font-weight: 500; }
 .post-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .post-text details summary { color: var(--green); cursor: pointer; }

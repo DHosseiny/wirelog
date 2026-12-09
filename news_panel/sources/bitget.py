@@ -57,6 +57,18 @@ def _time(row):
     return int(value)
 
 
+def _origin_time(link, detail, row):
+    if not isinstance(link, str) or not link.strip():
+        return None
+    for record in (detail, row):
+        if record.get("originUrl") and record["originUrl"] != link:
+            continue
+        value = str(record.get("originPublishTime") or "")
+        if re.fullmatch(r"[1-9][0-9]{12}", value):
+            return int(value)
+    return None
+
+
 def _post(http, row, important=None, *, flash=False):
     native_id = _id(row)
     timestamp = _time(row)
@@ -94,9 +106,11 @@ def _post(http, row, important=None, *, flash=False):
         if section_id is not None and str(section_id).strip():
             important = str(section_id) == IMPORTANT_FLASH_SECTION
     route = "vip" if data.get("vip") in (1, "1") else "detail"
+    source_link = data.get("originUrl") or row.get("originUrl") or ""
     return Post(
         channel="bitget", native_id=native_id, timestamp=timestamp, text=text,
-        link=f"{SITE}/news/{route}/{native_id}", source_link=data.get("originUrl") or "",
+        link=f"{SITE}/news/{route}/{native_id}", source_link=source_link,
+        source_timestamp=_origin_time(source_link, data, row),
         important=important, publisher=data.get("sourceName") or "",
         tickers=tuple(dict.fromkeys(ticker for ticker in tickers if ticker)), raw=raw,
     )

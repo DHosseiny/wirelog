@@ -36,6 +36,31 @@ class Stub:
         return Reply(next(self.responses))
 
 
+@pytest.mark.parametrize("value", [str(TIMESTAMP - 25_000), TIMESTAMP - 25_000])
+def test_source_timestamp_uses_publisher_milliseconds_without_an_extra_request(value):
+    item = dict(record(1), originPublishTime=value)
+    post = bitget._post(None, item)
+    assert post.source_timestamp == TIMESTAMP - 25_000
+    assert post.raw == item and len(post.cells()) == 9
+
+
+@pytest.mark.parametrize("value", [None, "0", "0000000000000", "bad", TIMESTAMP // 1000])
+def test_invalid_source_timestamp_does_not_prevent_collection(value):
+    assert bitget._post(None, dict(record(1), originPublishTime=value)).source_timestamp is None
+
+
+def test_source_timestamp_requires_a_matching_source_link():
+    item = dict(record(1), originPublishTime=str(TIMESTAMP - 10_000))
+    assert bitget._post(None, dict(item, originUrl="")).source_timestamp is None
+    del item["contentText"]
+    detail = record(1)
+    assert bitget._post(Stub(detail), item).source_timestamp == TIMESTAMP - 10_000
+    detail["originUrl"] = "https://example.org/different"
+    assert bitget._post(Stub(detail), item).source_timestamp is None
+    detail["originPublishTime"] = str(TIMESTAMP - 30_000)
+    assert bitget._post(Stub(detail), item).source_timestamp == TIMESTAMP - 30_000
+
+
 def test_native_labels_and_tied_flash_pages():
     first, second = record(8), record(7, TIMESTAMP - 1)
     first["relatedCoins"] = "BTC, LLY"

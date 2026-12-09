@@ -29,6 +29,19 @@ def post(channel, native_id, timestamp, important=None):
                 link=f"https://example.org/{channel}/{native_id}", important=important, raw=raw)
 
 
+def test_history_resolves_source_links_across_pages_and_ignores_self_links(tmp_path):
+    store = Store(tmp_path)
+    filters = {"tree": ["crypto"], "bitget": ["all"]}
+    jid = store.create(2, filters)
+    original = post("tree", "original", 1_790_000_000_123)
+    original.source_link = original.link
+    story = post("bitget", "story", original.timestamp + 62_000)
+    story.source_link = original.link
+    store.save_results(jid, filters, [story, original])
+    assert store.rows(jid, 0, 1) == [[*story.cells(), original.timestamp]]
+    assert store.rows(jid, 1, 1) == [original.cells()]
+
+
 class OfflineSheets:
     def status(self):
         return {"configured": False, "connected": False}

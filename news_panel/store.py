@@ -14,6 +14,19 @@ def now():
     return time.time_ns() // 1_000_000
 
 
+def history_rows(posts):
+    """Append the source publication time in milliseconds when the job identifies it."""
+    published = {post.link: post.timestamp for post in posts}
+    for post in posts:
+        row = post.cells()
+        source_time = post.source_timestamp
+        if source_time is None and isinstance(post.source_link, str) and post.source_link != post.link:
+            source_time = published.get(post.source_link)
+        if source_time is not None:
+            row.append(source_time)
+        yield row
+
+
 def write_raw_files(directory, filters, posts):
     directory.mkdir(parents=True, exist_ok=True)
     for channel in filters:
@@ -129,7 +142,7 @@ class Store:
         write_raw_files(self.root / "jobs" / jid, filters, posts)
         with self.db() as db:
             db.executemany("INSERT INTO results VALUES(?,?,?)",
-                           ((jid, i, json.dumps(p.cells(), ensure_ascii=False)) for i, p in enumerate(posts)))
+                           ((jid, i, json.dumps(row, ensure_ascii=False)) for i, row in enumerate(history_rows(posts))))
             db.execute("UPDATE jobs SET ready=1,status='exporting',result_count=? WHERE id=?", (len(posts), jid))
 
     def rows(self, jid, offset, limit):

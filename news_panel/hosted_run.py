@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .app import ADAPTERS, JobInput
 from .google_sheets import GoogleSheets
-from .store import now, write_raw_files
+from .store import history_rows, now, write_raw_files
 from .worker import Worker
 
 
@@ -50,7 +50,7 @@ class HostedStore:
             self.publish()
 
     def save_results(self, jid, filters, posts):
-        self.saved_rows = [post.cells() for post in posts]
+        self.saved_rows = list(history_rows(posts))
         write_json(self.directory / "rows.json", self.saved_rows)
         write_raw_files(self.directory / "raw", filters, posts)
         # A retry after an interrupted export can load all its original rows and raw records.

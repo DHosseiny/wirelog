@@ -37,10 +37,13 @@ function rangeLabel(job) {
   const format = new Intl.DateTimeFormat("en-GB", {dateStyle: "medium", timeZone: "UTC"});
   return format.formatRange(new Date(job.start_date + "T00:00:00Z"), new Date(job.end_date + "T00:00:00Z"));
 }
-function postTimestamp(value) {
+function timestampMs(value) {
   // Both archived UTC and offset-aware publisher rows identify the same absolute instant.
-  const ms = typeof value === "number" ? value
+  return typeof value === "number" ? value
     : /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? Date.parse(value) : NaN;
+}
+function postTimestamp(value) {
+  const ms = timestampMs(value);
   return Number.isFinite(ms) ? new Date(ms + displayOffsetMs).toISOString().replace("Z", offsetLabel) : value;
 }
 function message(error) { return error instanceof Error ? error.message : "The request failed."; }
@@ -574,6 +577,40 @@ function external(value) {
     return ["https:", "http:"].includes(url.protocol) ? url : null;
   } catch { return null; }
 }
+function linkTimestamp(value) {
+  const url = external(value);
+  if (!url) return NaN;
+  const {hostname, pathname} = url;
+  // Decode the time bits before converting a 64-bit post ID to a JS number.
+  if (/^(?:(?:www|mobile)\.)?(?:x|twitter)\.com$/.test(hostname)) {
+    const match = pathname.match(/^\/(?:\w+|i\/web)\/status(?:es)?\/([1-9]\d{14,18})(?:\/|$)/);
+    if (match) return Number(BigInt(match[1]) >> 22n) + 1288834974657;
+  } else if (/^(?:www\.)?discord(?:app)?\.com$/.test(hostname)) {
+    const match = pathname.match(/^\/channels\/(?:\d+|@me)\/\d+\/([1-9]\d{14,18})\/?$/);
+    if (match) return Number(BigInt(match[1]) >> 22n) + 1420070400000;
+  } else if (hostname === "truthsocial.com") {
+    const match = pathname.match(/^\/@[\w.]+\/([1-9]\d{17})\/?$/);
+    if (match) return Number(BigInt(match[1]) >> 16n);
+  } else if (hostname === "tree.news" && pathname === "/preview_article") {
+    const id = url.searchParams.get("id");
+    if (/^[1-9]\d{12}$/.test(id)) return Number(id);
+  }
+  return NaN;
+}
+function intervalCell(row) {
+  const post = timestampMs(row[1]);
+  // Older history rows only have the nine exported fields.
+  const saved = timestampMs(row[9]);
+  const source = saved > 0 && Number.isFinite(new Date(saved).getTime()) ? saved : linkTimestamp(row[4]);
+  if (!Number.isFinite(post) || !Number.isFinite(source)) {
+    return '<span class="subtle" title="Publication time unavailable" aria-label="Publication time unavailable">—</span>';
+  }
+  const elapsed = Math.abs(post - source);
+  const minutes = Math.floor(elapsed / 60000);
+  const seconds = (elapsed % 60000) / 1000;
+  const interval = minutes ? `${minutes}m ${seconds}s` : `${seconds}s`;
+  return `<span title="Source published ${esc(postTimestamp(source))}">${interval}</span>`;
+}
 function tableCell(value, index) {
   if (value === null || value === undefined || value === "") return `<span class="subtle" aria-label="No value">—</span>`;
   if (index === 1) return esc(postTimestamp(value));
@@ -593,15 +630,20 @@ async function loadRows(version, job) {
   try {
     const result = await request(`/api/jobs/${query(job.id)}/rows?offset=${offset}&limit=${limit}`);
     if (version !== state.version) return;
-    const renderRows = result.rows.map(row => `<tr>${state.config.headers.map((_, i) => `<td>${tableCell(row[i], i)}</td>`).join("")}</tr>`).join("");
     if (!result.rows.length && offset > 0) { location.hash = `job/${job.id}`; return; }
     byId("result-count").textContent = `${number(result.total)} messages`;
     if (!result.total) {
       byId("results").innerHTML = '<p class="empty-results">No messages matched this date range and the selected filters.</p>';
       return;
     }
-    const headers = state.config.headers.map((h, i) => i === 1 ? `Post timestamp (${displayZone})` : h);
-    byId("results").innerHTML = `<div class="table-wrap results-scroll" role="region" aria-label="Job messages" tabindex="0"><table class="rows-table"><thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${renderRows}</tbody></table></div>${pager(`#job/${query(job.id)}`, offset, limit, result.total)}`;
+    const columns = state.config.headers.map((label, i) => ({
+      label: i === 1 ? `Post timestamp (${displayZone})` : label,
+      render: row => tableCell(row[i], i),
+    }));
+    columns.splice(2, 0, {label: "Time interval", render: intervalCell});
+    const headers = columns.map(column => `<th>${esc(column.label)}</th>`).join("");
+    const renderRows = result.rows.map(row => `<tr>${columns.map(column => `<td>${column.render(row)}</td>`).join("")}</tr>`).join("");
+    byId("results").innerHTML = `<div class="table-wrap results-scroll" role="region" aria-label="Job messages" tabindex="0"><table class="rows-table"><thead><tr>${headers}</tr></thead><tbody>${renderRows}</tbody></table></div>${pager(`#job/${query(job.id)}`, offset, limit, result.total)}`;
   } catch (error) { if (version === state.version) failure(byId("results"), error); }
 }
 function detailBody(job) {

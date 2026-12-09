@@ -32,6 +32,7 @@ class Post:
     publisher: str = ""
     tickers: tuple[str, ...] = ()
     raw: dict = field(default_factory=dict)
+    source_timestamp: int | None = None
 
     def cells(self):
         return [self.text, format_timestamp(self.timestamp),
