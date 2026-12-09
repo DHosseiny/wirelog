@@ -201,7 +201,8 @@ function historyPage(version) {
 
 const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Exchange name", "Ticker",
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
-const metricHeaders = ["Price at detection", "Retrace from 1 h peak", "Peak 10 s", "Peak 1 min", "Peak 1 h", "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
+const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
+const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
 const signalChartBatchSize = 20;
 const signalCharts = {session: null, preloaded: 0, mounted: new Map(), metricsById: new Map()};
@@ -270,11 +271,10 @@ function formatPeakTime(ms) {
   return [hours && `${hours} h`, minutes && `${minutes} min`, seconds && `${seconds} s`].filter(Boolean).join(" ");
 }
 
-function updatePeakMedian(idPrefix, selector) {
-  const times = Array.from(byId("signals-results").querySelectorAll(selector),
-    cell => Number(cell.dataset.peakTimeMs)).sort((a, b) => a - b);
+function updatePeakMedian(idPrefix, times) {
   let value = "—";
   if (times.length) {
+    times.sort((a, b) => a - b);
     const middle = Math.floor(times.length / 2);
     const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
     value = formatPeakTime(median);
@@ -284,8 +284,12 @@ function updatePeakMedian(idPrefix, selector) {
 }
 
 function updatePeakMedians() {
-  updatePeakMedian("signal-peak", "[data-peak-time-ms]");
-  updatePeakMedian("signal-peak-1m", "[data-one-minute-peak][data-peak-time-ms]");
+  const groups = new Map(Object.values(peakColumns).map(period => [period, []]));
+  for (const cell of byId("signals-results").querySelectorAll("[data-peak-time-ms]")) {
+    groups.get(cell.dataset.peakPeriod)?.push(Number(cell.dataset.peakTimeMs));
+  }
+  updatePeakMedian("signal-peak", [...groups.values()].flat());
+  for (const [period, times] of groups) updatePeakMedian(`signal-peak-${period}`, times);
 }
 
 function updateSignalMetrics(detail, metrics, state = "unavailable", reset = false) {
@@ -328,8 +332,8 @@ function signalRow(row, index) {
   const chartId = `signal-chart-${index}`;
   const metricState = index < signalChartBatchSize ? "loading" : "deferred";
   const metrics = metricHeaders.map((header, i) => {
-    const minutePeak = header === "Peak 1 min" ? " data-one-minute-peak" : "";
-    return `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}"${minutePeak}>${metricPlaceholder(metricState, i)}</span></td>`;
+    const period = peakColumns[header] ? ` data-peak-period="${peakColumns[header]}"` : "";
+    return `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="${metricState}"${period}>${metricPlaceholder(metricState, i)}</span></td>`;
   }).join("");
   const toggle = `<button class="signal-action signal-toggle" type="button" data-signal-chart="${index}" aria-controls="${chartId}" aria-expanded="false"
     aria-label="CryptoListing.ws chart for ${esc(row.ticker)}" title="Show or hide CryptoListing.ws chart">
@@ -346,11 +350,13 @@ function signalRow(row, index) {
 
 function signalTable(rows) {
   if (!rows.length) return "";
+  const summaries = Object.entries(peakColumns).map(([header, period]) =>
+    `<p title="Median elapsed time in the ${header} column of the displayed rows">Total best peak time (${header.replace("Peak ", "")})<br>
+      <strong id="signal-peak-${period}-median">—</strong> · <span id="signal-peak-${period}-count">0 peak times</span></p>`).join("");
   return `<div class="caption signal-peak-summaries">
-    <p title="Median elapsed time across the four Peak columns in the displayed rows">Total best peak time
+    <p title="Median elapsed time across the four Peak columns in the displayed rows">Total best peak time<br>
       <strong id="signal-peak-median">—</strong> · <span id="signal-peak-count">0 peak times</span></p>
-    <p title="Median elapsed time in the Peak 1 min column of the displayed rows">Total best peak time (1 min)
-      <strong id="signal-peak-1m-median">—</strong> · <span id="signal-peak-1m-count">0 peak times</span></p>
+    ${summaries}
     </div>
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>

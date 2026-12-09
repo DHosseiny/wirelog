@@ -170,7 +170,8 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .signals-form .number-box { width: 130px; margin-bottom: 0; }
 .signals-form select { min-height: 44px; padding: 7px 12px; border: 1px solid #aeb8a9; border-radius: 5px; background: var(--surface); color: var(--ink); font: inherit; }
 #signals-status:not(:empty) { margin: 18px 0 12px; }
-.signal-peak-summaries { display: flex; flex-wrap: wrap; gap: 4px 24px; margin-bottom: 8px; }
+.signal-peak-summaries { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 8px 16px; margin-bottom: 12px; }
+.signal-peak-summaries strong { color: var(--ink); font-variant-numeric: tabular-nums; }
 .signal-scroll { container-type: inline-size; }
 .signals-table { width: max-content; min-width: 100%; }
 .signals-table th { position: sticky; top: 0; z-index: 1; }
