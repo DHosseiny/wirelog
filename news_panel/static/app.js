@@ -203,7 +203,7 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const signals = {count: "20", exchange: "", result: null, visibleRows: [], loading: false, error: ""};
+const signals = {count: "20", exchange: "", action: "Listing", result: null, visibleRows: [], loading: false, error: ""};
 const signalChartBatchSize = 20;
 const signalCharts = {session: null, preloaded: 0, mounted: new Map(), metricsById: new Map()};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
@@ -211,7 +211,10 @@ const signalCacheKey = "wirelog.listingSignals";
 const signalCacheVersion = 2;
 function cacheSignals() {
   if (!hosted && signals.result) {
-    try { sessionStorage.setItem(signalCacheKey, JSON.stringify({...signals.result, version: signalCacheVersion, exchange: signals.exchange})); }
+    try {
+      sessionStorage.setItem(signalCacheKey, JSON.stringify({...signals.result, version: signalCacheVersion,
+        exchange: signals.exchange, action: signals.action}));
+    }
     catch { /* The in-memory table remains available if storage is full. */ }
   }
 }
@@ -223,8 +226,14 @@ if (!hosted) {
       if (saved.version === signalCacheVersion) signals.result = saved;
       signals.count = String(saved.requested);
       signals.exchange = saved.exchange || "";
+      signals.action = saved.action ?? signals.action;
     }
   } catch { /* Storage is optional. */ }
+}
+
+function signalPost(row) {
+  const channel = row.action === "Delisting" ? "DelistingsFeed" : "NewListingsFeed";
+  return `${channel}/${query(row.id)}`;
 }
 
 function signalMessage(row) {
@@ -242,7 +251,7 @@ function signalMessage(row) {
           <rect x="17.2" y="0" width="5.8" height="24" rx="2.6"/>
         </svg></a>`
     : "";
-  return `<a class="signal-message" href="https://t.me/NewListingsFeed/${query(row.id)}" ${newTab} title="Open message in Telegram">${esc(row.text)}</a> ` +
+  return `<a class="signal-message" href="https://t.me/${signalPost(row)}" ${newTab} title="Open message in Telegram">${esc(row.text)}</a> ` +
     `<span class="signal-actions">${arrow}${listingLink}<button class="signal-action signal-copy" type="button" data-copy-message aria-label="Copy message text" title="Copy message text">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
         <rect x="5.5" y="5.5" width="8" height="9" rx="1.5"/><path d="M10.5 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v7A1.5 1.5 0 0 0 3 11.5h.5"/>
@@ -370,7 +379,8 @@ function signalTable(rows) {
 
 function updateSignalResults(refresh = false) {
   const rows = signals.result?.rows || [];
-  const visible = signals.exchange ? rows.filter(row => row.exchange === signals.exchange) : rows;
+  const visible = rows.filter(row => (!signals.exchange || row.exchange === signals.exchange) &&
+    (!signals.action || row.action === signals.action));
   const sameRows = signalCharts.session && visible.length === signals.visibleRows.length &&
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
   if (!sameRows || refresh) {
@@ -384,8 +394,9 @@ function updateSignalResults(refresh = false) {
         const detail = byId(`signal-chart-${index}`);
         // An expanded chart kept across a refresh still displays its own measurements.
         const retained = signalCharts.mounted.get(detail);
-        if (retained?.metrics) signalCharts.metricsById.set(row.id, retained.metrics);
-        const metrics = signalCharts.metricsById.get(row.id);
+        const post = signalPost(row);
+        if (retained?.metrics) signalCharts.metricsById.set(post, retained.metrics);
+        const metrics = signalCharts.metricsById.get(post);
         if (metrics || sameRows) {
           const state = retained || index < previousCount ? "loading" : "deferred";
           updateSignalMetrics(detail, metrics, state, true);
@@ -472,6 +483,7 @@ function removeSignalChart(detail) {
 async function mountSignalChart(index, detail) {
   if (signalCharts.mounted.has(detail)) return;
   const row = signals.visibleRows[index];
+  const post = signalPost(row);
   const container = detail.querySelector(".signal-chart-mount");
   const controller = new AbortController();
   const mount = {index, controller, ready: false};
@@ -481,15 +493,15 @@ async function mountSignalChart(index, detail) {
     await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden, metrics => {
       if (controller.signal.aborted) return;
       mount.metrics = metrics;
-      if (metrics) signalCharts.metricsById.set(row.id, metrics);
-      else signalCharts.metricsById.delete(row.id);
+      if (metrics) signalCharts.metricsById.set(post, metrics);
+      else signalCharts.metricsById.delete(post);
       updateSignalMetrics(detail, metrics);
       updatePeakMedians();
     });
     mount.ready = true;
   } catch (error) {
     if (!controller.signal.aborted) {
-      if (!signalCharts.metricsById.has(row.id)) updateSignalMetrics(detail, null);
+      if (!signalCharts.metricsById.has(post)) updateSignalMetrics(detail, null);
       failure(container, error);
       container.dataset.chartRetry = "true";
     }
@@ -517,23 +529,26 @@ function updateSignalStatus(visibleCount) {
   button.textContent = signals.loading ? "Loading…" : signals.error ? "Retry" : "Load signals";
   byId("signal-count").disabled = signals.loading;
   byId("signal-exchange").disabled = signals.loading;
+  byId("signal-action").disabled = signals.loading;
   const status = byId("signals-status");
   status.classList.toggle("error-box", Boolean(signals.error));
   if (signals.error) status.textContent = signals.error;
   else if (signals.loading) status.textContent = hosted ? "Collecting signals through GitHub Actions…" : "Collecting signals from Telegram…";
   else if (signals.result) {
-    const {rows, requested, loadedExchange} = signals.result;
-    const {exchange} = signals;
-    if (exchange && exchange !== loadedExchange && !visibleCount) {
-      status.textContent = `No ${exchange} signals in the loaded results. Use Load signals to fetch them.`;
+    const {rows, requested, loadedExchange, loadedAction} = signals.result;
+    const {exchange, action} = signals;
+    const filters = [];
+    if (exchange && exchange !== loadedExchange) filters.push(exchange);
+    if (action && action !== loadedAction) filters.push(action + "s");
+    if (filters.length && !visibleCount) {
+      status.textContent = "No matching signals in the loaded results. Use Load signals to fetch them.";
       return;
     }
-    const scope = loadedExchange ? loadedExchange + " " : "";
+    const scope = (loadedExchange ? loadedExchange + " " : "") + (loadedAction ? loadedAction.toLowerCase() + " " : "");
     const total = `${number(rows.length)} ${scope}${rows.length === 1 ? "signal" : "signals"}`;
-    const filtered = exchange && exchange !== loadedExchange;
-    const summary = filtered ? `Showing ${number(visibleCount)} of ${total} · ${exchange}` : total;
+    const summary = filters.length ? `Showing ${number(visibleCount)} of ${total} · ${filters.join(" · ")}` : total;
     if (rows.length < requested) {
-      status.textContent = (filtered ? summary + ". " : "") +
+      status.textContent = (filters.length ? summary + ". " : "") +
         `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals with CryptoListing.ws charts in the available history.`;
     } else status.textContent = `${summary} · Newest first`;
   } else status.textContent = "";
@@ -544,12 +559,16 @@ function signalsPage() {
     `<form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
     <div><label class="field-name" for="signal-exchange">Exchange</label><select id="signal-exchange"></select></div>
+    <div><label class="field-name" for="signal-action">Signal type</label><select id="signal-action">
+      <option value="">All</option><option value="Listing">Listings</option><option value="Delisting">Delistings</option>
+    </select></div>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
     <p id="signals-status" class="caption" role="status"></p><div id="signals-results"></div>`;
   const filter = byId("signal-exchange");
   filter.innerHTML = '<option value="">All exchanges</option>' + state.config.signal_exchanges
     .map(exchange => `<option value="${esc(exchange)}">${esc(exchange)}</option>`).join("");
   filter.value = signals.exchange;
+  byId("signal-action").value = signals.action;
   updateSignalResults();
 }
 
@@ -567,11 +586,12 @@ async function loadSignals() {
   updateSignalStatus();
   try {
     const params = new URLSearchParams({count});
-    const exchange = signals.exchange;
+    const {exchange, action} = signals;
     if (exchange) params.set("exchange", exchange);
+    if (action) params.set("action", action);
     const {rows} = await request(`/api/signals?${params}`);
     signalCharts.metricsById.clear();
-    signals.result = {requested: count, rows, loadedExchange: exchange};
+    signals.result = {requested: count, rows, loadedExchange: exchange, loadedAction: action};
     cacheSignals();
   } catch (error) {
     signals.error = message(error);
@@ -842,8 +862,9 @@ document.addEventListener("change", event => {
     else { state.enabled.delete(input.dataset.source); if (state.open === input.dataset.source) state.open = ""; }
     syncSources();
     document.querySelector(`[data-source="${CSS.escape(input.dataset.source)}"]`)?.focus();
-  } else if (input.id === "signal-exchange") {
-    signals.exchange = input.value;
+  } else if (input.id === "signal-exchange" || input.id === "signal-action") {
+    if (input.id === "signal-exchange") signals.exchange = input.value;
+    else signals.action = input.value;
     signals.error = "";
     cacheSignals();
     updateSignalResults();

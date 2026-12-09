@@ -1,13 +1,13 @@
 "use strict";
 
 function signalChartSlug(row) {
-  if (row?.action !== "Listing" || typeof row.ticker !== "string" ||
+  if (!["Listing", "Delisting"].includes(row?.action) || typeof row.ticker !== "string" ||
       !/^[\p{L}\p{N}][\p{L}\p{M}\p{N}]*$/u.test(row.ticker)) return null;
 
-  let eventType;
-  if (row.market === "Spot" && ["Upbit", "Bithumb", "Binance"].includes(row.exchange)) eventType = "spot-listing";
-  else if (row.exchange === "Binance" && row.market === "Futures") eventType = "futures-listing";
-  else if (row.exchange === "Robinhood" && row.market === null) eventType = "wallet-listing";
+  let market;
+  if (row.market === "Spot" && ["Upbit", "Bithumb", "Binance"].includes(row.exchange)) market = "spot";
+  else if (row.exchange === "Binance" && row.market === "Futures") market = "futures";
+  else if (row.exchange === "Robinhood" && row.market === null && row.action === "Listing") market = "wallet";
   else return null;
 
   const timestamp = row.timestamp;
@@ -21,7 +21,7 @@ function signalChartSlug(row) {
   const ticker = row.ticker.toLowerCase();
   const tickerSlug = /^[a-z0-9]+$/.test(ticker) ? ticker :
     "u-" + Array.from(new TextEncoder().encode(ticker), byte => byte.toString(16).padStart(2, "0")).join("");
-  return `${row.exchange.toLowerCase()}-${eventType}-${tickerSlug}-${utc.slice(0, 10)}`;
+  return `${row.exchange.toLowerCase()}-${market}-${row.action.toLowerCase()}-${tickerSlug}-${utc.slice(0, 10)}`;
 }
 
 (() => {

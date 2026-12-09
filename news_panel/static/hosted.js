@@ -192,7 +192,12 @@ window.wirelogHosted = (() => {
       if (!Number.isSafeInteger(count) || count < 1) throw new Error("Enter a positive whole number of signals.");
       const exchange = url.searchParams.get("exchange");
       if (exchange && !config.signal_exchanges.includes(exchange)) throw new Error("Choose a supported exchange.");
-      return lookup("signals", exchange ? {count, exchange} : {count});
+      const action = url.searchParams.get("action");
+      if (action && !["Listing", "Delisting"].includes(action)) throw new Error("Choose a supported signal type.");
+      const spec = {count};
+      if (exchange) spec.exchange = exchange;
+      if (action) spec.action = action;
+      return lookup("signals", spec);
     }
     if (url.pathname === "/api/jobs") {
       if (data !== undefined) return dispatch(data);

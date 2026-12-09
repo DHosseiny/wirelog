@@ -17,6 +17,10 @@ test("matches the CryptoListing event for each supported signal type", () => {
     ["Robinhood", null, "wallet-listing"],
   ]) {
     assert.equal(chartSlug({...row, exchange, market}), `${exchange.toLowerCase()}-${type}-sapien-2026-12-07`);
+    if (market) {
+      assert.equal(chartSlug({...row, exchange, market, action: "Delisting"}),
+        `${exchange.toLowerCase()}-${market.toLowerCase()}-delisting-sapien-2026-12-07`);
+    }
   }
 });
 
@@ -29,7 +33,8 @@ test("matches UTC dates across midnight and CryptoListing's UTF-8 ticker encodin
 test("ignores unsupported events and malformed saved rows", () => {
   for (const fields of [
     {exchange: "Coinbase"}, {market: "Futures"}, {exchange: "Binance", market: "Alpha"},
-    {exchange: "Robinhood", market: "Spot"}, {action: "Listing (roadmap)"}, {action: "Delisting"},
+    {exchange: "Robinhood", market: "Spot"}, {action: "Listing (roadmap)"},
+    {exchange: "Robinhood", market: null, action: "Delisting"},
     {ticker: ""}, {ticker: "../abc"}, {ticker: "\u0301A"}, {ticker: ["SAPIEN"]},
     {timestamp: "2026-12-07"}, {timestamp: "2026-12-07T07:30:03"}, {timestamp: "2026-02-31T07:30:03Z"},
     {timestamp: "2026-12-07T07:30:03+99:99"}, {timestamp: null}, {exchange: "__proto__"},

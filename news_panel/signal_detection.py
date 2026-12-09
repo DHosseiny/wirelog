@@ -8,11 +8,15 @@ from .sources.base import HTTP
 
 ANNOUNCEMENTS_URL = "https://cryptolisting.ws/data/recent-announcements.json"
 CHART_EVENTS = {
-    ("Binance", "Spot"): "binance-spot-listing",
-    ("Binance", "Futures"): "binance-futures-listing",
-    ("Bithumb", "Spot"): "bithumb-spot-listing",
-    ("Upbit", "Spot"): "upbit-spot-listing",
-    ("Robinhood", None): "robinhood-wallet-listing",
+    ("Binance", "Spot", "Listing"): "binance-spot-listing",
+    ("Binance", "Spot", "Delisting"): "binance-spot-delisting",
+    ("Binance", "Futures", "Listing"): "binance-futures-listing",
+    ("Binance", "Futures", "Delisting"): "binance-futures-delisting",
+    ("Bithumb", "Spot", "Listing"): "bithumb-spot-listing",
+    ("Bithumb", "Spot", "Delisting"): "bithumb-spot-delisting",
+    ("Upbit", "Spot", "Listing"): "upbit-spot-listing",
+    ("Upbit", "Spot", "Delisting"): "upbit-spot-delisting",
+    ("Robinhood", None, "Listing"): "robinhood-wallet-listing",
 }
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -21,9 +25,9 @@ def fill_chart_detection_times(rows):
     """Fill missing detection times from matching public CryptoListing announcements."""
     wanted = defaultdict(list)
     for row in rows:
-        if row.get("detected_at") or row.get("action") != "Listing":
+        if row.get("detected_at"):
             continue
-        prefix = CHART_EVENTS.get((row.get("exchange"), row.get("market")))
+        prefix = CHART_EVENTS.get((row.get("exchange"), row.get("market"), row.get("action")))
         if not prefix or not isinstance(row.get("ticker"), str) or not row["ticker"]:
             continue
         try:

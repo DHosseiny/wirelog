@@ -2,6 +2,8 @@ import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from heapq import merge
+from itertools import islice
 from urllib.parse import urlsplit
 
 import requests
@@ -16,7 +18,7 @@ from .signal_detection import CHART_EVENTS, fill_chart_detection_times
 from .sources.base import HTTP
 
 
-FEED_URL = "https://t.me/s/NewListingsFeed"
+FEEDS = {"Listing": "NewListingsFeed", "Delisting": "DelistingsFeed"}
 CHART_INDEX_URL = "https://static.cryptolisting.ws/peaks.json"
 NOTICES = {
     "added to Robinhood assets": ("Robinhood", "Listing", None),
@@ -26,11 +28,15 @@ NOTICES = {
     "listed on Bithumb spot": ("Bithumb", "Listing", "Spot"),
     "listed on Coinbase spot": ("Coinbase", "Listing", "Spot"),
     "added to Coinbase roadmap": ("Coinbase", "Listing (roadmap)", None),
+    "delisted from Binance spot": ("Binance", "Delisting", "Spot"),
+    "delisted from Binance futures": ("Binance", "Delisting", "Futures"),
+    "delisted from Binance perps": ("Binance", "Delisting", "Futures"),
+    "delisted from Bithumb spot": ("Bithumb", "Delisting", "Spot"),
+    "delisted from Upbit spot": ("Upbit", "Delisting", "Spot"),
 }
 SIGNAL_EXCHANGES = sorted({fields[0] for fields in NOTICES.values()} | {"Upbit"})
 UPBIT = re.compile(r"listed on Upbit spot(?: \((?P<quotes>(?:KRW|BTC|USDT)(?:, *(?:KRW|BTC|USDT))*)\))?")
 HEADLINE = re.compile(r"(\$[^\s,・]+(?:,[ \t]*\$[^\s,・]+)*)[ \t]+([^・]+?)[ \t]*・?")
-POST_ID = re.compile(r"NewListingsFeed/([1-9][0-9]*)")
 # ECMAScript trimStart/trimEnd include the BOM and the Unicode space separators.
 JS_WHITESPACE = (
     "\t\n\v\f\r \xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff"
@@ -42,20 +48,28 @@ class SignalFeedError(RuntimeError):
     """An upstream source could not supply the data needed for a signal lookup."""
 
 
-def _published_charts(http, exchange):
+def _published_charts(http, exchange, action):
     try:
         index = http.get(CHART_INDEX_URL).json()
     except (requests.RequestException, ValueError) as exc:
         raise SignalFeedError("Could not load the CryptoListing.ws chart index. Try again.") from exc
     if not isinstance(index, dict) or any(not re.search(r"-\d{4}-\d{2}-\d{2}$", slug) for slug in index):
         raise SignalFeedError("CryptoListing.ws returned an invalid chart index. Try again.")
-    prefixes = tuple(event + "-" for (venue, _), event in CHART_EVENTS.items() if not exchange or venue == exchange)
-    return {slug for slug, peak in index.items() if peak and slug.startswith(prefixes)}
+    charts = {}
+    for kind in FEEDS:
+        if action and action != kind:
+            continue
+        prefixes = tuple(event + "-" for (venue, _, event_action), event in CHART_EVENTS.items()
+                         if event_action == kind and (not exchange or venue == exchange))
+        matches = {slug for slug, peak in index.items() if peak and slug.startswith(prefixes)}
+        if matches:
+            charts[kind] = matches
+    return charts
 
 
 def _chart_slug(row):
-    event = CHART_EVENTS.get((row["exchange"], row["market"]))
-    if row["action"] != "Listing" or not event:
+    event = CHART_EVENTS.get((row["exchange"], row["market"], row["action"]))
+    if not event:
         return None
     ticker = row["ticker"].lower()
     if not ticker.isascii():
@@ -91,7 +105,7 @@ def parse_signal(text):
     return {"ticker": tickers[0], "exchange": exchange, "action": action, "market": market, "currency": currency}
 
 
-def _page(content, exchange=None):
+def _page(content, exchange=None, action="Listing"):
     history = BeautifulSoup(content, "lxml", from_encoding="utf-8").select_one(".tgme_channel_history")
     if history is None:
         raise SignalFeedError("Telegram did not return the channel history.")
@@ -100,7 +114,7 @@ def _page(content, exchange=None):
         raise SignalFeedError("Telegram returned an unrecognized channel page.")
     rows = []
     for message in messages:
-        identity = POST_ID.fullmatch(message.get("data-post", ""))
+        identity = re.fullmatch(rf"{FEEDS[action]}/([1-9][0-9]*)", message.get("data-post", ""))
         if not identity:
             raise SignalFeedError("Telegram returned an invalid channel message ID.")
         body = message.select_one(".tgme_widget_message_text")
@@ -112,7 +126,7 @@ def _page(content, exchange=None):
             image.replace_with(image["alt"])
         text = body.get_text()
         fields = parse_signal(text)
-        if fields is None or (exchange is not None and fields["exchange"] != exchange):
+        if fields is None or fields["action"] != action or (exchange is not None and fields["exchange"] != exchange):
             continue
         published = message.select_one(".tgme_widget_message_date time[datetime]")
         try:
@@ -141,11 +155,15 @@ def _page(content, exchange=None):
 
 
 def _fill_listing_details(row):
+    urls = row.pop("_announcement_urls")
+    if row["action"] == "Delisting":
+        # Trading start times apply only to listing announcements.
+        row.update(detected_at=None, trade_times=None)
+        return row
     ticker, exchange = row["ticker"], row["exchange"]
     market, published = row["market"], row["timestamp"]
     listing_url = row["newlistings_url"]
     listing = listing_details(listing_url, ticker, exchange, market, published) if listing_url else None
-    urls = row.pop("_announcement_urls")
     if listing and listing.notice_url and listing.notice_url not in urls:
         urls.append(listing.notice_url)
     row["detected_at"] = listing.detected_at if listing else None
@@ -169,46 +187,49 @@ def _fill_listing_details(row):
     return row
 
 
-def collect_signals(count, exchange=None):
+def _feed_signals(http, exchange, action, charts):
+    url = f"https://t.me/s/{FEEDS[action]}"
+    first_chart_day = min(slug[-10:] for slug in charts)
+    seen = set()
+    before = None
+    while True:
+        try:
+            response = http.get(url, params={"before": before} if before else {})
+        except requests.Timeout as exc:
+            raise SignalFeedError("Telegram timed out. Try again.") from exc
+        except requests.RequestException as exc:
+            if exc.response is not None and exc.response.status_code == 429:
+                raise SignalFeedError("Telegram is rate limiting requests. Try again later.") from exc
+            raise SignalFeedError("Could not retrieve the Telegram channel. Try again.") from exc
+        batch, older = _page(response.content, exchange, action)
+        if older is not None and before is not None and older >= before:
+            raise SignalFeedError("Telegram history pagination stopped advancing.")
+        for row in sorted(batch, key=lambda row: row["id"], reverse=True):
+            if row["id"] in seen or (before is not None and row["id"] >= before):
+                continue
+            seen.add(row["id"])
+            if row["timestamp"][:10] < first_chart_day:
+                return
+            if _chart_slug(row) in charts:
+                yield row
+        if older is None:
+            return
+        before = older
+
+
+def collect_signals(count, exchange=None, action=None):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
     if exchange is not None and exchange not in SIGNAL_EXCHANGES:
         raise ValueError("Choose a supported exchange.")
-    rows = []
-    seen = set()
-    before = None
+    if action is not None and (not isinstance(action, str) or action not in FEEDS):
+        raise ValueError("Choose a supported signal type.")
     with HTTP() as http:
-        charts = _published_charts(http, exchange)
-        if not charts:
-            return {"rows": []}
-        first_chart_day = min(slug[-10:] for slug in charts)
-        while len(rows) < count:
-            try:
-                response = http.get(FEED_URL, params={"before": before} if before else {})
-            except requests.Timeout as exc:
-                raise SignalFeedError("Telegram timed out. Try again.") from exc
-            except requests.RequestException as exc:
-                if exc.response is not None and exc.response.status_code == 429:
-                    raise SignalFeedError("Telegram is rate limiting requests. Try again later.") from exc
-                raise SignalFeedError("Could not retrieve the Telegram channel. Try again.") from exc
-            batch, older = _page(response.content, exchange)
-            if older is not None and before is not None and older >= before:
-                raise SignalFeedError("Telegram history pagination stopped advancing.")
-            for row in sorted(batch, key=lambda row: row["id"], reverse=True):
-                if row["id"] in seen or (before is not None and row["id"] >= before):
-                    continue
-                seen.add(row["id"])
-                if row["timestamp"][:10] < first_chart_day:
-                    older = None
-                    break
-                if _chart_slug(row) not in charts:
-                    continue
-                rows.append(row)
-                if len(rows) == count:
-                    break
-            if older is None:
-                break
-            before = older
+        charts = _published_charts(http, exchange, action)
+        feeds = [_feed_signals(http, exchange, kind, matches) for kind, matches in charts.items()]
+        # Telegram IDs are local to each channel. Merge by publication time before applying the count.
+        newest = merge(*feeds, key=lambda row: datetime.fromisoformat(row["timestamp"]), reverse=True)
+        rows = list(islice(newest, count))
     with ThreadPoolExecutor(max_workers=4) as pool:
         rows = list(pool.map(_fill_listing_details, rows))
     fill_newlistings_detection_times(rows)

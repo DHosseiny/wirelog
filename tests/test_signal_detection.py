@@ -44,6 +44,13 @@ def test_fills_only_missing_rows_in_one_request(monkeypatch):
     assert rows[4]["detected_at"] is None
 
 
+def test_listing_and_delisting_for_the_same_ticker_use_their_own_detections(monkeypatch):
+    rows = [ROW.copy(), dict(ROW, action="Delisting")]
+    catalog(monkeypatch, {"events": [EVENT, dict(EVENT, type="spot_delisting", detected_at_us=BFC_US + 1)]})
+    detection.fill_chart_detection_times(rows)
+    assert [row["detected_at"] for row in rows] == ["2026-09-10T04:40:01.537571Z", "2026-09-10T04:40:01.537572Z"]
+
+
 def test_no_request_when_no_fallback_is_needed(monkeypatch):
     calls = catalog(monkeypatch, {"events": []})
     rows = [dict(ROW, detected_at="2026-09-10T04:40:02Z"), dict(ROW, exchange="Coinbase")]

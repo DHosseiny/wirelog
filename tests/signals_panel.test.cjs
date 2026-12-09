@@ -150,6 +150,7 @@ test("legacy signal snapshots restore the form without displaying unverified row
   const panel = await openPanel(false, storage);
   assert.match(panel.main.innerHTML, /id="signal-count"[^>]+value="7"/);
   assert.equal(panel.document.getElementById("signal-exchange").value, "Upbit");
+  assert.equal(panel.document.getElementById("signal-action").value, "Listing");
   assert.equal(panel.document.getElementById("signals-results").innerHTML, "");
   assert.equal(panel.preloads.length, 0);
 });
@@ -515,6 +516,57 @@ for (const isHosted of [false, true]) {
     assert.ok(legacy[0].includes(`href="${row.newlistings_url}"`));
   });
 
+  test(`${isHosted ? "hosted" : "local"} signal type filters rows and peak times alongside exchange`, async () => {
+    const storage = new Map(), requests = [], reports = [];
+    const delisting = {...row, action: "Delisting", text: "$B delisted from Upbit spot", ticker: "B"};
+    const rows = [row, delisting, {...delisting, id: 41, exchange: "Binance"}];
+    const request = async path => {
+      requests.push(path);
+      return {rows: requests.length === 1 ? rows : [delisting]};
+    };
+    let panel = await openPanel(isHosted, storage, request, (_, data, signal, foreground, report) => reports.push(report));
+    const field = id => panel.document.getElementById(id);
+    const posts = () => [...field("signals-results").innerHTML.matchAll(/href="https:\/\/t\.me\/([^"]+)"/g)].map(m => m[1]);
+    assert.match(panel.main.innerHTML, /id="signal-action">[\s\S]*>All<.*>Listings<.*>Delistings</);
+    assert.equal(field("signal-action").value, "Listing");
+    panel.change("signal-action", "");
+    field("signal-count").value = "3";
+    await panel.submit();
+    assert.deepEqual(posts(), ["NewListingsFeed/42", "DelistingsFeed/42", "DelistingsFeed/41"]);
+    for (const [index, ms] of [100, 300, 500].entries()) {
+      reports[index]([null, null, null, {label: "Peak 10 s", value: "1%", peakTimeMs: ms}]);
+    }
+    panel.change("signal-action", "Listing");
+    assert.deepEqual(posts(), ["NewListingsFeed/42"]);
+    assert.equal(field("signal-peak-median").textContent, "100 ms");
+    panel.change("signal-action", "Delisting");
+    assert.deepEqual(posts(), ["DelistingsFeed/42", "DelistingsFeed/41"]);
+    assert.equal(field("signal-peak-median").textContent, "400 ms");
+    panel.change("signal-exchange", "Upbit");
+    assert.equal(field("signal-peak-median").textContent, "300 ms");
+    assert.match(field("signals-status").textContent, /1 of 3 signals/);
+    if (isHosted) {
+      panel.location.hash = "#candles?coin=B";
+      await panel.navigate();
+      panel.location.hash = "#signals";
+      await panel.navigate();
+    } else {
+      panel = await openPanel(false, storage, request);
+    }
+    assert.equal(field("signal-action").value, "Delisting");
+    assert.deepEqual(posts(), ["DelistingsFeed/42"]);
+    panel.change("signal-action", "");
+    assert.deepEqual(posts(), ["NewListingsFeed/42", "DelistingsFeed/42"]);
+    panel.change("signal-action", "Delisting");
+    field("signal-count").value = "1";
+    await panel.submit();
+    assert.deepEqual(requests, ["/api/signals?count=3", "/api/signals?count=1&exchange=Upbit&action=Delisting"]);
+    assert.match(field("signals-status").textContent, /1 Upbit delisting signal/);
+    panel.change("signal-action", "Listing");
+    assert.deepEqual(posts(), []);
+    assert.match(field("signals-status").textContent, /Use Load signals/);
+  });
+
   test(`${isHosted ? "hosted" : "local"} exchange selection scopes lookups and filters loaded signals`, async () => {
     const requests = [];
     const binance = {...row, id: 41, text: "$B listed on Binance spot", exchange: "Binance"};
@@ -542,7 +594,7 @@ for (const isHosted of [false, true]) {
     panel.change("signal-exchange", "Upbit");
     assert.deepEqual(requests, []);
     await panel.submit();
-    assert.deepEqual(requests, ["/api/signals?count=3&exchange=Upbit"]);
+    assert.deepEqual(requests, ["/api/signals?count=3&exchange=Upbit&action=Listing"]);
     checkExchangeChoices("Upbit");
     assert.deepEqual(visibleIds(), [42, 40]);
     panel.change("signal-exchange", "");
@@ -551,7 +603,7 @@ for (const isHosted of [false, true]) {
     assert.deepEqual(visibleIds(), [42, 41, 40]);
     panel.change("signal-exchange", "Upbit");
     assert.deepEqual(visibleIds(), [42, 40]);
-    assert.match(field("signals-status").textContent, /2 of 3 signals/);
+    assert.match(field("signals-status").textContent, /2 of 3 listing signals/);
     if (isHosted) {
       panel.location.hash = "#candles?coin=B";
       await panel.navigate();
@@ -573,7 +625,8 @@ for (const isHosted of [false, true]) {
     checkExchangeChoices("Bithumb");
     assert.deepEqual(visibleIds(), []);
     assert.deepEqual(requests, [
-      "/api/signals?count=3&exchange=Upbit", "/api/signals?count=3", "/api/signals?count=3&exchange=Bithumb",
+      "/api/signals?count=3&exchange=Upbit&action=Listing", "/api/signals?count=3&action=Listing",
+      "/api/signals?count=3&exchange=Bithumb&action=Listing",
     ]);
   });
 
@@ -581,7 +634,7 @@ for (const isHosted of [false, true]) {
     const storage = new Map();
     let requests = 0;
     const request = async path => {
-      assert.equal(path, "/api/signals?count=3");
+      assert.equal(path, "/api/signals?count=3&action=Listing");
       requests++;
       if (requests === 1) throw Error("Telegram is unavailable");
       return {rows: [row]};
@@ -593,7 +646,7 @@ for (const isHosted of [false, true]) {
     await panel.submit();
     assert.equal(field("load-signals").textContent, "Retry");
     await panel.submit();
-    assert.match(field("signals-status").textContent, /Found 1 of 3 requested signals with CryptoListing\.ws charts in the available history/);
+    assert.match(field("signals-status").textContent, /Found 1 of 3 requested listing signals with CryptoListing\.ws charts in the available history/);
     const table = field("signals-results").innerHTML;
     const cells = [...table.matchAll(/<td>(.*?)<\/td>/gs)].map(match => match[1]);
     const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));

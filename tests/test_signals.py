@@ -19,6 +19,10 @@ from news_panel.app import create_app
     ("$FIGHT listed on Bithumb spot・", "FIGHT", "Bithumb", "Listing", "Spot", None),
     ("$ON, $SANC, $SQD listed on Bithumb spot", "ON", "Bithumb", "Listing", "Spot", None),
     ("$ONE listed on Coinbase spot ・", "ONE", "Coinbase", "Listing", "Spot", None),
+    ("$PYR delisted from Bithumb spot", "PYR", "Bithumb", "Delisting", "Spot", None),
+    ("$MANTRA delisted from Upbit spot", "MANTRA", "Upbit", "Delisting", "Spot", None),
+    ("$GLMR, $GNS delisted from Binance spot", "GLMR", "Binance", "Delisting", "Spot", None),
+    ("$PTB, $MITO delisted from Binance perps", "PTB", "Binance", "Delisting", "Futures", None),
     ("$AXIS, $PEARL added to Coinbase roadmap・", "AXIS", "Coinbase", "Listing (roadmap)", None, None),
     ("$REZ listed on Upbit spot", "REZ", "Upbit", "Listing", "Spot", None),
     ("$PYUSD listed on Upbit spot (KRW)・", "PYUSD", "Upbit", "Listing", "Spot", "KRW"),
@@ -28,7 +32,7 @@ from news_panel.app import create_app
      "USDT, USDC, TRY"),
     ("$BTC listed on Coinbase spot ・\nTrading BTC-USD", "BTC", "Coinbase", "Listing", "Spot", "USD"),
 ])
-def test_listing_headlines_and_first_ticker(headline, ticker, exchange, action, market, currency):
+def test_signal_headlines_and_first_ticker(headline, ticker, exchange, action, market, currency):
     assert signals.parse_signal(headline) == {
         "exchange": exchange, "action": action, "market": market, "ticker": ticker, "currency": currency,
     }
@@ -39,6 +43,7 @@ def test_listing_headlines_and_first_ticker(headline, ticker, exchange, action, 
     "$SANC listed on Upbit spot (BTC, EUR)", "$SANC listed on Upbit spot KRW", "$PREDICT listed on Binance pre-market・",
     "$XDC live on Robinhood spot・", "$ONE listed on Bybit perps", "$ONE delisted on Binance spot",
     "$ONE listed on Bithumb futures", "$ONE delisted on Bithumb spot",
+    "$ONE flagged as monitored for delisting on Binance spot", "$ONE added to caution trading on Upbit spot",
     "$ONE listed on Binance futures and alpha", "$ONE listed on Binance spot: tomorrow", "$ONE listed on binance spot",
     "Token ($ONE) listed on Coinbase spot", "$ONE, TWO listed on Coinbase spot", "$ONE, $TW_O listed on Coinbase spot",
     "$\u0301A listed on Binance futures", "$ONE! listed on Binance spot", "$ONE added to Coinbase roadmap・・",
@@ -48,8 +53,8 @@ def test_unsupported_or_malformed_headlines(headline):
     assert signals.parse_signal(headline) is None
 
 
-def message(message_id, body, timestamp="2026-11-13T04:46:42+00:00"):
-    return (f'<div class="tgme_widget_message" data-post="NewListingsFeed/{message_id}">'
+def message(message_id, body, timestamp="2026-11-13T04:46:42+00:00", channel="NewListingsFeed"):
+    return (f'<div class="tgme_widget_message" data-post="{channel}/{message_id}">'
             f'<div class="tgme_widget_message_text">{body}</div><span>100 views</span>edited '
             f'<a class="tgme_widget_message_date"><time datetime="{escape(timestamp)}">04:46</time></a></div>')
 
@@ -63,8 +68,8 @@ def chart_index(*listings, day="2026-11-13"):
     return {f"{listing}-{day}": [12.4, 54000, 0] for listing in listings}
 
 
-def mock_feeds(monkeypatch, pages, index=None, chart_events=()):
-    calls = SimpleNamespace(chart_index=0, cursors=[])
+def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None):
+    calls = SimpleNamespace(chart_index=0, cursors=[], delisting_cursors=[])
     if index is None:
         index = chart_index("upbit-spot-listing-one")
 
@@ -81,10 +86,14 @@ def mock_feeds(monkeypatch, pages, index=None, chart_events=()):
             response.status_code = 200
             response._content = index if isinstance(index, bytes) else json.dumps(index).encode()
             return response
-        assert url == "https://t.me/s/NewListingsFeed"
         cursor = (params or {}).get("before")
-        calls.cursors.append(cursor)
-        result = pages[cursor]
+        if url == "https://t.me/s/DelistingsFeed":
+            calls.delisting_cursors.append(cursor)
+            result = delistings[cursor]
+        else:
+            assert url == "https://t.me/s/NewListingsFeed"
+            calls.cursors.append(cursor)
+            result = pages[cursor]
         if isinstance(result, Exception):
             raise result
         return SimpleNamespace(content=result.encode("utf-8"))
@@ -240,6 +249,39 @@ def test_exchange_selection_collects_requested_matches_across_pages(tmp_path, mo
     assert calls.cursors == [None, 8, 6]
 
 
+def test_all_merges_channels_by_time_before_limiting_and_keeps_overlapping_ids(monkeypatch):
+    index = chart_index("upbit-spot-listing-one", "upbit-spot-listing-two", "bithumb-spot-delisting-pyr")
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(41, "$TWO listed on Upbit spot"), message(42, "$ONE listed on Upbit spot",
+                   "2026-11-13T05:30:00Z"), before=41),
+    }, index, delistings={
+        None: page(message(42, "$PYR delisted from Bithumb spot", "2026-11-13T05:00:00Z", "DelistingsFeed"), before=42),
+    })
+    rows = signals.collect_signals(2)["rows"]
+    assert [(row["id"], row["action"], row["ticker"]) for row in rows] == [
+        (42, "Listing", "ONE"), (42, "Delisting", "PYR")]
+    assert calls.cursors == calls.delisting_cursors == [None]
+
+
+def test_action_selection_scopes_history_and_combines_with_exchange(tmp_path, monkeypatch):
+    index = chart_index("binance-spot-listing-one", "binance-futures-delisting-ptb", "bithumb-spot-delisting-pyr")
+    calls = mock_feeds(monkeypatch, {None: page(message(9, "$ONE listed on Binance spot"))}, index, delistings={
+        None: page(message(8, "$PYR delisted from Bithumb spot", channel="DelistingsFeed"),
+                   message(7, "$ONE delisted from Binance spot", channel="DelistingsFeed"), before=7),
+        7: page(message(6, "$PTB, $MITO delisted from Binance perps", channel="DelistingsFeed"), before=6),
+    })
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        assert client.get("/api/signals?action=unknown").status_code == 422
+        response = client.get("/api/signals?count=1&exchange=Binance&action=Delisting")
+        row, = response.json()["rows"]
+        assert (row["ticker"], row["action"], row["market"]) == ("PTB", "Delisting", "Futures")
+        assert row["trade_times"] is None and "_announcement_urls" not in row
+        assert calls.cursors == [] and calls.delisting_cursors == [None, 7]
+        listing, = client.get("/api/signals?count=1&action=Listing").json()["rows"]
+        assert listing["ticker"] == "ONE" and listing["action"] == "Listing"
+        assert calls.cursors == [None] and calls.delisting_cursors == [None, 7]
+
+
 def test_chart_matches_exchange_market_first_ticker_and_utc_day(monkeypatch):
     index = chart_index("binance-futures-listing-u-61cc81", day="2026-11-12")
     index.update(chart_index("binance-spot-listing-wrongmarket", "upbit-spot-listing-wrongexchange",
@@ -264,8 +306,8 @@ def test_chart_matches_exchange_market_first_ticker_and_utc_day(monkeypatch):
 def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch, exchange):
     index = chart_index("upbit-spot-listing-sapien", "bithumb-spot-delisting-pyr")
     calls = mock_feeds(monkeypatch, {}, index)
-    assert signals.collect_signals(100, exchange) == {"rows": []}
-    assert calls.cursors == []
+    assert signals.collect_signals(100, exchange, "Listing") == {"rows": []}
+    assert calls.cursors == calls.delisting_cursors == []
 
 
 def test_keeps_the_whole_oldest_indexed_utc_day_without_requesting_earlier_pages(monkeypatch):
@@ -320,9 +362,10 @@ def test_bad_upstream_is_reported(monkeypatch, pages, error):
 def test_api_default_count_validation_and_upstream_error(tmp_path, monkeypatch):
     counts = []
 
-    def collect(count, exchange=None):
+    def collect(count, exchange=None, action=None):
         counts.append(count)
         assert exchange is None
+        assert action is None
         if count == 7:
             raise signals.SignalFeedError("Telegram is rate limiting requests. Try again later.")
         return {"rows": []}
