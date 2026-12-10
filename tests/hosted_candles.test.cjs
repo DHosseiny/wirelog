@@ -98,7 +98,7 @@ test("the signals tab dispatches once and reads the requested rows after initial
     if (path.endsWith("signals.yml/dispatches")) {
       dispatches++;
       assert.equal(options.method, "POST");
-      assert.deepEqual(JSON.parse(options.body), {ref: "main", inputs: {request: '{"count":37,"exchange":"Upbit","action":"Delisting"}'}});
+      assert.deepEqual(JSON.parse(options.body), {ref: "main", inputs: {request: '{"count":37,"exchange":"Upbit","action":"Delisting","ticker_count":"multi"}'}});
       return Response.json({workflow_run_id: 902});
     }
     if (path.endsWith("actions/runs/902")) {
@@ -110,7 +110,7 @@ test("the signals tab dispatches once and reads the requested rows after initial
     assert.equal(path, "/repos/owner/wirelog/contents/signals/902.json");
     return Response.json({rows});
   });
-  const lookup = app.request("/api/signals?count=37&exchange=Upbit&action=Delisting");
+  const lookup = app.request("/api/signals?count=37&exchange=Upbit&action=Delisting&ticker_count=multi");
   app.cancelCandles();
   const result = await lookup;
   assert.deepEqual(result.rows, rows);
@@ -157,6 +157,7 @@ test("signals lookup rejects invalid counts before dispatch and surfaces archive
   }
   await assert.rejects(app.request("/api/signals?exchange=Unknown"), /supported exchange/);
   await assert.rejects(app.request("/api/signals?action=Unknown"), /supported signal type/);
+  await assert.rejects(app.request("/api/signals?ticker_count=unknown"), /supported ticker count/);
   await assert.rejects(app.request("/api/signals"), /Telegram is unavailable/);
 });
 

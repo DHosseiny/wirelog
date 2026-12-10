@@ -10,7 +10,9 @@ Wirelog can read timestamps from X/Twitter posts, Discord messages, Truth Social
 
 **Listing Signals** opens with the last successful query. The hosted panel reads the shared GitHub archive. The local panel restores the last query saved in your browser.
 
-Open **Listing Signals**, enter a count (default **20**), choose an exchange and a **Signal type**, then choose **Load signals**. The default is **Listings**. Choose **Delistings** for removals or **All** to combine the [listings](https://t.me/s/NewListingsFeed) and [delistings](https://t.me/s/DelistingsFeed) feeds, newest first. Wirelog collects signals with a published CryptoListing.ws chart until it fills the requested count or reaches the start of chart coverage. Changing either filter updates the current rows immediately. Choose **Load signals** again to fetch the requested count for the new selection.
+Open **Listing Signals**, enter a count (default **20**), and choose an exchange and a **Signal type**. The default is **Listings**. Choose **Delistings** for removals or **All** to combine the [listings](https://t.me/s/NewListingsFeed) and [delistings](https://t.me/s/DelistingsFeed) feeds, newest first.
+
+**Ticker count** defaults to **All**. Choose **Single ticker** for headlines naming one coin or **Multi ticker** for headlines naming two or more distinct coins. Changing any filter updates the current rows immediately. Choose **Load signals** to fetch matching signals with published CryptoListing.ws charts until Wirelog fills the requested count or reaches the start of chart coverage.
 
 Wirelog recognizes Bithumb spot listings alongside the Listing Trader bot’s headline rules for Binance spot, futures and Alpha 2.0, Coinbase spot and roadmap, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.
 
@@ -22,7 +24,7 @@ The **Currency** column shows the quote currencies for the row’s ticker, such 
 
 Scroll right to see the chart’s detection price, retrace, four peak measurements and three post-detection returns. Each column includes the supporting price or time shown by CryptoListing.ws. A dash marks an unavailable metric.
 
-**Total best peak time** above the table is the median time from detection to peak across the four Peak columns. The **10 s**, **1 min**, **1 h** and **24 h** summaries each count signals with a published peak time for that period. The summaries update as chart data downloads and when you filter by exchange or signal type. A chart can contribute even if its visual fails to render. The overall median counts each distinct peak time once per signal, even when several columns show the same peak.
+**Total best peak time** above the table is the median time from detection to peak across the four Peak columns. The **10 s**, **1 min**, **1 h** and **24 h** summaries each count signals with a published peak time for that period. The summaries update as chart data downloads and when you filter by exchange, signal type, or ticker count. A chart can contribute even if its visual fails to render. The overall median counts each distinct peak time once per signal, even when several columns show the same peak.
 
 **Trade delay (ms)** sets the entry time after detection and defaults to **600**. Once the chart data for the displayed signals has loaded, changing the delay immediately updates **Average profit**. For a median peak time of 17 seconds and a delay of 600 ms, Wirelog calculates each signal’s return from its price at 600 ms to its price at 17 seconds, then averages those returns with equal weight per signal. Both prices use the latest chart trade or completed candle close available at that moment. Listings use long returns and delistings use short returns, before fees. The count shows how many signals had prices at both times. A peak earlier than the delay is marked **peak before entry**.
 

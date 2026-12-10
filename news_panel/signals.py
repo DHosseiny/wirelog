@@ -102,7 +102,8 @@ def parse_signal(text):
         currency = ", ".join(dict.fromkeys(code.strip() for code in upbit["quotes"].split(",")))
     else:
         currency = listing_currency(body, tickers[0], tickers[1:])
-    return {"ticker": tickers[0], "exchange": exchange, "action": action, "market": market, "currency": currency}
+    return {"ticker": tickers[0], "ticker_count": len(set(tickers)), "exchange": exchange,
+            "action": action, "market": market, "currency": currency}
 
 
 def _page(content, exchange=None, action="Listing"):
@@ -217,18 +218,24 @@ def _feed_signals(http, exchange, action, charts):
         before = older
 
 
-def collect_signals(count, exchange=None, action=None):
+def collect_signals(count, exchange=None, action=None, ticker_count=None):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
     if exchange is not None and exchange not in SIGNAL_EXCHANGES:
         raise ValueError("Choose a supported exchange.")
     if action is not None and (not isinstance(action, str) or action not in FEEDS):
         raise ValueError("Choose a supported signal type.")
+    if ticker_count not in (None, "single", "multi"):
+        raise ValueError("Choose a supported ticker count.")
     with HTTP() as http:
         charts = _published_charts(http, exchange, action)
         feeds = [_feed_signals(http, exchange, kind, matches) for kind, matches in charts.items()]
         # Telegram IDs are local to each channel. Merge by publication time before applying the count.
         newest = merge(*feeds, key=lambda row: datetime.fromisoformat(row["timestamp"]), reverse=True)
+        if ticker_count == "single":
+            newest = (row for row in newest if row["ticker_count"] == 1)
+        elif ticker_count == "multi":
+            newest = (row for row in newest if row["ticker_count"] > 1)
         rows = list(islice(newest, count))
     with ThreadPoolExecutor(max_workers=4) as pool:
         rows = list(pool.map(_fill_listing_details, rows))

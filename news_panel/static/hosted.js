@@ -215,9 +215,12 @@ window.wirelogHosted = (() => {
       if (exchange && !config.signal_exchanges.includes(exchange)) throw new Error("Choose a supported exchange.");
       const action = url.searchParams.get("action");
       if (action && !["Listing", "Delisting"].includes(action)) throw new Error("Choose a supported signal type.");
+      const tickerCount = url.searchParams.get("ticker_count");
+      if (tickerCount && !["single", "multi"].includes(tickerCount)) throw new Error("Choose a supported ticker count.");
       const spec = {count};
       if (exchange) spec.exchange = exchange;
       if (action) spec.action = action;
+      if (tickerCount) spec.ticker_count = tickerCount;
       return lookup("signals", spec);
     }
     if (url.pathname === "/api/jobs") {

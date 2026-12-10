@@ -117,9 +117,10 @@ def create_app(root=None, sheets=None, adapters=None):
                 "signal_exchanges": SIGNAL_EXCHANGES}
 
     @app.get("/api/signals")
-    def signals(count: int = Query(20, ge=1), exchange: str | None = None, action: str | None = None):
+    def signals(count: int = Query(20, ge=1), exchange: str | None = None, action: str | None = None,
+                ticker_count: str | None = None):
         try:
-            return collect_signals(count, exchange, action)
+            return collect_signals(count, exchange, action, ticker_count)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except SignalFeedError as exc:

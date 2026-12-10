@@ -114,7 +114,7 @@ test("opening Signals restores old and new hosted results without dispatching a 
   const delisting = {...row, action: "Delisting"};
   const archived = [
     {runId: "9", rows: [row, delisting]},
-    {runId: "10", rows: [], query: {count: 7, exchange: "Upbit", action: "Delisting"}},
+    {runId: "10", rows: [], query: {count: 7, exchange: "Upbit", action: "Delisting", ticker_count: "multi"}},
   ];
   const reads = [];
   const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: id => {
@@ -123,6 +123,7 @@ test("opening Signals restores old and new hosted results without dispatching a 
   }});
   const field = id => panel.document.getElementById(id);
   assert.equal(field("signal-action").value, "");
+  assert.equal(field("signal-ticker-count").value, "");
   assert.match(field("signals-results").innerHTML, /NewListingsFeed\/42/);
   assert.match(field("signals-results").innerHTML, /DelistingsFeed\/42/);
   panel.location.hash = "#candles";
@@ -133,7 +134,8 @@ test("opening Signals restores old and new hosted results without dispatching a 
   assert.match(panel.main.innerHTML, /id="signal-count"[^>]+value="7"/);
   assert.equal(field("signal-exchange").value, "Upbit");
   assert.equal(field("signal-action").value, "Delisting");
-  assert.match(field("signals-status").textContent, /Found 0 of 7 requested Upbit delisting signals/);
+  assert.equal(field("signal-ticker-count").value, "multi");
+  assert.match(field("signals-status").textContent, /Found 0 of 7 requested Upbit multi-ticker delisting signals/);
 });
 
 test("an archive read that finishes after navigation leaves the current page open", async () => {
@@ -158,6 +160,50 @@ test("a fresh local tab restores the last query even if the original tab changed
   assert.equal(reopened.document.getElementById("signal-action").value, "Listing");
   assert.match(reopened.document.getElementById("signals-status").textContent, /Found 1 of 4 requested Upbit listing signals/);
   assert.match(reopened.document.getElementById("signals-results").innerHTML, /NewListingsFeed\/42/);
+});
+
+test("ticker count filters loaded signals by coin, combines with other filters and scopes the next lookup", async () => {
+  const single = {...row, id: 43, text: "$甲 listed on Upbit spot (KRW, BTC, USDT)・\nSee also $B and $C"};
+  const delisting = {...row, id: 44, text: "$甲, $B delisted from Upbit spot", action: "Delisting", ticker_count: 2};
+  const repeated = {...row, id: 45, text: "$甲, $甲 listed on Binance spot", exchange: "Binance"};
+  const rows = [row, single, delisting, repeated];
+  const storage = new Map(), queries = [];
+  const request = async path => {
+    queries.push(Object.fromEntries(new URL(path, "https://wirelog.test").searchParams));
+    return {rows: queries.length === 1 ? rows : [single]};
+  };
+  let panel = await openPanel(false, storage, request);
+  const field = id => panel.document.getElementById(id);
+  const visible = () => [...field("signals-results").innerHTML.matchAll(/href="https:\/\/t\.me\/\w+\/(\d+)"/g)]
+    .map(match => Number(match[1]));
+  const picker = panel.main.innerHTML.match(/<select id="signal-ticker-count">([\s\S]*?)<\/select>/);
+  assert.ok(picker);
+  assert.deepEqual([...picker[1].matchAll(/<option value="([^"]*)"/g)].map(match => match[1]).sort(), ["", "multi", "single"]);
+  assert.equal(field("signal-ticker-count").value, "");
+  panel.change("signal-action", "");
+  field("signal-count").value = "4";
+  await panel.submit();
+  assert.deepEqual(visible(), [42, 43, 44, 45]);
+  panel.change("signal-ticker-count", "multi");
+  assert.deepEqual(visible(), [42, 44]);
+  assert.deepEqual(Array.from(panel.preloads.at(-1).rows, item => item.id), [42, 44]);
+  panel.change("signal-action", "Delisting");
+  assert.deepEqual(visible(), [44]);
+  panel.change("signal-ticker-count", "single");
+  assert.deepEqual(visible(), []);
+  panel.change("signal-action", "Listing");
+  assert.deepEqual(visible(), [43, 45]);
+  panel.change("signal-exchange", "Upbit");
+  assert.deepEqual(visible(), [43]);
+  panel.change("signal-ticker-count", "");
+  assert.deepEqual(visible(), [42, 43]);
+  panel.change("signal-ticker-count", "single");
+  panel = await openPanel(false, storage, request);
+  assert.equal(field("signal-ticker-count").value, "single");
+  assert.deepEqual(visible(), [43]);
+  field("signal-count").value = "1";
+  await panel.submit();
+  assert.deepEqual(queries, [{count: "4"}, {count: "1", action: "Listing", exchange: "Upbit", ticker_count: "single"}]);
 });
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {

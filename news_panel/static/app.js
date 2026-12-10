@@ -203,7 +203,9 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const signals = {count: "20", exchange: "", action: "Listing", delayMs: 600, result: null, visibleRows: [], loading: false, error: ""};
+const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", delayMs: 600,
+  result: null, visibleRows: [], loading: false, error: ""};
+const signalFilterFields = {"signal-exchange": "exchange", "signal-action": "action", "signal-ticker-count": "tickerCount"};
 const signalChartBatchSize = 20;
 const signalCharts = {session: null, preloaded: 0, mounted: new Map(), measurementsById: new Map()};
 const signalCacheKey = "wirelog.listingSignals";
@@ -211,7 +213,7 @@ const signalCacheVersion = 2;
 function cacheSignals(freshLookup = false) {
   if (hosted || !signals.result) return;
   const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
-    exchange: signals.exchange, action: signals.action, delayMs: signals.delayMs});
+    exchange: signals.exchange, action: signals.action, tickerCount: signals.tickerCount, delayMs: signals.delayMs});
   try { sessionStorage.setItem(signalCacheKey, snapshot); } catch { /* Storage is optional. */ }
   if (freshLookup) {
     try { localStorage.setItem(signalCacheKey, snapshot); } catch { /* Keep the tab's copy. */ }
@@ -230,6 +232,7 @@ function restoreLocalSignals() {
   signals.count = String(saved.requested);
   signals.exchange = saved.exchange || "";
   signals.action = saved.action ?? signals.action;
+  signals.tickerCount = saved.tickerCount || "";
   if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
   signals.error = "";
   signalCharts.measurementsById.clear();
@@ -421,10 +424,21 @@ function signalTable(rows) {
     <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot"></div></section>`;
 }
 
+function matchesTickerCount(row, selection) {
+  if (!selection) return true;
+  let count = row.ticker_count;
+  if (count == null) {
+    // Older saved rows store the original headline and only the first ticker.
+    const tickers = row.text?.trimStart().match(/^\$[^\s,・]+(?:,[ \t]*\$[^\s,・]+)*/)?.[0];
+    count = tickers ? new Set(tickers.split(/,[ \t]*/)).size : 0;
+  }
+  return selection === "single" ? count === 1 : count > 1;
+}
+
 function updateSignalResults(refresh = false) {
   const rows = signals.result?.rows || [];
   const visible = rows.filter(row => (!signals.exchange || row.exchange === signals.exchange) &&
-    (!signals.action || row.action === signals.action));
+    (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount));
   const sameRows = signalCharts.session && visible.length === signals.visibleRows.length &&
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
   if (!sameRows || refresh) {
@@ -587,23 +601,24 @@ function updateSignalStatus(visibleCount) {
   button.disabled = signals.loading;
   button.textContent = signals.loading ? "Loading…" : signals.error ? "Retry" : "Load signals";
   byId("signal-count").disabled = signals.loading;
-  byId("signal-exchange").disabled = signals.loading;
-  byId("signal-action").disabled = signals.loading;
+  for (const id of Object.keys(signalFilterFields)) byId(id).disabled = signals.loading;
   const status = byId("signals-status");
   status.classList.toggle("error-box", Boolean(signals.error));
   if (signals.error) status.textContent = signals.error;
   else if (signals.loading) status.textContent = hosted ? "Collecting signals through GitHub Actions…" : "Collecting signals from Telegram…";
   else if (signals.result) {
-    const {rows, requested, loadedExchange, loadedAction} = signals.result;
-    const {exchange, action} = signals;
+    const {rows, requested, loadedExchange, loadedAction, loadedTickerCount} = signals.result;
+    const {exchange, action, tickerCount} = signals;
     const filters = [];
     if (exchange && exchange !== loadedExchange) filters.push(exchange);
     if (action && action !== loadedAction) filters.push(action + "s");
+    if (tickerCount && tickerCount !== loadedTickerCount) filters.push(tickerCount + "-ticker");
     if (filters.length && !visibleCount) {
       status.textContent = "No matching signals in the loaded results. Use Load signals to fetch them.";
       return;
     }
-    const scope = (loadedExchange ? loadedExchange + " " : "") + (loadedAction ? loadedAction.toLowerCase() + " " : "");
+    const scope = (loadedExchange ? loadedExchange + " " : "") + (loadedTickerCount ? loadedTickerCount + "-ticker " : "") +
+      (loadedAction ? loadedAction.toLowerCase() + " " : "");
     const total = `${number(rows.length)} ${scope}${rows.length === 1 ? "signal" : "signals"}`;
     const summary = filters.length ? `Showing ${number(visibleCount)} of ${total} · ${filters.join(" · ")}` : total;
     if (rows.length < requested) {
@@ -625,7 +640,9 @@ async function signalsPage(version) {
         signals.count = String(query?.count || rows.length || 20);
         signals.exchange = query?.exchange || "";
         signals.action = query?.action || "";
-        signals.result = {rows, runId, requested: query?.count, loadedExchange: signals.exchange, loadedAction: signals.action};
+        signals.tickerCount = query?.ticker_count || "";
+        signals.result = {rows, runId, requested: query?.count, loadedExchange: signals.exchange,
+          loadedAction: signals.action, loadedTickerCount: signals.tickerCount};
         signals.error = "";
         signalCharts.measurementsById.clear();
       }
@@ -641,6 +658,9 @@ async function signalsPage(version) {
     <div><label class="field-name" for="signal-action">Signal type</label><select id="signal-action">
       <option value="">All</option><option value="Listing">Listings</option><option value="Delisting">Delistings</option>
     </select></div>
+    <div><label class="field-name" for="signal-ticker-count">Ticker count</label><select id="signal-ticker-count">
+      <option value="">All</option><option value="single">Single ticker</option><option value="multi">Multi ticker</option>
+    </select></div>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
     <div><label class="field-name" for="signal-delay">Trade delay (ms)</label>
     <div class="number-box"><input type="number" id="signal-delay" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div></div>
@@ -648,8 +668,7 @@ async function signalsPage(version) {
   const filter = byId("signal-exchange");
   filter.innerHTML = '<option value="">All exchanges</option>' + state.config.signal_exchanges
     .map(exchange => `<option value="${esc(exchange)}">${esc(exchange)}</option>`).join("");
-  filter.value = signals.exchange;
-  byId("signal-action").value = signals.action;
+  for (const [id, field] of Object.entries(signalFilterFields)) byId(id).value = signals[field];
   updateSignalResults();
 }
 
@@ -667,12 +686,14 @@ async function loadSignals() {
   updateSignalStatus();
   try {
     const params = new URLSearchParams({count});
-    const {exchange, action} = signals;
+    const {exchange, action, tickerCount} = signals;
     if (exchange) params.set("exchange", exchange);
     if (action) params.set("action", action);
+    if (tickerCount) params.set("ticker_count", tickerCount);
     const {rows, runId} = await request(`/api/signals?${params}`);
     signalCharts.measurementsById.clear();
-    signals.result = {requested: count, rows, loadedExchange: exchange, loadedAction: action, runId, savedAt: Date.now()};
+    signals.result = {requested: count, rows, loadedExchange: exchange, loadedAction: action,
+      loadedTickerCount: tickerCount, runId, savedAt: Date.now()};
     cacheSignals(true);
   } catch (error) {
     signals.error = message(error);
@@ -980,9 +1001,8 @@ document.addEventListener("change", event => {
     else { state.enabled.delete(input.dataset.source); if (state.open === input.dataset.source) state.open = ""; }
     syncSources();
     document.querySelector(`[data-source="${CSS.escape(input.dataset.source)}"]`)?.focus();
-  } else if (input.id === "signal-exchange" || input.id === "signal-action") {
-    if (input.id === "signal-exchange") signals.exchange = input.value;
-    else signals.action = input.value;
+  } else if (Object.hasOwn(signalFilterFields, input.id)) {
+    signals[signalFilterFields[input.id]] = input.value;
     signals.error = "";
     cacheSignals();
     updateSignalResults();

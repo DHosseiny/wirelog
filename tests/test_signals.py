@@ -33,9 +33,9 @@ from news_panel.app import create_app
     ("$BTC listed on Coinbase spot ・\nTrading BTC-USD", "BTC", "Coinbase", "Listing", "Spot", "USD"),
 ])
 def test_signal_headlines_and_first_ticker(headline, ticker, exchange, action, market, currency):
-    assert signals.parse_signal(headline) == {
-        "exchange": exchange, "action": action, "market": market, "ticker": ticker, "currency": currency,
-    }
+    row = signals.parse_signal(headline)
+    assert (row["ticker"], row["exchange"], row["action"], row["market"], row["currency"]) == (
+        ticker, exchange, action, market, currency)
 
 
 @pytest.mark.parametrize("headline", [
@@ -117,7 +117,7 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     assert [row["id"] for row in rows] == [42, 41, 38]
     assert rows[1]["exchange"] == "Bithumb" and rows[1]["ticker"] == "FIGHT"
     assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
-                       "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "exchange": "Upbit",
+                       "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "ticker_count": 2, "exchange": "Upbit",
                        "action": "Listing", "market": "Spot", "currency": "KRW",
                        "announcement_url": None, "newlistings_url": None, "detected_at": None, "trade_times": None}
 
@@ -282,6 +282,22 @@ def test_action_selection_scopes_history_and_combines_with_exchange(tmp_path, mo
         assert calls.cursors == [None] and calls.delisting_cursors == [None, 7]
 
 
+def test_ticker_count_filters_headline_coins_before_limiting_results(tmp_path, monkeypatch):
+    index = chart_index("upbit-spot-listing-one", "upbit-spot-listing-two")
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(3, "$ONE, $ONE listed on Upbit spot (KRW, BTC)<br>$OTHER mentioned"), before=3),
+        3: page(message(2, "$TWO, $三, $FOUR listed on Upbit spot (KRW)")),
+    }, index)
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        params = {"count": 1, "exchange": "Upbit", "action": "Listing"}
+        assert client.get("/api/signals", params={**params, "ticker_count": "unknown"}).status_code == 422
+        single, = client.get("/api/signals", params={**params, "ticker_count": "single"}).json()["rows"]
+        assert (single["ticker"], single["ticker_count"]) == ("ONE", 1)
+        multi, = client.get("/api/signals", params={**params, "ticker_count": "multi"}).json()["rows"]
+        assert (multi["ticker"], multi["ticker_count"]) == ("TWO", 3)
+    assert calls.cursors == [None, None, 3]
+
+
 def test_chart_matches_exchange_market_first_ticker_and_utc_day(monkeypatch):
     index = chart_index("binance-futures-listing-u-61cc81", day="2026-11-12")
     index.update(chart_index("binance-spot-listing-wrongmarket", "upbit-spot-listing-wrongexchange",
@@ -362,10 +378,11 @@ def test_bad_upstream_is_reported(monkeypatch, pages, error):
 def test_api_default_count_validation_and_upstream_error(tmp_path, monkeypatch):
     counts = []
 
-    def collect(count, exchange=None, action=None):
+    def collect(count, exchange=None, action=None, ticker_count=None):
         counts.append(count)
         assert exchange is None
         assert action is None
+        assert ticker_count is None
         if count == 7:
             raise signals.SignalFeedError("Telegram is rate limiting requests. Try again later.")
         return {"rows": []}

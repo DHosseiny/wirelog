@@ -10,7 +10,8 @@ def lookup(raw):
         request = json.loads(raw)
     except (TypeError, ValueError):
         return {"error": "Enter a valid JSON signals request."}
-    if not isinstance(request, dict) or "count" not in request or request.keys() - {"count", "exchange", "action"}:
+    allowed = {"count", "exchange", "action", "ticker_count"}
+    if not isinstance(request, dict) or "count" not in request or request.keys() - allowed:
         return {"error": "Provide a signal count."}
     try:
         return {**collect_signals(**request), "query": request}
