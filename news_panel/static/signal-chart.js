@@ -27,7 +27,7 @@ function signalChartSlug(row) {
 (() => {
   const templateUrl = new URL("signal-chart.html.txt", document.currentScript.src);
   const assets = "https://static.cryptolisting.ws";
-  const peakStats = {"10 s": "peak_10s", "1 min": "peak_1m", "1 h": "peak_1h", "24 h": "peak_24h"};
+  const peakPeriods = {"10s": "10 s", "1m": "1 min", "1h": "1 h", "24h": "24 h"};
   let templateRequest, current;
 
   function template() {
@@ -89,16 +89,85 @@ function signalChartSlug(row) {
     };
   }
 
+  function chartPrice(price) {
+    if (!Number.isFinite(price) || price <= 0) return "";
+    if (price >= 100) return price.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    return price >= 1 ? price.toFixed(4) : price.toPrecision(4);
+  }
+
+  function peakOffset(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    if (ms < 1000) return `+${Math.round(ms)} ms`;
+    if (ms < 59950) return `+${(ms / 1000).toFixed(1)} s`;
+    if (ms < 3599500) {
+      const seconds = Math.round(ms / 1000);
+      return `+${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+    }
+    const minutes = Math.round(ms / 60000);
+    return `+${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  }
+
+  function chartMeasurement(doc) {
+    const stats = doc.stats || {};
+    const p0 = stats.p0 ?? doc.mk?.pre?.[1] * doc.mk?.q;
+    const before = stats.last_before_ms;
+    let lastTrade = "";
+    if (Number.isFinite(before)) {
+      const ms = Math.abs(before);
+      const offset = ms < 1000 ? `${ms.toFixed(ms < 10 ? 3 : 0)} ms` : `${(ms / 1000).toFixed(3)} s`;
+      lastTrade = `last trade ${before < 0 ? "−" : "+"}${offset}`;
+    }
+    function percentMetric(label, percent, detail) {
+      if (!Number.isFinite(percent)) return {label, value: "n/a", detail, direction: ""};
+      const value = `${percent < 0 ? "−" : "+"}${Math.abs(percent).toFixed(1)}%`;
+      return {label, value, detail, direction: percent < 0 ? "down" : "up"};
+    }
+    const extreme = doc.short ? "Low" : "Peak";
+    const pending = doc.encours ? "collecting" : "";
+    const retrace = stats.peak_1h && stats.p_1h != null ? stats.dd_from_peak_1h_pct : null;
+    const metrics = [
+      {label: "Price at detection", value: chartPrice(p0) || "n/a", detail: lastTrade, direction: ""},
+      percentMetric("Retrace from 1 h " + extreme.toLowerCase(), retrace, Number.isFinite(retrace) ? "" : pending),
+    ];
+    const peakTimes = {};
+    for (const [period, label] of Object.entries(peakPeriods)) {
+      const peak = stats["peak_" + period];
+      if (Number.isFinite(peak?.at_ms) && peak.at_ms >= 0) peakTimes[period] = peak.at_ms;
+      const detail = peak ? [chartPrice(peak.price), peakOffset(peak.at_ms)].filter(Boolean).join(" · ") : pending;
+      metrics.push(percentMetric(extreme + " " + label, peak?.pct, detail));
+    }
+    for (const [period, label] of [["5m", "5 min"], ["1h", "1 h"], ["24h", "24 h"]]) {
+      const price = stats["p_" + period];
+      const percent = Number.isFinite(price) && price > 0 && p0 > 0 ? (price / p0 - 1) * 100 : null;
+      const coverage = Number.isFinite(stats.coverage_s) ? (stats.coverage_s / 3600).toFixed(1) + " h of data" : "";
+      metrics.push(percentMetric("After " + label, percent, chartPrice(price) || coverage));
+    }
+    return {metrics, peakTimes, profitAt: chartProfitLookup(doc)};
+  }
+
   function chartSession(signal) {
-    let index, running = 0;
+    let running = 0;
     const charts = new Map(), queue = [];
     async function json(path) {
-      const response = await fetch(assets + path, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
-        credentials: "omit", referrerPolicy: "no-referrer", cache: "no-cache",
-      });
-      if (!response.ok) throw new Error("Could not load the CryptoListing.ws chart.");
-      return response.json();
+      for (let attempt = 0; ; attempt++) {
+        let response;
+        try {
+          signal.throwIfAborted();
+          response = await fetch(assets + path, {
+            signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+            credentials: "omit", referrerPolicy: "no-referrer", cache: attempt ? "reload" : "no-cache",
+          });
+          if (response.status === 404) return null;
+          if (!response.ok) throw new Error(`CryptoListing.ws returned HTTP ${response.status} for ${path}.`);
+          const doc = await response.json();
+          if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("Invalid CryptoListing.ws data.");
+          return doc;
+        } catch (error) {
+          signal.throwIfAborted();
+          if (attempt === 2 || (response && !response.ok && response.status < 500 && response.status !== 408)) throw error;
+          await new Promise(resolve => setTimeout(resolve, 300 * 2 ** attempt));
+        }
+      }
     }
 
     function pump() {
@@ -106,14 +175,8 @@ function signalChartSlug(row) {
         const job = queue.shift();
         running++;
         json("/charts/" + job.slug + ".json").then(doc => {
-          // The native tile rounds this elapsed time for display. Keep the published milliseconds.
-          const peakTimes = new Map();
-          for (const [period, key] of Object.entries(peakStats)) {
-            const ms = doc?.stats?.[key]?.at_ms;
-            if (Number.isFinite(ms) && ms >= 0) peakTimes.set((doc.short ? "Low " : "Peak ") + period, ms);
-          }
           // Keep the published JSON as inert text until the frame needs it.
-          job.resolve({json: JSON.stringify(doc).replaceAll("<", "\\u003c"), peakTimes, profitAt: chartProfitLookup(doc)});
+          job.resolve(doc && {json: JSON.stringify(doc).replaceAll("<", "\\u003c"), measurement: chartMeasurement(doc)});
         }).catch(error => {
           charts.delete(job.slug);
           job.reject(error);
@@ -123,10 +186,6 @@ function signalChartSlug(row) {
 
     async function data(slug, foreground = false) {
       signal.throwIfAborted();
-      index ??= json("/peaks.json").catch(error => { index = null; throw error; });
-      const available = await index;
-      signal.throwIfAborted();
-      if (!Object.hasOwn(available, slug) || !available[slug]) return null;
       let job = charts.get(slug);
       if (!job) {
         job = {slug};
@@ -153,36 +212,41 @@ function signalChartSlug(row) {
     return {signal, data};
   }
 
-  function preload(rows, signal) {
+  function preload(rows, signal, onMeasurement) {
     if (signal.aborted) return;
     if (current?.signal !== signal) current = chartSession(signal);
-    const slugs = new Set(rows.map(signalChartSlug).filter(Boolean));
-    if (!slugs.size) return;
-    return Promise.allSettled([template(), ...Array.from(slugs, slug => current.data(slug))]);
+    const session = current;
+    return Promise.allSettled(rows.map(async (row, index) => {
+      const slug = signalChartSlug(row);
+      const data = slug && await session.data(slug).catch(() => null);
+      if (!signal.aborted) onMeasurement?.(index, data?.measurement ?? null);
+    }));
   }
 
-  async function mount(container, row, signal, foreground = true, onMetrics) {
+  async function mount(container, row, signal, foreground = true, onMeasurement) {
     signal.throwIfAborted();
     const slug = signalChartSlug(row);
     delete container.dataset.chartRetry;
     if (!slug) {
       container.textContent = "CryptoListing.ws has no chart for this signal.";
-      onMetrics?.(null);
+      onMeasurement?.(null);
       return;
     }
 
     container.textContent = "Loading CryptoListing.ws chart…";
     const session = current ?? chartSession(signal);
-    const [frameTemplate, data] = await Promise.all([template(), session.data(slug, foreground)]);
+    const data = await session.data(slug, foreground);
     signal.throwIfAborted();
     session.signal.throwIfAborted();
+    onMeasurement?.(data?.measurement ?? null);
     const chartJson = data?.json ?? "null";
     if (chartJson === "null") {
       container.dataset.chartRetry = "refresh";
-      onMetrics?.(null);
-      onMetrics = null;
     }
 
+    const frameTemplate = await template();
+    signal.throwIfAborted();
+    session.signal.throwIfAborted();
     const frame = document.createElement("iframe");
     frame.title = `CryptoListing.ws chart for ${row.ticker} on ${row.exchange}`;
     frame.height = "96";
@@ -195,23 +259,6 @@ function signalChartSlug(row) {
       .replace("{{chartData}}", () => chartJson);
     window.addEventListener("message", event => {
       if (!frame.contentWindow || event.source !== frame.contentWindow || event.origin !== "null") return;
-      if (event.data?.type === "signal-chart-metrics" && onMetrics) {
-        const metrics = event.data.metrics;
-        if (metrics !== null) {
-          if (!Array.isArray(metrics) || metrics.length !== 10) return;
-          for (const metric of metrics) {
-            if (typeof metric?.label !== "string" || !metric.label.trim() ||
-                typeof metric.value !== "string" || !metric.value.trim() ||
-                typeof metric.detail !== "string" || !["up", "down", ""].includes(metric.direction) ||
-                "peakTimeMs" in metric) return;
-          }
-          for (const metric of metrics.slice(3, 7)) {
-            if (data.peakTimes.has(metric.label)) metric.peakTimeMs = data.peakTimes.get(metric.label);
-          }
-        }
-        onMetrics(metrics, data.profitAt);
-        onMetrics = null;
-      }
       if (event.data?.type !== "signal-chart-height") return;
       const height = event.data.height;
       if (Number.isFinite(height) && height > 0) frame.height = String(Math.min(Math.ceil(height), 4000));

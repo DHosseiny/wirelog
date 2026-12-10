@@ -53,7 +53,7 @@ function renderer(readPublic) {
   const container = {dataset: {}, replaceChildren(child) { this.child = child; }};
   const calls = [];
   vm.runInNewContext(script, {
-    URL, TextEncoder, window, AbortSignal,
+    URL, TextEncoder, window, AbortSignal, setTimeout,
     document: {
       currentScript: {src: "https://example.test/project/static/signal-chart.js"},
       createElement(tag) { assert.equal(tag, "iframe"); return frame; },
@@ -76,11 +76,11 @@ function renderer(readPublic) {
 test("mounts the matching chart in an isolated frame under a hosted project path", async () => {
   const slug = chartSlug(row), data = {tk: row.ticker, title: "</script><script>1</script> $& $' {{slug}}"};
   const {api, controller, frame, container, window, calls} = renderer(path =>
-    Response.json(path === "/peaks.json" ? {[slug]: [0, 0, 1]} : data));
+    Response.json(data));
   await api.preload([row, row], controller.signal);
   assert.equal(container.child, undefined);
   await api.mount(container, row, controller.signal);
-  assert.deepEqual(calls, ["/project/static/signal-chart.html.txt", "/peaks.json", "/charts/" + slug + ".json"]);
+  assert.deepEqual(calls, ["/charts/" + slug + ".json", "/project/static/signal-chart.html.txt"]);
   assert.equal(container.child, frame);
   assert.match(frame.sandbox, /\ballow-scripts\b/);
   assert.doesNotMatch(frame.sandbox, /allow-same-origin/);
@@ -110,7 +110,6 @@ test("overlapping preload batches share the queue, prioritize clicked rows and r
   const slugs = rows.map(chartSlug);
   const pending = new Map(), started = [];
   const {api, controller, container, calls} = renderer(path => {
-    if (path === "/peaks.json") return Response.json(Object.fromEntries(slugs.map(slug => [slug, [1]])));
     const slug = path.slice("/charts/".length, -".json".length);
     started.push(slug);
     return new Promise(resolve => pending.set(slug, () => resolve(Response.json({slug}))));
@@ -136,48 +135,37 @@ test("overlapping preload batches share the queue, prioritize clicked rows and r
   await Promise.all([firstBatch, secondBatch]);
   await api.preload(rows, controller.signal);
   await api.mount(container, rows[1], controller.signal);
-  assert.equal(calls.filter(path => path === "/peaks.json").length, 1);
   assert.equal(calls.filter(path => path.endsWith("signal-chart.html.txt")).length, 1);
   assert.equal(calls.filter(path => path.startsWith("/charts/")).length, rows.length);
   assert.deepEqual(started.sort(), slugs.sort());
 });
 
-test("accepts ten native metrics once from the mounted frame and ignores late or malformed messages", async () => {
-  const slug = chartSlug(row), reported = [];
-  const chart = {tk: row.ticker, short: true, stats: {
-    peak_10s: {at_ms: 0}, peak_1m: {at_ms: 9970.433}, peak_1h: null,
-    peak_24h: {at_ms: 50219000}, peak_now: {at_ms: 77110000},
+test("reads every displayed metric from the chart file without a renderer", async () => {
+  const chart = {short: true, encours: true, stats: {
+    p0: 0.25, last_before_ms: -1234, dd_from_peak_1h_pct: 4.2,
+    peak_10s: {at_ms: 0, price: 0.25, pct: 0}, peak_1m: {at_ms: 9970.433, price: 0.24, pct: -4},
+    peak_1h: {at_ms: 120000, price: 0.20, pct: -20}, peak_24h: null,
+    p_5m: 0.24, p_1h: 0.22, p_24h: null, coverage_s: 7200,
   }};
-  const {api, controller, frame, container, window} = renderer(path =>
-    Response.json(path === "/peaks.json" ? {[slug]: [1]} : chart));
-  const metrics = ["Price at detection", "Volume so far", "Retrace from 1 h low",
-    "Low 10 s", "Low 1 min", "Low 1 h", "Low 24 h", "After 5 min", "After 1 h", "After 24 h"]
-    .map(label => ({label, value: "−4.2%", detail: "0.499 · +1 min 20 s", direction: "down"}));
-  const report = (values, source = frame.contentWindow, origin = "null") => {
-    window.dispatchEvent(Object.assign(new Event("message"), {
-      source, origin, data: {type: "signal-chart-metrics", metrics: values},
-    }));
-  };
-  await api.mount(container, row, controller.signal, false, value => reported.push(value));
-  report(metrics, {});
-  report(metrics, frame.contentWindow, "https://cryptolisting.ws");
-  report(metrics.slice(1));
-  report([...metrics.slice(1), {...metrics[0], detail: 10}]);
-  report([...metrics.slice(1), {...metrics[0], direction: "sideways"}]);
-  report([{...metrics[0], peakTimeMs: 42}, ...metrics.slice(1)]);
-  report(new Array(10));
-  assert.deepEqual(reported, []);
-  report(metrics);
-  report(null);
-  assert.deepEqual(reported, [metrics]);
-  assert.deepEqual(reported[0].flatMap((metric, i) => "peakTimeMs" in metric ? [[i, metric.peakTimeMs]] : []),
-    [[3, 0], [4, 9970.433], [6, 50219000]]);
-
-  const second = new AbortController();
-  await api.mount(container, row, second.signal, true, value => reported.push(value));
-  second.abort();
-  report(metrics);
-  assert.deepEqual(reported, [metrics]);
+  const {api, controller, container, calls} = renderer(() => Response.json(chart));
+  let saved;
+  await api.preload([row], controller.signal, (_, measurement) => { saved = measurement; });
+  assert.equal(container.child, undefined);
+  assert.deepEqual(calls, ["/charts/" + chartSlug(row) + ".json"]);
+  assert.deepEqual({...saved.peakTimes}, {"10s": 0, "1m": 9970.433, "1h": 120000});
+  assert.deepEqual(Array.from(saved.metrics, m => [m.label, m.value, m.detail]), [
+    ["Price at detection", "0.2500", "last trade −1.234 s"],
+    ["Retrace from 1 h low", "+4.2%", ""],
+    ["Low 10 s", "+0.0%", "0.2500 · +0 ms"],
+    ["Low 1 min", "−4.0%", "0.2400 · +10.0 s"],
+    ["Low 1 h", "−20.0%", "0.2000 · +2 min 0 s"],
+    ["Low 24 h", "n/a", "collecting"],
+    ["After 5 min", "−4.0%", "0.2400"],
+    ["After 1 h", "−12.0%", "0.2200"],
+    ["After 24 h", "n/a", "2.0 h of data"],
+  ]);
+  assert.equal(saved.metrics[1].direction, "up");
+  assert.equal(saved.metrics[3].direction, "down");
   controller.abort();
 });
 
@@ -186,15 +174,9 @@ test("signal profit uses the chart's last known trade or finished close, bounded
     a: {s: [0, 1, 15, 1], c: [208, 2, -20, 40]}, b: {s: [0, 10], c: [206, 6]},
     c: {s: [0, 30], c: [220, -60]}, d: {s: [0, 60], c: [180, 90]}};
   async function lookup(doc) {
-    const slug = chartSlug(row);
-    const {api, controller, frame, container, window} = renderer(path =>
-      Response.json(path === "/peaks.json" ? {[slug]: [1]} : doc));
+    const {api, controller, container} = renderer(() => Response.json(doc));
     let profitAt;
-    await api.mount(container, row, controller.signal, true, (_, lookup) => { profitAt = lookup; });
-    const metrics = Array.from({length: 10}, () => ({label: "Price", value: "$100", detail: "", direction: ""}));
-    window.dispatchEvent(Object.assign(new Event("message"), {
-      source: frame.contentWindow, origin: "null", data: {type: "signal-chart-metrics", metrics},
-    }));
+    await api.mount(container, row, controller.signal, true, measurement => { profitAt = measurement.profitAt; });
     controller.abort();
     return profitAt;
   }
@@ -222,11 +204,14 @@ test("signal profit uses the chart's last known trade or finished close, bounded
 });
 
 test("retries failed chart data and picks up a newly published chart on refresh", async () => {
-  let published = false, fail = true;
+  let published = false, attempts = 0;
   const slug = chartSlug(row);
   const {api, controller, container, calls} = renderer(path => {
-    if (path === "/peaks.json") return Response.json(published ? {[slug]: [1]} : {});
-    if (fail) { fail = false; return new Response(null, {status: 503}); }
+    assert.equal(path, "/charts/" + slug + ".json");
+    if (!published) return new Response(null, {status: 404});
+    attempts++;
+    if (attempts === 1) return new Response(null, {status: 503});
+    if (attempts === 2) return new Response('{"stats":');
     return Response.json({tk: row.ticker});
   });
   await api.preload([row], controller.signal);
@@ -238,22 +223,23 @@ test("retries failed chart data and picks up a newly published chart on refresh"
   controller.abort();
   published = true;
   const refresh = new AbortController();
-  await api.preload([row], refresh.signal);
+  let recovered;
+  await api.preload([row], refresh.signal, (_, result) => { recovered = result; });
+  assert.ok(recovered);
   await api.mount(container, row, refresh.signal);
   assert.equal(container.dataset.chartRetry, undefined);
   assert.ok(container.child.srcdoc.includes('id="chart-data">{"tk":"SAPIEN"}</script>'));
-  assert.equal(calls.filter(path => path === "/peaks.json").length, 2);
-  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 2);
+  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 4);
 });
 
 test("loads a later row on demand when none of the first twenty have supported charts", async () => {
   const slug = chartSlug(row);
   const {api, controller, container, calls} = renderer(path =>
-    Response.json(path === "/peaks.json" ? {[slug]: [1]} : {tk: row.ticker}));
+    Response.json({tk: row.ticker}));
   await api.preload(Array(20).fill({...row, exchange: "Coinbase"}), controller.signal);
   assert.deepEqual(calls, []);
   await api.mount(container, row, controller.signal);
   await api.mount(container, row, controller.signal);
-  assert.deepEqual(calls, ["/project/static/signal-chart.html.txt", "/peaks.json", "/charts/" + slug + ".json"]);
+  assert.deepEqual(calls, ["/charts/" + slug + ".json", "/project/static/signal-chart.html.txt"]);
   assert.ok(container.child.srcdoc.includes('id="chart-data">{"tk":"SAPIEN"}</script>'));
 });

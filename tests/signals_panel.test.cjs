@@ -26,7 +26,7 @@ function deferred() {
 
 async function openPanel(isHosted, storage, request, mountChart = () => {}, preloadChart = () => {},
     {latestSignals = async () => null, localStore = new Map()} = {}) {
-  const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [];
+  const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [], background = [];
   let scroller;
   const rowHeight = 40;
   class ResizeObserver {
@@ -56,22 +56,13 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
         if (id.startsWith("signal-chart-")) {
           const container = {dataset: {}, replaceChildren() {}};
           const index = Number(id.slice("signal-chart-".length));
-          const metrics = Array.from({length: 9}, () => ({dataset: {state: index < 20 ? "loading" : "deferred"}}));
-          peakPeriods.forEach((period, i) => { metrics[i + 2].dataset.peakPeriod = period; });
+          const metrics = Array.from({length: 9}, () => ({dataset: {state: "loading"}}));
           const table = scroller;
           Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {
             querySelectorAll: () => metrics, getBoundingClientRect: () => ({top: table.rowTop(index)}),
           }});
         } else if (id === "signals-results") {
           element.querySelector = selector => selector === ".signal-scroll" ? scroller : null;
-          element.querySelectorAll = selector => {
-            assert.equal(selector, "[data-peak-time-ms]");
-            return [...fields.values()].filter(el => el.id.startsWith("signal-chart-"))
-              .flatMap(el => el.previousElementSibling.querySelectorAll(".signal-metric")
-                .filter(cell => "peakTimeMs" in cell.dataset)
-                .map(cell => ({closest: () => el.previousElementSibling,
-                  dataset: {...cell.dataset, peakTimeMs: String(cell.dataset.peakTimeMs)}})));
-          };
           Object.defineProperty(element, "innerHTML", {
             get() { return this.markup; },
             set(value) {
@@ -100,13 +91,14 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
       path === "/static/odaily-filters.json" ? null : await request(path)),
   });
   vm.runInContext(chartScript, context);
-  window.wirelogSignalChart = {mount: mountChart, preload(rows, signal) {
+  window.wirelogSignalChart = {mount: mountChart, preload(rows, signal, report) {
+    if (report) { background.push({rows, signal, report}); return; }
     preloads.push({rows, signal});
     return preloadChart(rows, signal);
   }};
   vm.runInContext(script, context);
   await flush();
-  return {main, document, location, copied, preloads, navigate: () => vm.runInContext("navigate()", context),
+  return {main, document, location, copied, preloads, background, navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
@@ -239,9 +231,6 @@ test("chart metrics show native labels, values, direction and supporting text on
   assert.doesNotMatch(table, /<th scope="col">Volume<\/th>/);
   const metricSpans = [...table.matchAll(/<span class="signal-metric"[^>]*>/g)];
   assert.equal(metricSpans.length, rows.length * expectedHeaders.length);
-  metricSpans.forEach(([tag], i) => {
-    assert.equal(tag.match(/data-peak-period="([^"]+)"/)?.[1], peakPeriods[i % expectedHeaders.length - 2]);
-  });
   function checkMedians(expected = {}) {
     for (const period of ["all", ...peakPeriods]) {
       const prefix = period === "all" ? "signal-peak" : `signal-peak-${period}`;
@@ -253,12 +242,12 @@ test("chart metrics show native labels, values, direction and supporting text on
   checkMedians();
   const sample = expectedHeaders.map(label => ({label, value: "+1.2%", detail: "$0.123 · +600 ms", direction: "up"}));
   sample[0] = {label: "Price at detection", value: "$0.121", detail: "last trade −15 ms", direction: ""};
-  sample.splice(1, 0, {label: "Volume so far", value: "$1.40M", detail: "1.2M TOKEN", direction: ""});
-  sample[2] = {label: "Retrace from 1 h low", value: "−4.4%", detail: "<detail>", direction: "down"};
-  sample[3] = {label: "Low 10 s", value: "−2.3%", detail: "$0.118 · +400 ms", direction: "down"};
-  sample[9] = {label: "After 24 h", value: "n/a", detail: "1.5 h of data", direction: ""};
+  sample[1] = {label: "Retrace from 1 h low", value: "−4.4%", detail: "<detail>", direction: "down"};
+  sample[2] = {label: "Low 10 s", value: "−2.3%", detail: "$0.118 · +400 ms", direction: "down"};
+  sample[8] = {label: "After 24 h", value: "n/a", detail: "1.5 h of data", direction: ""};
   function peakTimes(...times) {
-    return sample.map((metric, i) => Number.isFinite(times[i - 3]) ? {...metric, peakTimeMs: times[i - 3]} : metric);
+    return {metrics: [...sample], peakTimes: Object.fromEntries(times.flatMap((time, i) =>
+      Number.isFinite(time) ? [[peakPeriods[i], time]] : []))};
   }
   reports.get(rows[0].id)(peakTimes(0));
   checkMedians({all: ["0 ms", 1], "10s": ["0 ms", 1]});
@@ -277,20 +266,23 @@ test("chart metrics show native labels, values, direction and supporting text on
   checkMedians({all: ["0 ms", 1], "10s": ["0 ms", 1]});
   assert.ok(metrics(1).every(cell => cell.dataset.state === "unavailable"));
   assert.ok(metrics(2).every(cell => cell.dataset.state === "loading"));
-  assert.ok(metrics(20).every(cell => cell.dataset.state === "deferred"));
+  assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
   assert.equal(reports.has(rows[20].id), false);
   const low = peakTimes(undefined, 0);
-  low[4] = {...low[4], label: "Low 1 min", direction: "down"};
+  low.metrics[3] = {...low.metrics[3], label: "Low 1 min", direction: "down"};
   reports.get(rows[3].id)(low);
   checkMedians({all: ["0 ms", 2], "10s": ["0 ms", 1], "1m": ["0 ms", 1]});
   reports.get(rows[2].id)(peakTimes(100, 800, 4000, 8000));
   checkMedians({all: ["450 ms", 6], "10s": ["50 ms", 2], "1m": ["400 ms", 2], "1h": ["4 s", 1], "24h": ["8 s", 1]});
   const later = chartControl(panel, 20);
+  const laterData = peakTimes(10000, 15000, 16000, 20000);
+  assert.deepEqual(Array.from(panel.background[0].rows, item => item.id), [rows[20].id]);
+  panel.background[0].report(0, laterData);
+  assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"), "data arrives without scrolling or rendering a chart");
   panel.document.getElementById("signals-results").querySelector(".signal-scroll").showThrough(17);
   await flush();
   assert.equal(later.detail.hidden, true, "scrolling loads the chart metrics in a collapsed row");
-  assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
-  reports.get(rows[20].id)(peakTimes(10000, 15000, 16000, 20000));
+  reports.get(rows[20].id)(laterData);
   assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"));
   checkMedians({all: ["6 s", 10], "10s": ["100 ms", 3], "1m": ["800 ms", 3], "1h": ["10 s", 2], "24h": ["14 s", 2]});
   // This signal repeats 100 ms in three columns. Another signal also peaked at 100 ms.
@@ -325,15 +317,15 @@ test("profit averages all priced signals at each median peak time", async () => 
   }
   assert.match(panel.main.innerHTML, /for="signal-delay">Trade delay \(ms\)<\/label>/);
   assert.match(panel.main.innerHTML, /id="signal-delay"[^>]+min="0"[^>]+value="600"/);
-  const peaks = times => [null, null, null, ...times.map(peakTimeMs => ({label: "Peak", value: "1%", peakTimeMs}))];
+  const peaks = times => Object.fromEntries(times.map((time, i) => [peakPeriods[i], time]));
   field("signal-count").value = "21";
   await panel.submit();
   const firstReturns = new Map([[600, 0.80], [0, -0.20]]);
-  reports.get(1)(peaks([1000, 16000, 60000, 100000]), (exitMs, delayMs) => firstReturns.get(delayMs));
-  reports.get(2)(peaks([4000, 18000.25, 90000, 180000]), () => -0.02);
+  reports.get(1)({peakTimes: peaks([1000, 16000, 60000, 100000]), profitAt: (exitMs, delayMs) => firstReturns.get(delayMs)});
+  reports.get(2)({peakTimes: peaks([4000, 18000.25, 90000, 180000]), profitAt: () => -0.02});
   // This coin has prices but no peak times of its own.
   const third = new Map([[39000.125, -0.01], [2500, 0], [17000.125, 0.04], [75000, 0.05]]);
-  reports.get(3)(peaks([]), ms => third.get(ms));
+  reports.get(3)({peakTimes: {}, profitAt: ms => third.get(ms)});
   for (let id = 4; id <= 20; id++) reports.get(id)(null);
   assert.equal(field("signal-peak-1m-median").textContent, "17 s");
   assert.deepEqual(profits(), Array(5).fill("—"));
@@ -376,10 +368,7 @@ test("exchange changes immediately reuse measured rows while fresh lookups disca
   const summaries = () => ["signal-peak-median", "signal-peak-count", "signal-peak-1m-median", "signal-peak-1m-count"]
     .map(id => field(id).textContent);
   function peaks(tenSeconds, oneMinute) {
-    const tiles = Array.from({length: 10}, () => ({label: "Price", value: "$1", detail: "", direction: ""}));
-    tiles[3] = {...tiles[3], label: "Peak 10 s", peakTimeMs: tenSeconds};
-    tiles[4] = {...tiles[4], label: "Peak 1 min", peakTimeMs: oneMinute};
-    return tiles;
+    return {peakTimes: {"10s": tenSeconds, "1m": oneMinute}};
   }
   field("signal-count").value = String(rows.length);
   await panel.submit();
@@ -646,7 +635,7 @@ for (const isHosted of [false, true]) {
     await panel.submit();
     assert.deepEqual(posts(), ["NewListingsFeed/42", "DelistingsFeed/42", "DelistingsFeed/41"]);
     for (const [index, ms] of [100, 300, 500].entries()) {
-      reports[index]([null, null, null, {label: "Peak 10 s", value: "1%", peakTimeMs: ms}]);
+      reports[index]({peakTimes: {"10s": ms}});
     }
     panel.change("signal-action", "Listing");
     assert.deepEqual(posts(), ["NewListingsFeed/42"]);
