@@ -2,9 +2,11 @@ import { calculateVolumeProfile } from "./volume-profile.js";
 
 // Draw in the candle series' pane so time and price transforms follow zoom, pan and resize.
 class ProfileOverlay {
-  constructor(chart, series) {
+  constructor(chart, series, lineStyle) {
     this.scale = chart.timeScale();
     this.series = series;
+    this.lineStyle = lineStyle;
+    this.areaLines = [];
     this.views = [{ zOrder: () => "bottom", renderer: () => this.range ? this : null }];
   }
 
@@ -14,6 +16,19 @@ class ProfileOverlay {
   setRange(range, profile) {
     this.range = range;
     this.profile = profile;
+    const levels = [];
+    if (profile) {
+      const { valueAreaHigh: high, valueAreaLow: low } = profile;
+      if (high === low) levels.push({ title: "VAH / VAL", price: high });
+      else levels.push({ title: "VAH", price: high }, { title: "VAL", price: low });
+    }
+    while (this.areaLines.length > levels.length) this.series.removePriceLine(this.areaLines.pop());
+    levels.forEach((level, index) => {
+      if (this.areaLines[index]) this.areaLines[index].applyOptions(level);
+      else this.areaLines.push(this.series.createPriceLine({
+        ...level, color: "#85aac0", lineWidth: 1, lineStyle: this.lineStyle, axisLabelVisible: true,
+      }));
+    });
     this.requestUpdate();
   }
 
@@ -51,29 +66,24 @@ class ProfileOverlay {
       }
 
       ctx.globalAlpha = 1;
-      const line = (price, color, dash) => {
-        const y = this.series.priceToCoordinate(price);
-        if (y == null) return;
+      const y = this.series.priceToCoordinate(profile.poc);
+      if (y != null) {
         ctx.beginPath();
-        ctx.strokeStyle = color;
-        ctx.setLineDash(dash);
+        ctx.strokeStyle = "#e7cd84";
         ctx.moveTo(left, y);
         ctx.lineTo(right, y);
         ctx.stroke();
-      };
-      line(profile.valueAreaHigh, "#85aac0", [4, 4]);
-      line(profile.valueAreaLow, "#85aac0", [4, 4]);
-      line(profile.poc, "#e7cd84", []);
+      }
     });
   }
 }
 
-export function createProfileTool(chart, series, doc) {
+export function createProfileTool(chart, series, doc, lineStyle) {
   const element = id => doc.getElementById(id);
   const from = element("profile-from");
   const to = element("profile-to");
   const rows = element("profile-rows");
-  const overlay = new ProfileOverlay(chart, series);
+  const overlay = new ProfileOverlay(chart, series, lineStyle);
   series.attachPrimitive(overlay);
   let times = [];
   let candles;
@@ -101,7 +111,7 @@ export function createProfileTool(chart, series, doc) {
       profile = draw(...range);
       const slots = times.indexOf(range[1]) - times.indexOf(range[0]) + 1;
       status = profile
-        ? `POC ${fmt.format(profile.poc)}  ·  VA low ${fmt.format(profile.valueAreaLow)}  ·  VA high ${fmt.format(profile.valueAreaHigh)}  ·  Volume ${fmt.format(profile.totalVolume)}  ·  ${profile.volumeCandleCount}/${slots} candles with volume`
+        ? `POC ${fmt.format(profile.poc)}  ·  VAL ${fmt.format(profile.valueAreaLow)}  ·  VAH ${fmt.format(profile.valueAreaHigh)}  ·  Volume ${fmt.format(profile.totalVolume)}  ·  ${profile.volumeCandleCount}/${slots} candles with volume`
         : "No positive volume in this range.";
     } else overlay.setRange(null);
 

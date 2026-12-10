@@ -182,7 +182,7 @@ function ensureChart() {
   });
   series = chart.addSeries(CandlestickSeries, { upColor: "#48bb9a", downColor: "#ee7982", wickUpColor: "#48bb9a", wickDownColor: "#ee7982", borderVisible: false, lastValueVisible: true, priceLineVisible: false });
   markers = createSeriesMarkers(series, []);
-  profileTool = createProfileTool(chart, series, document);
+  profileTool = createProfileTool(chart, series, document, LineStyle.Dashed);
   volumeSeries = chart.addSeries(HistogramSeries, {
     priceFormat: { type: "volume" }, priceLineVisible: false, lastValueVisible: false,
   }, 1);

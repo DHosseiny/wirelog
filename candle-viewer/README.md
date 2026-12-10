@@ -47,7 +47,7 @@ With **Allow multiple sources** off, volume comes from the same feed as the cand
 
 Choose **Fixed range volume profile**, then click the first and last candles on the price chart. Both endpoints are included. You can also set or adjust them with **From** and **To**. The profile stays anchored as you pan and zoom. **Rows** changes its price resolution. **Clear profile** removes it, and loading another candle window resets it.
 
-Each horizontal bar estimates the volume in a price band by spreading each candle’s reported quantity evenly between its low and high. Blue shows volume from candles that closed at or above their open. Purple shows volume from candles that closed lower. The gold line marks the point of control (POC), the midpoint of the highest-volume band. Dashed lines bound the value area, which expands from the POC in whole bands toward a 70% volume target. The readout shows how many selected intervals have reported volume. In multiple-source mode the profile uses the same quantities and sources as the Volume column.
+Each horizontal bar estimates the volume in a price band by spreading each candle’s reported quantity evenly between its low and high. Blue shows volume from candles that closed at or above their open. Purple shows volume from candles that closed lower. The gold line marks the point of control (POC), the midpoint of the highest-volume band. Dashed lines span the price chart at the value area high (VAH) and low (VAL), with prices on the right axis. The value area expands from the POC in whole bands toward a 70% volume target. The readout shows how many selected intervals have reported volume. In multiple-source mode the profile uses the same quantities and sources as the Volume column.
 
 ## Money Flow Index (MFI)
 

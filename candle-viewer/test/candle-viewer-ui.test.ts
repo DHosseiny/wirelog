@@ -39,6 +39,8 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
   let plotted: Record<string, unknown>[] = [];
   let volumes: typeof plotted = [];
   const mfiLines = new Map<object, typeof plotted>();
+  type Level = { price: number; title: string; axisLabelVisible?: boolean; lineVisible?: boolean };
+  const priceLines = new Map<object, Level>();
   let markers: { time: number; text: string }[] = [];
   type ChartEvent = { time?: number; paneIndex: number };
   const crosshairMoves: ((event: ChartEvent) => void)[] = [];
@@ -55,7 +57,14 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
       return {
         addSeries(_type: object, _options: object, paneIndex = 0) {
           return {
-            applyOptions() {}, createPriceLine() {},
+            applyOptions() {},
+            createPriceLine(options: Level) {
+              const level = { ...options };
+              const line = { applyOptions(changes: Partial<Level>) { Object.assign(level, changes); } };
+              if (paneIndex === 0) priceLines.set(line, level);
+              return line;
+            },
+            removePriceLine(line: object) { priceLines.delete(line); },
             attachPrimitive(primitive: { attached(options: {requestUpdate(): void}): void }) {
               primitive.attached({ requestUpdate() {} });
             },
@@ -88,6 +97,9 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
   runInContext(source.replace(/^import[^\n]+\n/gm, ""), context);
   const quote = () => element("quote-bar").children.find(row => !row.inert)!;
   return { context, element, quote, plotted: () => plotted, volumes: () => volumes, mfiLines,
+    levels: () => Array.from(priceLines.values())
+      .filter(level => level.lineVisible !== false && level.axisLabelVisible !== false)
+      .sort((a, b) => b.price - a.price).map(level => [level.title, level.price]),
     hover: (time?: number) => crosshairMoves.forEach(move => move({ time, paneIndex: 0 })),
     click: (time: number, paneIndex = 0) => {
       const event = { clientX: plotted.findIndex(bar => bar.time === time), clientY: paneIndex * 100 + 50,
@@ -123,12 +135,18 @@ test("fixed range profile uses displayed candles, supports reverse picks, and re
   assert.match(selected, /POC .*Volume 16 .*2\/4 candles with volume/);
   assert.equal(ui.element("profile-from").value, String(target));
   assert.equal(ui.element("profile-to").value, String(target + 3));
+  assert.deepEqual(ui.levels(), [["VAH", 11], ["VAL", 9]]);
   action("profile-draw");
   ui.click(target + 1);
   action("profile-draw");
   assert.equal(status(), selected);
+  assert.deepEqual(ui.levels(), [["VAH", 11], ["VAL", 9]]);
+  ui.element("profile-rows").value = "48";
+  action("profile-rows", "change");
+  assert.deepEqual(ui.levels(), [["VAH", 11.0625], ["VAL", 9]]);
   action("profile-clear");
   assert.equal(status(), "");
+  assert.deepEqual(ui.levels(), []);
 
   action("profile-draw");
   for (const id of ["profile-from", "profile-to"]) {
@@ -136,10 +154,20 @@ test("fixed range profile uses displayed candles, supports reverse picks, and re
     action(id, "change");
   }
   assert.match(status(), /No positive volume/);
+  assert.deepEqual(ui.levels(), []);
+
+  const flat = { ...bar, low: "10", high: "10", close: "10" };
+  ui.context.data = { ...data, candles: [flat], reference: undefined };
+  runInContext("render(data)", ui.context);
+  action("profile-draw");
+  ui.click(target);
+  ui.click(target);
+  assert.deepEqual(ui.levels(), [["VAH / VAL", 10]]);
   ui.context.data = { ...data, candles: [], reference: undefined };
   runInContext("render(data)", ui.context);
   assert.equal(status(), "");
   assert.equal(ui.element("profile-tool").hidden, true);
+  assert.deepEqual(ui.levels(), []);
 });
 
 test("signal links fill the form and load the ticker at the exact second once", async () => {
