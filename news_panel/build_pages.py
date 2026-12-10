@@ -19,7 +19,7 @@ def build_candle_viewer(output):
     vendor.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(library / "dist" / "lightweight-charts.standalone.production.mjs", vendor / "lightweight-charts.js")
     shutil.copyfile(library / "LICENSE", vendor / "LICENSE.txt")
-    for filename in ("app.js", "style.css"):
+    for filename in ("app.js", "volume-profile.js", "profile-overlay.js", "style.css"):
         shutil.copyfile(public / filename, output / filename)
     shutil.copyfile(STATIC / "hosted-candles.js", output / "hosted-candles.js")
     html = (public / "index.html").read_text(encoding="utf-8")

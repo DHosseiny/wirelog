@@ -1,4 +1,5 @@
 import { createChart, CandlestickSeries, HistogramSeries, LineSeries, createSeriesMarkers, createTextWatermark, CrosshairMode, LineStyle } from "./vendor/lightweight-charts.js";
+import { createProfileTool } from "./profile-overlay.js";
 
 const $ = id => document.getElementById(id);
 if (document.location?.pathname === "/") {
@@ -30,6 +31,7 @@ let series;
 let volumeSeries;
 let volumeWatermark;
 let markers;
+let profileTool;
 let result;
 let byTime = new Map();
 let referenceByTime = new Map();
@@ -180,6 +182,7 @@ function ensureChart() {
   });
   series = chart.addSeries(CandlestickSeries, { upColor: "#48bb9a", downColor: "#ee7982", wickUpColor: "#48bb9a", wickDownColor: "#ee7982", borderVisible: false, lastValueVisible: true, priceLineVisible: false });
   markers = createSeriesMarkers(series, []);
+  profileTool = createProfileTool(chart, series, document);
   volumeSeries = chart.addSeries(HistogramSeries, {
     priceFormat: { type: "volume" }, priceLineVisible: false, lastValueVisible: false,
   }, 1);
@@ -305,6 +308,8 @@ function render(data) {
       ? "No trades are available for a candle in this window."
       : "No candle history is available for this window. Try another coin or date.";
   }
+
+  profileTool?.reset(times, byTime, time => formats.full.format(time * 1000));
 
   const notices = [];
   if (data.lbankUnavailable) notices.push("LBank data could not be loaded for this window.");

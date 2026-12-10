@@ -46,6 +46,26 @@
       <section class="chart-panel" aria-labelledby="chart-title">
         <div class="chart-heading"><div><div class="instrument-line"><h2 id="chart-title">Your candle window</h2><span id="market-badge" class="badge" hidden></span></div><p id="chart-description">Choose a coin and a moment to begin.</p></div><div class="chart-badges"><span id="timeframe-badge" class="timeframe-badge" hidden></span><span id="candle-count" class="count-label">40-candle window</span></div></div>
         <div id="source-legend" class="source-legend" hidden><span id="lbank-key" title="Green for rising candles, red for falling"></span></div>
+        <div id="profile-tool" class="profile-tool" hidden>
+          <div class="profile-controls">
+            <button type="button" id="profile-draw" aria-pressed="false" aria-controls="profile-fields">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 1h7v2H1zm0 3h11v2H1zm0 3h14v2H1zm0 3h9v2H1zm0 3h5v2H1z"/></svg>
+              <span id="profile-draw-label">Fixed range volume profile</span>
+            </button>
+            <div id="profile-fields" class="profile-fields" hidden>
+              <label>From <select id="profile-from"></select></label>
+              <label>To <select id="profile-to"></select></label>
+              <label>Rows <select id="profile-rows"><option>12</option><option selected>24</option><option>48</option></select></label>
+            </div>
+            <button type="button" id="profile-clear" hidden>Clear profile</button>
+          </div>
+          <div id="profile-status" class="profile-status" role="status"></div>
+          <div id="profile-key" class="profile-key" hidden>
+            <span class="profile-up">Up volume</span><span class="profile-down">Down volume</span>
+            <span class="profile-poc">Point of control</span><span class="profile-area">70% value area</span>
+            <span>Estimated from candle ranges</span>
+          </div>
+        </div>
         <div id="quote-bar" class="quote-bar" hidden></div>
         <div class="chart-stage">
           <div id="chart" role="img" aria-label="Candlestick chart" hidden></div>

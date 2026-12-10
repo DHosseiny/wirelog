@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import type { CandleWindow } from "../src/candle-viewer/candles.js";
+const { createProfileTool } = await import(new URL("../../public/candle-viewer/profile-overlay.js", import.meta.url).href);
 
 class Element {
   textContent = "";
@@ -13,15 +14,18 @@ class Element {
   inert = false;
   href = "";
   hash = "";
+  handlers = new Map<string, () => void>();
   submit?: (event: { preventDefault(): void }) => Promise<void>;
   children: Element[] = [];
   classList = { toggle() {} };
   append(...children: Element[]) { this.children.push(...children); }
   replaceChildren(...children: Element[]) { this.children = children; }
   setAttribute() {}
+  focus() {}
   removeAttribute(name: string) { if (name === "href") this.href = ""; }
-  addEventListener(event: string, handler: Element["submit"]) {
+  addEventListener(event: string, handler: NonNullable<Element["submit"]>) {
     if (event === "submit") this.submit = handler;
+    else this.handlers.set(event, () => { void handler({ preventDefault() {} }); });
   }
   requestSubmit() { void this.submit?.({ preventDefault() {} }); }
 }
@@ -36,12 +40,15 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
   let volumes: typeof plotted = [];
   const mfiLines = new Map<object, typeof plotted>();
   let markers: { time: number; text: string }[] = [];
-  let crosshairMove: (event: { time?: number }) => void = () => {};
+  type ChartEvent = { time?: number; paneIndex: number };
+  const crosshairMoves: ((event: ChartEvent) => void)[] = [];
+  const pointerEvents = new Map<string, (event: object) => void>();
   let secondsVisible: boolean | undefined;
   let tickLabel: (time: number) => string;
   const context = createContext({
     URLSearchParams, AbortSignal, performance, setInterval, clearInterval,
-    document: { location: { search }, getElementById: element, createElement: () => new Element() },
+    document: { location: { search }, getElementById: element, createElement: () => new Element(), addEventListener() {} },
+    createProfileTool,
     wirelogCandleLookup: lookup,
     createChart: (_element: Element, options: { timeScale: { tickMarkFormatter: typeof tickLabel } }) => {
       tickLabel = options.timeScale.tickMarkFormatter;
@@ -49,6 +56,9 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
         addSeries(_type: object, _options: object, paneIndex = 0) {
           return {
             applyOptions() {}, createPriceLine() {},
+            attachPrimitive(primitive: { attached(options: {requestUpdate(): void}): void }) {
+              primitive.attached({ requestUpdate() {} });
+            },
             setData(data: typeof plotted) {
               if (paneIndex === 1) volumes = data;
               else if (paneIndex === 2) mfiLines.set(this, data);
@@ -57,9 +67,13 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
           };
         },
         removeSeries(line: object) { mfiLines.delete(line); },
-        panes: () => [{ setStretchFactor() {} }, {}, {}],
-        subscribeCrosshairMove(callback: typeof crosshairMove) { crosshairMove = callback; },
+        panes: () => [{ setStretchFactor() {}, getHTMLElement: () => ({ getBoundingClientRect: () => ({ left: 0, top: 0 }) }) }, {}, {}],
+        chartElement: () => ({ addEventListener: (name: string, fn: (event: object) => void) => pointerEvents.set(name, fn) }),
+        paneSize: () => ({ width: 40, height: 100 }),
+        priceScale: () => ({ width: () => 0 }),
+        subscribeCrosshairMove(callback: (event: ChartEvent) => void) { crosshairMoves.push(callback); },
         timeScale: () => ({
+          coordinateToTime: (x: number) => plotted[x]?.time,
           fitContent() {},
           applyOptions(options: { secondsVisible: boolean }) { secondsVisible = options.secondsVisible; },
         }),
@@ -71,11 +85,62 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
     ResizeObserver: class { observe() {} },
   });
   const source = readFileSync(new URL("../../public/candle-viewer/app.js", import.meta.url), "utf8");
-  runInContext(source.replace(/^import[^\n]+\n/, ""), context);
+  runInContext(source.replace(/^import[^\n]+\n/gm, ""), context);
   const quote = () => element("quote-bar").children.find(row => !row.inert)!;
-  return { context, element, quote, plotted: () => plotted, volumes: () => volumes, mfiLines, hover: (time?: number) => crosshairMove({ time }),
+  return { context, element, quote, plotted: () => plotted, volumes: () => volumes, mfiLines,
+    hover: (time?: number) => crosshairMoves.forEach(move => move({ time, paneIndex: 0 })),
+    click: (time: number, paneIndex = 0) => {
+      const event = { clientX: plotted.findIndex(bar => bar.time === time), clientY: paneIndex * 100 + 50,
+        pointerId: 1, isPrimary: true, button: 0 };
+      pointerEvents.get("pointerdown")!(event);
+      pointerEvents.get("pointerup")!(event);
+    },
     tick: (time: number) => tickLabel(time), secondsVisible: () => secondsVisible, markers: () => markers };
 }
+
+test("fixed range profile uses displayed candles, supports reverse picks, and resets with the window", () => {
+  const ui = loadUi();
+  const target = 1_795_419_000;
+  const bar = { time: target, open: "10", high: "12", low: "9", close: "11", volume: "10", complete: true };
+  const reference = { venue: "Bybit", symbol: "BTCUSDT", url: "", candles: [
+    { ...bar, volume: "999" }, { ...bar, time: target + 2, volume: "6" },
+  ] };
+  const data = { interval: "1s", coin: "BTC", market: "spot", symbol: "btc_usdt", multiplier: 1,
+    from: target - 19, to: target + 20, targetTime: target, candles: [bar], reference };
+  ui.context.data = data;
+  ui.element("profile-rows").value = "24";
+  runInContext("render(data)", ui.context);
+  const action = (id: string, event = "click") => ui.element(id).handlers.get(event)!();
+  const status = () => ui.element("profile-status").textContent;
+  action("profile-draw");
+  ui.click(target, 1);
+  assert.match(status(), /first candle/);
+  ui.click(target + 3);
+  ui.hover(target + 1);
+  assert.match(status(), /last candle/);
+  ui.click(target);
+  const selected = status();
+  assert.match(selected, /POC .*Volume 16 .*2\/4 candles with volume/);
+  assert.equal(ui.element("profile-from").value, String(target));
+  assert.equal(ui.element("profile-to").value, String(target + 3));
+  action("profile-draw");
+  ui.click(target + 1);
+  action("profile-draw");
+  assert.equal(status(), selected);
+  action("profile-clear");
+  assert.equal(status(), "");
+
+  action("profile-draw");
+  for (const id of ["profile-from", "profile-to"]) {
+    ui.element(id).value = String(target + 1);
+    action(id, "change");
+  }
+  assert.match(status(), /No positive volume/);
+  ui.context.data = { ...data, candles: [], reference: undefined };
+  runInContext("render(data)", ui.context);
+  assert.equal(status(), "");
+  assert.equal(ui.element("profile-tool").hidden, true);
+});
 
 test("signal links fill the form and load the ticker at the exact second once", async () => {
   const requests: URLSearchParams[] = [];

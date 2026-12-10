@@ -39,7 +39,7 @@ test("candle HTTP interface serves assets, health, validated inputs and safe err
       assert.match(html, new RegExp(`<input id="time"[^>]*value="${time}"`));
       now += 10;
     }
-    for (const path of ["/app.js", "/style.css", "/vendor/lightweight-charts.js"]) {
+    for (const path of ["/app.js", "/volume-profile.js", "/profile-overlay.js", "/style.css", "/vendor/lightweight-charts.js"]) {
       const response = await fetch(`${base}${path}`);
       assert.equal(response.status, 200, path);
       assert.ok((await response.text()).length > 100);

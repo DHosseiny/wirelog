@@ -40,7 +40,8 @@ def test_viewer_login_and_assets_under_wirelog(tmp_path, monkeypatch):
         assert urlsplit(urljoin(str(auth.url), auth.headers["location"])).path == "/candles/"
         assert "; Path=/candles/;" in auth.headers["set-cookie"]
         assert client.get("/candles/").status_code == 200
-        assert client.get("/candles/app.js").headers["content-type"].startswith("text/javascript")
+        for asset in ("app.js", "volume-profile.js", "profile-overlay.js"):
+            assert client.get(f"/candles/{asset}").headers["content-type"].startswith("text/javascript")
         assert client.get("/candles/vendor/lightweight-charts.js").status_code == 200
         invalid = client.get("/candles/api/candles?coin=BTC&at=2026-01-01T12%3A30&interval=invalid")
         assert invalid.status_code == 400

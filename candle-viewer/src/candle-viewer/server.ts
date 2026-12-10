@@ -8,6 +8,8 @@ import { createPasswordAuth, loginPage, readPassword, type AuthOptions } from ".
 const files: Record<string, { url: URL; type: string }> = {
   "/": { url: new URL("../../../public/candle-viewer/index.html", import.meta.url), type: "text/html; charset=utf-8" },
   "/app.js": { url: new URL("../../../public/candle-viewer/app.js", import.meta.url), type: "text/javascript; charset=utf-8" },
+  "/volume-profile.js": { url: new URL("../../../public/candle-viewer/volume-profile.js", import.meta.url), type: "text/javascript; charset=utf-8" },
+  "/profile-overlay.js": { url: new URL("../../../public/candle-viewer/profile-overlay.js", import.meta.url), type: "text/javascript; charset=utf-8" },
   "/style.css": { url: new URL("../../../public/candle-viewer/style.css", import.meta.url), type: "text/css; charset=utf-8" },
   "/vendor/lightweight-charts.js": { url: new URL("../../../node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.mjs", import.meta.url), type: "text/javascript; charset=utf-8" },
 };
