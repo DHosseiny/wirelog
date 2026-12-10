@@ -706,6 +706,32 @@ function tableCell(value, index) {
   }
   return esc(value);
 }
+function toggleMessagesView(button) {
+  const openDialog = byId("messages-dialog");
+  if (openDialog) { openDialog.close(); return; }
+
+  const area = byId("messages-area");
+  const scrollY = window.scrollY;
+  const dialog = document.createElement("dialog");
+  dialog.id = "messages-dialog";
+  dialog.dataset.job = state.route.id;
+  dialog.setAttribute("aria-labelledby", "messages-heading");
+  area.before(dialog);
+  dialog.append(area);
+  button.setAttribute("aria-expanded", "true");
+  button.title = "Restore messages table";
+  button.setAttribute("aria-label", button.title);
+  dialog.addEventListener("close", () => {
+    dialog.replaceWith(area);
+    button.setAttribute("aria-expanded", "false");
+    button.title = "Expand messages table";
+    button.setAttribute("aria-label", button.title);
+    window.scrollTo(0, scrollY);
+    button.focus({preventScroll: true});
+  }, {once: true});
+  dialog.showModal();
+  button.focus({preventScroll: true});
+}
 async function loadRows(version, job) {
   const offset = state.route.offset, limit = 25;
   try {
@@ -725,6 +751,7 @@ async function loadRows(version, job) {
     const headers = columns.map(column => `<th>${esc(column.label)}</th>`).join("");
     const renderRows = result.rows.map(row => `<tr>${columns.map(column => `<td>${column.render(row)}</td>`).join("")}</tr>`).join("");
     byId("results").innerHTML = `<div class="table-wrap results-scroll" role="region" aria-label="Job messages" tabindex="0"><table class="rows-table"><thead><tr>${headers}</tr></thead><tbody>${renderRows}</tbody></table></div>${pager(`#job/${query(job.id)}`, offset, limit, result.total)}`;
+    byId("messages-toggle").hidden = false;
   } catch (error) { if (version === state.version) failure(byId("results"), error); }
 }
 function detailBody(job) {
@@ -772,7 +799,16 @@ async function detail(version) {
   const {id} = state.route;
   if (!id) { location.hash = "history"; return; }
   let rowsLoaded = false;
-  main.innerHTML = `<div id="detail-view"><p class="loading">Opening job…</p></div><div id="messages-area" hidden><div class="section-head"><h2>Messages</h2><span class="counter" id="result-count"></span></div><p class="caption" id="preview-note" hidden>Subscriber-only BlockBeats posts show their public preview.</p><section class="panel" id="results"></section></div>`;
+  // Paging changes the hash. Keep the open dialog mounted while its rows refresh.
+  if (byId("messages-dialog")?.dataset?.job !== id) {
+    main.innerHTML = `<div id="detail-view"><p class="loading">Opening job…</p></div><div id="messages-area" hidden>
+      <div class="section-head"><h2 id="messages-heading">Messages</h2><div class="actions"><span class="counter" id="result-count"></span>
+      <button id="messages-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="results" aria-label="Expand messages table" title="Expand messages table" hidden>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path class="expand-icon" d="M14 4h6v6m0-6-7 7M10 20H4v-6m0 6 7-7"/><path class="restore-icon" d="M20 4l-7 7m0-6v6h6M4 20l7-7m0 6v-6H5"/>
+        </svg>
+      </button></div></div><p class="caption" id="preview-note" hidden>Subscriber-only BlockBeats posts show their public preview.</p><section class="panel" id="results"></section></div>`;
+  }
   async function refresh() {
     try {
       const job = await request(`/api/jobs/${query(id)}`);
@@ -787,7 +823,8 @@ async function detail(version) {
       if (version === state.version && (active.has(job.status) || job.status === "waiting_google")) poll(version, refresh, active.has(job.status) && !hosted ? 2500 : 10000);
     } catch (error) {
       if (version === state.version) {
-        failure(byId("detail-view"), error);
+        const showInResults = !rowsLoaded && byId("messages-dialog")?.open;
+        failure(byId(showInResults ? "results" : "detail-view"), error);
         poll(version, refresh, 7000);
       }
     }
@@ -991,6 +1028,7 @@ document.addEventListener("click", async event => {
   }
   const button = event.target.closest("button");
   if (!button) return;
+  if (button.id === "messages-toggle") { toggleMessagesView(button); return; }
   if (button.dataset.signalChart !== undefined) {
     if (state.route.section === "signals") await toggleSignalChart(button);
     return;

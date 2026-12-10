@@ -166,6 +166,18 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .post-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .post-text details summary { color: var(--green); cursor: pointer; }
 .results-scroll { max-height: 620px; }
+#messages-toggle { width: 40px; height: 40px; padding: 0; color: var(--green); }
+#messages-toggle[aria-expanded=false] .restore-icon,
+#messages-toggle[aria-expanded=true] .expand-icon { display: none; }
+html:has(#messages-dialog[open]) { overflow: hidden; }
+#messages-dialog {
+  position: fixed; inset: 0; margin: 0; width: 100%; max-width: none; height: 100%; max-height: none;
+  padding: clamp(8px, 1.5vw, 20px); border: 0; background: var(--paper); color: var(--ink);
+}
+#messages-dialog #messages-area { height: 100%; display: flex; flex-direction: column; }
+#messages-dialog .section-head { margin: 0 0 8px; }
+#messages-dialog #results { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#messages-dialog .results-scroll { flex: 1; min-height: 0; max-height: none; }
 .signal-controls, .signals-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 .signal-controls .number-box { width: 130px; margin-bottom: 0; }
 .signals-form select { min-height: 44px; padding: 7px 12px; border: 1px solid #aeb8a9; border-radius: 5px; background: var(--surface); color: var(--ink); font: inherit; }
