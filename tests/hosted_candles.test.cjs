@@ -112,7 +112,9 @@ test("the signals tab dispatches once and reads the requested rows after initial
   });
   const lookup = app.request("/api/signals?count=37&exchange=Upbit&action=Delisting");
   app.cancelCandles();
-  assert.deepEqual(await lookup, {rows});
+  const result = await lookup;
+  assert.deepEqual(result.rows, rows);
+  assert.equal(result.runId, "902");
   assert.equal(dispatches, 1);
   assert.equal(polls, 5);
 });

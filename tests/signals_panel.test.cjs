@@ -23,7 +23,8 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-async function openPanel(isHosted, storage, request, mountChart = () => {}, preloadChart = () => {}) {
+async function openPanel(isHosted, storage, request, mountChart = () => {}, preloadChart = () => {},
+    {latestSignals = async () => null, localStore = new Map()} = {}) {
   const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [];
   let scroller;
   const rowHeight = 40;
@@ -92,10 +93,11 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     preloads.push({rows, signal});
     return preloadChart(rows, signal);
   }};
-  if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request};
+  if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request, latestSignals};
   const context = vm.createContext({document, window, location, URL, URLSearchParams, AbortController, ResizeObserver, clearTimeout, setTimeout: () => 0,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
     sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val)},
+    localStorage: {getItem: key => localStore.get(key) ?? null, setItem: (key, val) => localStore.set(key, val)},
     fetch: async path => Response.json(path === "/api/config" ? config :
       path === "/static/odaily-filters.json" ? null : await request(path)),
   });
@@ -107,6 +109,56 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
     submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
 }
+
+test("opening Signals restores old and new hosted results without dispatching a lookup", async () => {
+  const delisting = {...row, action: "Delisting"};
+  const archived = [
+    {runId: "9", rows: [row, delisting]},
+    {runId: "10", rows: [], query: {count: 7, exchange: "Upbit", action: "Delisting"}},
+  ];
+  const reads = [];
+  const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: id => {
+    reads.push(id);
+    return archived.shift();
+  }});
+  const field = id => panel.document.getElementById(id);
+  assert.equal(field("signal-action").value, "");
+  assert.match(field("signals-results").innerHTML, /NewListingsFeed\/42/);
+  assert.match(field("signals-results").innerHTML, /DelistingsFeed\/42/);
+  panel.location.hash = "#candles";
+  await panel.navigate();
+  panel.location.hash = "#signals";
+  await panel.navigate();
+  assert.deepEqual(reads, [undefined, "9"]);
+  assert.match(panel.main.innerHTML, /id="signal-count"[^>]+value="7"/);
+  assert.equal(field("signal-exchange").value, "Upbit");
+  assert.equal(field("signal-action").value, "Delisting");
+  assert.match(field("signals-status").textContent, /Found 0 of 7 requested Upbit delisting signals/);
+});
+
+test("an archive read that finishes after navigation leaves the current page open", async () => {
+  const read = deferred();
+  const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: () => read.promise});
+  panel.location.hash = "#candles";
+  await panel.navigate();
+  read.resolve({rows: [row]});
+  await flush();
+  assert.match(panel.main.innerHTML, /class="candle-viewer"/);
+  assert.equal(panel.preloads.length, 0);
+});
+
+test("a fresh local tab restores the last query even if the original tab changed its view", async () => {
+  const options = {localStore: new Map()};
+  const panel = await openPanel(false, new Map(), async () => ({rows: [row]}), undefined, undefined, options);
+  panel.change("signal-exchange", "Upbit");
+  panel.document.getElementById("signal-count").value = "4";
+  await panel.submit();
+  panel.change("signal-action", "Delisting");
+  const reopened = await openPanel(false, new Map(), assert.fail, undefined, undefined, options);
+  assert.equal(reopened.document.getElementById("signal-action").value, "Listing");
+  assert.match(reopened.document.getElementById("signals-status").textContent, /Found 1 of 4 requested Upbit listing signals/);
+  assert.match(reopened.document.getElementById("signals-results").innerHTML, /NewListingsFeed\/42/);
+});
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
   const saved = {version: 2, requested: 2, rows: [

@@ -8,6 +8,8 @@ Wirelog can read timestamps from X/Twitter posts, Discord messages, Truth Social
 
 ## Listing signals
 
+**Listing Signals** opens with the last successful query. The hosted panel reads the shared GitHub archive. The local panel restores the last query saved in your browser.
+
 Open **Listing Signals**, enter a count (default **20**), choose an exchange and a **Signal type**, then choose **Load signals**. The default is **Listings**. Choose **Delistings** for removals or **All** to combine the [listings](https://t.me/s/NewListingsFeed) and [delistings](https://t.me/s/DelistingsFeed) feeds, newest first. Wirelog collects signals with a published CryptoListing.ws chart until it fills the requested count or reaches the start of chart coverage. Changing either filter updates the current rows immediately. Choose **Load signals** again to fetch the requested count for the new selection.
 
 Wirelog recognizes Bithumb spot listings alongside the Listing Trader bot’s headline rules for Binance spot, futures and Alpha 2.0, Coinbase spot and roadmap, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.

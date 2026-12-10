@@ -206,30 +206,33 @@ const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.
 const signals = {count: "20", exchange: "", action: "Listing", delayMs: 600, result: null, visibleRows: [], loading: false, error: ""};
 const signalChartBatchSize = 20;
 const signalCharts = {session: null, preloaded: 0, mounted: new Map(), measurementsById: new Map()};
-// The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
 const signalCacheVersion = 2;
-function cacheSignals() {
-  if (!hosted && signals.result) {
-    try {
-      sessionStorage.setItem(signalCacheKey, JSON.stringify({...signals.result, version: signalCacheVersion,
-        exchange: signals.exchange, action: signals.action, delayMs: signals.delayMs}));
-    }
-    catch { /* The in-memory table remains available if storage is full. */ }
+function cacheSignals(freshLookup = false) {
+  if (hosted || !signals.result) return;
+  const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
+    exchange: signals.exchange, action: signals.action, delayMs: signals.delayMs});
+  try { sessionStorage.setItem(signalCacheKey, snapshot); } catch { /* Storage is optional. */ }
+  if (freshLookup) {
+    try { localStorage.setItem(signalCacheKey, snapshot); } catch { /* Keep the tab's copy. */ }
   }
 }
 
-if (!hosted) {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(signalCacheKey));
-    if (Number.isSafeInteger(saved?.requested) && saved.requested > 0 && Array.isArray(saved.rows)) {
-      if (saved.version === signalCacheVersion) signals.result = saved;
-      signals.count = String(saved.requested);
-      signals.exchange = saved.exchange || "";
-      signals.action = saved.action ?? signals.action;
-      if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
-    }
-  } catch { /* Storage is optional. */ }
+function restoreLocalSignals() {
+  let tab, latest;
+  try { tab = JSON.parse(sessionStorage.getItem(signalCacheKey)); } catch { /* Storage is optional. */ }
+  try { latest = JSON.parse(localStorage.getItem(signalCacheKey)); } catch { /* Storage is optional. */ }
+  // Keep the tab's current filters unless another tab completed a newer query.
+  const saved = (latest?.savedAt || 0) > (tab?.savedAt || 0) ? latest : tab;
+  if (!Number.isSafeInteger(saved?.requested) || saved.requested < 1 || !Array.isArray(saved.rows)) return;
+  if (signals.result && (!saved.savedAt || signals.result.savedAt >= saved.savedAt)) return;
+  if (saved.version === signalCacheVersion) signals.result = saved;
+  signals.count = String(saved.requested);
+  signals.exchange = saved.exchange || "";
+  signals.action = saved.action ?? signals.action;
+  if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
+  signals.error = "";
+  signalCharts.measurementsById.clear();
 }
 
 function signalPost(row) {
@@ -579,7 +582,27 @@ function updateSignalStatus(visibleCount) {
   } else status.textContent = "";
 }
 
-function signalsPage() {
+async function signalsPage(version) {
+  if (hosted && !signals.loading) {
+    main.innerHTML = title("Listing Signals") + '<p class="caption" role="status">Opening the last saved signals…</p>';
+    try {
+      const saved = await hosted.latestSignals(signals.result?.runId);
+      if (version !== state.version) return;
+      if (saved) {
+        const {rows, runId, query} = saved;
+        // Older archive files contain only rows. Show all of them.
+        signals.count = String(query?.count || rows.length || 20);
+        signals.exchange = query?.exchange || "";
+        signals.action = query?.action || "";
+        signals.result = {rows, runId, requested: query?.count, loadedExchange: signals.exchange, loadedAction: signals.action};
+        signals.error = "";
+        signalCharts.measurementsById.clear();
+      }
+    } catch (error) {
+      if (version !== state.version) return;
+      announce(`Could not open the saved signals. ${message(error)}`);
+    }
+  } else if (!hosted && !signals.loading) restoreLocalSignals();
   main.innerHTML = title("Listing Signals", "Expand a row for its CryptoListing.ws chart. Click a message to open Telegram, another field to copy it, or empty space to open the 10-second candle viewer.") +
     `<div class="signal-controls"><form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
@@ -616,10 +639,10 @@ async function loadSignals() {
     const {exchange, action} = signals;
     if (exchange) params.set("exchange", exchange);
     if (action) params.set("action", action);
-    const {rows} = await request(`/api/signals?${params}`);
+    const {rows, runId} = await request(`/api/signals?${params}`);
     signalCharts.measurementsById.clear();
-    signals.result = {requested: count, rows, loadedExchange: exchange, loadedAction: action};
-    cacheSignals();
+    signals.result = {requested: count, rows, loadedExchange: exchange, loadedAction: action, runId, savedAt: Date.now()};
+    cacheSignals(true);
   } catch (error) {
     signals.error = message(error);
   } finally {
@@ -824,7 +847,7 @@ async function navigate() {
     headerNav(section);
     document.body.classList.toggle("show-candles", Boolean(hosted && section === "candles"));
     if (section === "history") historyPage(version);
-    else if (section === "signals") signalsPage();
+    else if (section === "signals") await signalsPage(version);
     else if (section === "google") await googlePage(version);
     else if (hosted && section === "candles") {
       const chart = new URLSearchParams();

@@ -171,7 +171,7 @@ window.wirelogHosted = (() => {
           if (typeof result?.error === "string") throw new Error(result.error);
           if (run.conclusion !== "success") throw new Error(`The GitHub ${type.name} lookup ended with ${run.conclusion || "a failure"}.`);
           if (!Array.isArray(result?.[type.field])) throw new Error(`The ${type.name} lookup finished without ${type.result} in the archive.`);
-          return result;
+          return kind === "signals" ? {...result, runId: id} : result;
         }
         await nextPoll(signal);
       }
@@ -183,6 +183,27 @@ window.wirelogHosted = (() => {
   function candles(query, callerSignal) {
     return lookup("candles", {coin: query.get("coin"), at: query.get("at"),
       interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"}, callerSignal);
+  }
+  async function latestSignals(currentRunId) {
+    let response;
+    try {
+      response = await github("git/trees/archive:signals");
+    } catch (error) {
+      if (error.status === 404) return null;
+      throw error;
+    }
+    // Archive filenames are workflow run IDs. Some runs saved a feed error instead of rows.
+    const {tree} = await response.json();
+    const files = tree.filter(entry => entry.type === "blob" && /^[1-9]\d*\.json$/.test(entry.path))
+      .sort((a, b) => b.path.length - a.path.length || b.path.localeCompare(a.path));
+    for (const {path} of files) {
+      const runId = path.slice(0, -5);
+      if (runId === currentRunId) return null;
+      const file = await archive(`signals/${path}`, true);
+      const result = file && await file.json();
+      if (Array.isArray(result?.rows)) return {...result, runId};
+    }
+    return null;
   }
   async function request(path, data) {
     credential();
@@ -235,5 +256,5 @@ window.wirelogHosted = (() => {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(href), 10_000);
   }
-  return {initialize, request, disconnect, download, candles, cancelCandles};
+  return {initialize, request, disconnect, download, candles, cancelCandles, latestSignals};
 })();

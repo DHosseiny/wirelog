@@ -36,6 +36,34 @@ test("the locked adapter rejects both reads and writes before a fetch", async ()
   await assert.rejects(app.request("/api/jobs"), /Sign in with GitHub/);
   await assert.rejects(app.request("/api/jobs", {target: 10}), /Sign in with GitHub/);
   await assert.rejects(app.request("/api/signals?count=1"), /Sign in with GitHub/);
+  await assert.rejects(app.latestSignals(), /Sign in with GitHub/);
+});
+
+test("reads the newest archived signals table by run ID and skips saved failures", async () => {
+  const reads = [];
+  const app = panel((url, options) => {
+    assert.equal(options.method, "GET");
+    const path = new URL(url).pathname.split("/panel/")[1];
+    if (path === "git/trees/archive:signals") {
+      return json({tree: ["9.json", "11.json", "10.json", "README.md"].map(path => ({type: "blob", path}))});
+    }
+    reads.push(path);
+    if (path === "contents/signals/11.json") return json({error: "Feed unavailable"});
+    assert.equal(path, "contents/signals/10.json");
+    return json({rows: []});
+  });
+  await app.initialize();
+  const saved = await app.latestSignals();
+  assert.deepEqual(saved.rows, []);
+  assert.equal(saved.runId, "10");
+  assert.equal(await app.latestSignals(saved.runId), null);
+  assert.deepEqual(reads, ["contents/signals/11.json", "contents/signals/10.json", "contents/signals/11.json"]);
+});
+
+test("a missing signals archive opens as an empty history", async () => {
+  const app = panel(() => json({}, 404));
+  await app.initialize();
+  assert.equal(await app.latestSignals(), null);
 });
 
 test("authenticated dispatch uses the actual run ID and preserves the date-range selection", async () => {

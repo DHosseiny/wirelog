@@ -13,7 +13,7 @@ def lookup(raw):
     if not isinstance(request, dict) or "count" not in request or request.keys() - {"count", "exchange", "action"}:
         return {"error": "Provide a signal count."}
     try:
-        return collect_signals(**request)
+        return {**collect_signals(**request), "query": request}
     except (ValueError, SignalFeedError) as exc:
         return {"error": str(exc)}
 

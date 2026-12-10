@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from news_panel import hosted_signals
@@ -20,7 +22,7 @@ def test_hosted_signals_returns_collector_result(monkeypatch, raw, expected_exch
         return {"rows": rows}
 
     monkeypatch.setattr(hosted_signals, "collect_signals", collect)
-    assert hosted_signals.lookup(raw) == {"rows": rows}
+    assert hosted_signals.lookup(raw) == {"rows": rows, "query": json.loads(raw)}
 
 
 @pytest.mark.parametrize("raw", [None, "invalid", "[]", "{}", '{"count":1,"other":"x"}', '{"count":true}', '{"count":0}',
