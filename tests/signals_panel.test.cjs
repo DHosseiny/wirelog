@@ -103,6 +103,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
   await flush();
   return {main, document, location, copied, preloads, navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
+    input: target => handlers.input({target}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
     submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
 }
@@ -255,18 +256,25 @@ test("chart metrics show native labels, values, direction and supporting text on
 
 test("after scrolling, each median uses the returns of every chart priced at that exact time", async () => {
   const rows = Array.from({length: 21}, (_, i) => ({...row, id: i + 1, exchange: i < 2 ? "Binance" : "Upbit"}));
-  const reports = new Map(), last = deferred();
-  const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
+  const reports = new Map(), last = deferred(), storage = new Map();
+  let requests = 0;
+  const panel = await openPanel(false, storage, async () => { requests++; return {rows}; }, (_, data, signal, foreground, report) => {
     reports.set(data.id, report);
     if (data.id === 21) return last.promise;
   });
   const field = id => panel.document.getElementById(id);
   const profits = () => ["signal-peak", ...peakPeriods.map(period => `signal-peak-${period}`)]
     .map(prefix => field(`${prefix}-profit`).textContent);
+  function editDelay(value, valid = true) {
+    panel.input(Object.assign(field("signal-delay"), {valueAsNumber: value, validity: {valid}, reportValidity: () => valid}));
+  }
+  assert.match(panel.main.innerHTML, /for="signal-delay">Trade delay \(ms\)<\/label>/);
+  assert.match(panel.main.innerHTML, /id="signal-delay"[^>]+min="0"[^>]+value="600"/);
   const peaks = times => [null, null, null, ...times.map(peakTimeMs => ({label: "Peak", value: "1%", peakTimeMs}))];
   field("signal-count").value = "21";
   await panel.submit();
-  reports.get(1)(peaks([1000, 16000, 60000, 100000]), () => 0.80);
+  const firstReturns = new Map([[600, 0.80], [0, -0.20]]);
+  reports.get(1)(peaks([1000, 16000, 60000, 100000]), (exitMs, delayMs) => firstReturns.get(delayMs));
   reports.get(2)(peaks([4000, 18000.25, 90000, 180000]), () => -0.02);
   // This coin has prices but no peak times of its own.
   const third = new Map([[39000.125, -0.01], [2500, 0], [17000.125, 0.04], [75000, 0.05]]);
@@ -281,6 +289,20 @@ test("after scrolling, each median uses the returns of every chart priced at tha
   last.reject(Error("Chart unavailable"));
   await flush();
   assert.deepEqual(profits(), ["-1.00% (3/21)", "0.00% (3/21)", "+4.00% (3/21)", "+5.00% (3/21)", "+39.00% (2/21)"]);
+  const batches = panel.preloads.length;
+  editDelay(2500.5);
+  assert.equal(profits()[1], "— (peak before entry)");
+  assert.equal(field("signal-peak-10s-median").textContent, "2.5 s");
+  editDelay(NaN, false);
+  assert.deepEqual(profits(), Array(5).fill("—"));
+  editDelay(0);
+  assert.deepEqual(profits(), [...Array(4).fill("-2.00% (3/21)"), "-11.00% (2/21)"]);
+  assert.equal(requests, 1);
+  assert.equal(panel.preloads.length, batches);
+  panel.change("signal-delay", "0");
+  const restored = await openPanel(false, storage);
+  assert.match(restored.main.innerHTML, /id="signal-delay"[^>]+value="0"/);
+  editDelay(600);
   panel.change("signal-exchange", "Binance");
   assert.deepEqual(profits(), Array(5).fill("+39.00% (2/2)"));
   await panel.submit();

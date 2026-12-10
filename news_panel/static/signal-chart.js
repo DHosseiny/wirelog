@@ -41,10 +41,9 @@ function signalChartSlug(row) {
 
   function chartProfitLookup(doc) {
     const market = doc?.mk, unit = market?.q;
-    const entry = doc?.stats?.p0 ?? market?.pre?.[1] * unit;
-    if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(unit) || unit <= 0) return null;
+    if (!Number.isFinite(unit) || unit <= 0) return null;
 
-    const quotes = new Map([[0, entry]]);
+    const quotes = new Map();
     function addPrices(offsets, deltas, stepSeconds) {
       if (!Array.isArray(offsets) || !Array.isArray(deltas) || offsets.length !== deltas.length) return;
       let offset = 0, price = 0;
@@ -55,7 +54,7 @@ function signalChartSlug(row) {
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(price)) break;
         // Bars are stamped at their start. Their close becomes known at the end.
         const ms = stepSeconds ? (offset + stepSeconds) * 1000 : offset / 1000;
-        if (ms > 0 && price > 0) quotes.set(ms, price * unit);
+        if (price > 0) quotes.set(ms, price * unit);
       }
     }
     // At a shared timestamp prefer the finer close, then the last actual trade.
@@ -63,21 +62,30 @@ function signalChartSlug(row) {
       addPrices(market[tier]?.s, market[tier]?.c, step);
     }
     addPrices(market.tr?.t, market.tr?.p, 0);
+    const detectionPrice = doc.stats?.p0 ?? market.pre?.[1] * unit;
+    if (Number.isFinite(detectionPrice) && detectionPrice > 0) quotes.set(0, detectionPrice);
+    if (!quotes.size) return null;
     const times = Float64Array.from(quotes.keys()).sort();
     const prices = times.map(time => quotes.get(time));
+    const start = Math.max(0, times[0]);
     const coverage = doc.stats?.coverage_s;
     const end = Math.min(times.at(-1), Number.isFinite(coverage) ? coverage * 1000 : Infinity,
       doc.encours && Number.isFinite(doc.jusqua_ms) ? doc.jusqua_ms : Infinity);
     const direction = doc.short ? -1 : 1;
-    return ms => {
-      if (!Number.isFinite(ms) || ms < 0 || ms > end) return null;
+    function priceAt(ms) {
       let lo = 0, hi = times.length - 1;
       while (lo < hi) {
         const mid = Math.ceil((lo + hi) / 2);
         if (times[mid] <= ms) lo = mid;
         else hi = mid - 1;
       }
-      return direction * (prices[lo] - entry) / entry;
+      return prices[lo];
+    }
+    return (exitMs, entryMs = 0) => {
+      if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
+          entryMs < start || exitMs < entryMs || exitMs > end) return null;
+      const entryPrice = priceAt(entryMs);
+      return direction * (priceAt(exitMs) - entryPrice) / entryPrice;
     };
   }
 

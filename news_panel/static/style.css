@@ -166,8 +166,8 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .post-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .post-text details summary { color: var(--green); cursor: pointer; }
 .results-scroll { max-height: 620px; }
-.signals-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
-.signals-form .number-box { width: 130px; margin-bottom: 0; }
+.signal-controls, .signals-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.signal-controls .number-box { width: 130px; margin-bottom: 0; }
 .signals-form select { min-height: 44px; padding: 7px 12px; border: 1px solid #aeb8a9; border-radius: 5px; background: var(--surface); color: var(--ink); font: inherit; }
 #signals-status:not(:empty) { margin: 18px 0 12px; }
 .signal-peak-summaries { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 8px 16px; margin-bottom: 12px; }

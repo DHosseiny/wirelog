@@ -203,7 +203,7 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const signals = {count: "20", exchange: "", action: "Listing", result: null, visibleRows: [], loading: false, error: ""};
+const signals = {count: "20", exchange: "", action: "Listing", delayMs: 600, result: null, visibleRows: [], loading: false, error: ""};
 const signalChartBatchSize = 20;
 const signalCharts = {session: null, preloaded: 0, mounted: new Map(), measurementsById: new Map()};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
@@ -213,7 +213,7 @@ function cacheSignals() {
   if (!hosted && signals.result) {
     try {
       sessionStorage.setItem(signalCacheKey, JSON.stringify({...signals.result, version: signalCacheVersion,
-        exchange: signals.exchange, action: signals.action}));
+        exchange: signals.exchange, action: signals.action, delayMs: signals.delayMs}));
     }
     catch { /* The in-memory table remains available if storage is full. */ }
   }
@@ -227,6 +227,7 @@ if (!hosted) {
       signals.count = String(saved.requested);
       signals.exchange = saved.exchange || "";
       signals.action = saved.action ?? signals.action;
+      if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
     }
   } catch { /* Storage is optional. */ }
 }
@@ -294,13 +295,16 @@ function updatePeakMedian(idPrefix, times, measurements) {
   const time = median(times);
   byId(`${idPrefix}-median`).textContent = time === null ? "—" : formatPeakTime(time);
   byId(`${idPrefix}-count`).textContent = `${number(times.length)} peak ${times.length === 1 ? "time" : "times"}`;
-  let profit = "—";
-  if (measurements && time !== null) {
-    const returns = measurements.map(chart => chart?.profitAt?.(time)).filter(Number.isFinite);
+  const profit = byId(`${idPrefix}-profit`);
+  if (!measurements || time === null || signals.delayMs === null) {
+    profit.textContent = "—";
+  } else if (time < signals.delayMs) {
+    profit.textContent = "— (peak before entry)";
+  } else {
+    const returns = measurements.map(chart => chart?.profitAt?.(time, signals.delayMs)).filter(Number.isFinite);
     const result = median(returns);
-    profit = `${result === null ? "—" : profitPercent.format(result)} (${returns.length}/${measurements.length})`;
+    profit.textContent = `${result === null ? "—" : profitPercent.format(result)} (${returns.length}/${measurements.length})`;
   }
-  byId(`${idPrefix}-profit`).textContent = profit;
 }
 
 function updatePeakMedians() {
@@ -380,7 +384,7 @@ function signalTable(rows) {
   function summary(prefix, label, title) {
     return `<p title="${title}">${label}<br>
       <strong id="${prefix}-median">—</strong> · <span id="${prefix}-count">0 peak times</span><br>
-      <span title="Median return from detection to this time, long for listings and short for delistings. Scroll to load all charts. The count shows priced signals out of displayed signals.">Median profit <strong id="${prefix}-profit">—</strong></span></p>`;
+      <span title="Median return from the delayed entry to this peak time, long for listings and short for delistings. Scroll to load all charts. The count shows priced signals out of displayed signals.">Median profit <strong id="${prefix}-profit">—</strong></span></p>`;
   }
   return `<div class="caption signal-peak-summaries">
     ${summary("signal-peak", "Total best peak time", "Median across all four Peak columns, counting each distinct peak time once per signal")}
@@ -577,13 +581,15 @@ function updateSignalStatus(visibleCount) {
 
 function signalsPage() {
   main.innerHTML = title("Listing Signals", "Expand a row for its CryptoListing.ws chart. Click a message to open Telegram, another field to copy it, or empty space to open the 10-second candle viewer.") +
-    `<form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
+    `<div class="signal-controls"><form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
     <div><label class="field-name" for="signal-exchange">Exchange</label><select id="signal-exchange"></select></div>
     <div><label class="field-name" for="signal-action">Signal type</label><select id="signal-action">
       <option value="">All</option><option value="Listing">Listings</option><option value="Delisting">Delistings</option>
     </select></div>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
+    <div><label class="field-name" for="signal-delay">Trade delay (ms)</label>
+    <div class="number-box"><input type="number" id="signal-delay" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div></div>
     <p id="signals-status" class="caption" role="status"></p><div id="signals-results"></div>`;
   const filter = byId("signal-exchange");
   filter.innerHTML = '<option value="">All exchanges</option>' + state.config.signal_exchanges
@@ -889,6 +895,8 @@ document.addEventListener("change", event => {
     signals.error = "";
     cacheSignals();
     updateSignalResults();
+  } else if (input.id === "signal-delay") {
+    if (input.reportValidity()) cacheSignals();
   } else if (input.dataset.choice) choose(input);
   else if (input.id === "client-file") upload(input.files[0]);
 });
@@ -896,6 +904,10 @@ document.addEventListener("input", event => {
   const input = event.target;
   if (input.id === "target") state.target = input.value;
   if (input.id === "signal-count") signals.count = input.value;
+  if (input.id === "signal-delay") {
+    signals.delayMs = input.validity.valid ? input.valueAsNumber : null;
+    if (signals.visibleRows.length) updatePeakMedians();
+  }
   if (input.id === "start-date") {
     state.start_date = input.value;
     byId("end-date").min = input.value;

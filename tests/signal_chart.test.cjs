@@ -207,9 +207,18 @@ test("signal profit uses the chart's last known trade or finished close, bounded
   assert.equal(short(17000), 0.05);
   assert.equal(short(90000), 0.20);
   assert.equal(short(90001), null);
+  // The trade price is 101 at +600 ms and 95 at +17 s.
+  assert.equal(long(17000, 600), -6 / 101);
+  assert.equal(short(17000, 600), 6 / 101);
+  assert.equal(long(600, 600), 0);
+  assert.equal(long(599.999, 600), null);
+  assert.equal(short(90001, 600), null);
   const collecting = await lookup({...chart, encours: true, jusqua_ms: 16000});
   assert.equal(collecting(17000), null);
-  assert.equal(await lookup({mk: market}), null);
+  const lateStart = await lookup({mk: {q: 1, tr: {t: [600000, 16400000], p: [50, 10]}}});
+  assert.equal(lateStart(17000, 599.999), null);
+  assert.equal(lateStart(17000, 600), 0.2);
+  assert.equal(await lookup({mk: {q: 1}}), null);
 });
 
 test("retries failed chart data and picks up a newly published chart on refresh", async () => {
