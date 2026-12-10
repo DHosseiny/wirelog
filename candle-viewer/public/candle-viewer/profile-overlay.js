@@ -1,13 +1,51 @@
 import { calculateVolumeProfile } from "./volume-profile.js";
 
+const highColor = "#48bb9a";
+const lowColor = "#ee7982";
+const pocColor = "#e7cd84";
+
+const rowFont = "bold 10px sans-serif";
+const compactVolume = new Intl.NumberFormat("en-US", { notation: "compact", maximumSignificantDigits: 3 });
+function volumeLabel(value) {
+  if (value > 0 && (value < 0.001 || value >= 1e15)) return Number(value.toPrecision(3)).toExponential();
+  return compactVolume.format(value);
+}
+
+function placeRowLabels(ctx, row, left, split, end, labelRight) {
+  const parts = [[row.up, left, split, "↑"], [row.down, split, end, "↓"]].filter(([volume]) => volume > 0);
+  const labels = parts.map(([volume, x1, x2, arrow]) => {
+    const text = volumeLabel(volume);
+    const start = Math.max(0, x1);
+    const stop = Math.min(labelRight, x2);
+    return { text, arrow, x: (start + stop) / 2, fits: stop - start >= ctx.measureText(text).width + 4 };
+  });
+  if (labels.every(label => label.fits)) return labels;
+
+  // Keep the split legible beside thin bars. Fall back to the row total near a pane edge.
+  const pair = labels.map(label => label.arrow + label.text).join(" ");
+  for (const text of [pair, "Σ" + volumeLabel(row.total)]) {
+    const width = ctx.measureText(text).width;
+    if (end + 3 + width <= labelRight) return [{ text, x: end + 3 + width / 2 }];
+    if (Math.min(end, labelRight) - Math.max(0, left) >= width + 4) {
+      return [{ text, x: Math.max(0, left) + 2 + width / 2 }];
+    }
+    const beforeBar = Math.min(left - 3, labelRight);
+    if (beforeBar >= width) return [{ text, x: beforeBar - width / 2 }];
+  }
+  return [];
+}
+
 // Draw in the candle series' pane so time and price transforms follow zoom, pan and resize.
 class ProfileOverlay {
-  constructor(chart, series, lineStyle) {
+  constructor(chart, series) {
     this.scale = chart.timeScale();
     this.series = series;
-    this.lineStyle = lineStyle;
     this.areaLines = [];
-    this.views = [{ zOrder: () => "bottom", renderer: () => this.range ? this : null }];
+    const foreground = { draw: target => this.drawForeground(target) };
+    this.views = [
+      { zOrder: () => "bottom", renderer: () => this.range ? this : null },
+      { zOrder: () => "top", renderer: () => this.profile ? foreground : null },
+    ];
   }
 
   attached({ requestUpdate }) { this.requestUpdate = requestUpdate; }
@@ -19,20 +57,46 @@ class ProfileOverlay {
     const levels = [];
     if (profile) {
       const { valueAreaHigh: high, valueAreaLow: low } = profile;
-      if (high === low) levels.push({ title: "VAH / VAL", price: high });
-      else levels.push({ title: "VAH", price: high }, { title: "VAL", price: low });
+      if (high === low) levels.push({ title: "VAH / VAL", price: high, color: pocColor });
+      else levels.push({ title: "VAH", price: high, color: highColor }, { title: "VAL", price: low, color: lowColor });
     }
     while (this.areaLines.length > levels.length) this.series.removePriceLine(this.areaLines.pop());
     levels.forEach((level, index) => {
       if (this.areaLines[index]) this.areaLines[index].applyOptions(level);
       else this.areaLines.push(this.series.createPriceLine({
-        ...level, color: "#85aac0", lineWidth: 1, lineStyle: this.lineStyle, axisLabelVisible: true,
+        ...level, lineVisible: false, axisLabelVisible: true,
       }));
     });
     this.requestUpdate();
   }
 
+  drawLevels(ctx, paneWidth, left, right) {
+    const { valueAreaHigh, valueAreaLow, poc } = this.profile;
+    // Native price lines round their stroke to whole device pixels. Keep their
+    // axis labels, and draw the lines at 1.5 CSS pixels at every pixel density.
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([]);
+    const stroke = (price, color, start, end) => {
+      const y = this.series.priceToCoordinate(price);
+      if (y == null) return;
+      ctx.beginPath();
+      ctx.strokeStyle = color;
+      ctx.moveTo(start, y);
+      ctx.lineTo(end, y);
+      ctx.stroke();
+    };
+    const flat = valueAreaHigh === valueAreaLow;
+    stroke(valueAreaHigh, highColor, 0, flat ? paneWidth / 2 : paneWidth);
+    stroke(valueAreaLow, lowColor, flat ? paneWidth / 2 : 0, paneWidth);
+    stroke(poc, pocColor, left, right);
+    ctx.restore();
+  }
+
   draw(target) {
+    this.labelRows = [];
+    this.labelBounds = null;
     const [start, end] = this.range;
     const startX = this.scale.timeToCoordinate(start);
     const endX = this.scale.timeToCoordinate(end);
@@ -49,6 +113,11 @@ class ProfileOverlay {
       for (const x of [left, right]) ctx.fillRect(x, 0, 1, mediaSize.height);
       if (!profile) return;
 
+      this.labelBounds = { left, right };
+      ctx.font = rowFont;
+      // The chart draws the VA titles inside the right edge of the price pane.
+      const axisTitle = profile.valueAreaHigh === profile.valueAreaLow ? "VAH / VAL" : "VAH";
+      const labelRight = mediaSize.width - ctx.measureText(axisTitle).width - 16;
       const volumeScale = width * 0.38 / profile.maxVolume;
       for (const [index, row] of profile.rows.entries()) {
         if (row.total <= 0) continue;
@@ -63,27 +132,51 @@ class ProfileOverlay {
         ctx.fillRect(left, y, row.up * volumeScale, height);
         ctx.fillStyle = "#ab8fcd";
         ctx.fillRect(left + row.up * volumeScale, y, row.down * volumeScale, height);
+        const center = (top + bottom) / 2;
+        if (center < 5 || center > mediaSize.height - 5) continue;
+        const end = left + row.total * volumeScale;
+        if (end <= 0 || left >= mediaSize.width) continue;
+        const labels = placeRowLabels(ctx, row, left, left + row.up * volumeScale, end, labelRight);
+        if (labels.length) this.labelRows.push({ center, top: y, bottom: Math.max(top, bottom), labels });
       }
+    });
+  }
 
-      ctx.globalAlpha = 1;
-      const y = this.series.priceToCoordinate(profile.poc);
-      if (y != null) {
-        ctx.beginPath();
-        ctx.strokeStyle = "#e7cd84";
-        ctx.moveTo(left, y);
-        ctx.lineTo(right, y);
-        ctx.stroke();
+  drawForeground(target) {
+    if (!this.labelBounds) return;
+    const { left, right } = this.labelBounds;
+    target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+      this.drawLevels(ctx, mediaSize.width, left, right);
+      ctx.font = rowFont;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = 2.5;
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = "#171b20";
+      ctx.fillStyle = "#f4f6f8";
+      const pointer = this.hoverPoint;
+      const hovered = pointer && pointer.x >= left && pointer.x <= right
+        ? this.labelRows.find(row => pointer.y >= row.top && pointer.y <= row.bottom) : null;
+      let previous = -Infinity;
+      for (const row of this.labelRows) {
+        if (row !== hovered && (Math.abs(row.center - previous) < 11 ||
+            (hovered && Math.abs(row.center - hovered.center) < 11))) continue;
+        for (const { text, x } of row.labels) {
+          ctx.strokeText(text, x, row.center);
+          ctx.fillText(text, x, row.center);
+        }
+        previous = row.center;
       }
     });
   }
 }
 
-export function createProfileTool(chart, series, doc, lineStyle) {
+export function createProfileTool(chart, series, doc) {
   const element = id => doc.getElementById(id);
   const from = element("profile-from");
   const to = element("profile-to");
   const rows = element("profile-rows");
-  const overlay = new ProfileOverlay(chart, series, lineStyle);
+  const overlay = new ProfileOverlay(chart, series);
   series.attachPrimitive(overlay);
   let times = [];
   let candles;
@@ -173,7 +266,8 @@ export function createProfileTool(chart, series, doc, lineStyle) {
     if (first != null) commit(first, time);
     else { first = time; update(); }
   });
-  chart.subscribeCrosshairMove(({ time, paneIndex }) => {
+  chart.subscribeCrosshairMove(({ time, paneIndex, point }) => {
+    overlay.hoverPoint = paneIndex === 0 ? point : null;
     if (!drawing || first == null) return;
     const next = paneIndex === 0 && times.includes(time) ? time : first;
     if (preview !== next) { preview = next; draw(first, next); }

@@ -29,5 +29,6 @@ td.sourced-volume, tr.selected td.sourced-volume, .hover-values b.sourced-volume
 .profile-key { color: var(--muted); }
 .profile-up::before, .profile-down::before { content: ""; display: inline-block; width: 10px; height: 6px; margin-right: 5px; background: #63b8d3; }
 .profile-down::before { background: #ab8fcd; }
-.profile-poc::before, .profile-area::before { content: ""; display: inline-block; vertical-align: middle; width: 12px; margin-right: 5px; border-top: 1px solid var(--target); }
-.profile-area::before { border-top: 1px dashed #85aac0; }
+.profile-poc::before, .profile-vah::before, .profile-val::before { content: ""; display: inline-block; vertical-align: middle; width: 12px; height: 1.5px; margin-right: 5px; background: var(--target); }
+.profile-vah::before { background: var(--up); }
+.profile-val::before { background: var(--down); }

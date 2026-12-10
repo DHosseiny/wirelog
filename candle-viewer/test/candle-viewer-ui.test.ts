@@ -39,8 +39,14 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
   let plotted: Record<string, unknown>[] = [];
   let volumes: typeof plotted = [];
   const mfiLines = new Map<object, typeof plotted>();
-  type Level = { price: number; title: string; axisLabelVisible?: boolean; lineVisible?: boolean };
+  type Level = { price: number; title: string; color: string; axisLabelVisible?: boolean; lineVisible?: boolean };
   const priceLines = new Map<object, Level>();
+  const axisLabels = () => Array.from(priceLines.values()).filter(level => level.axisLabelVisible).sort((a, b) => b.price - a.price);
+  type ChartPrimitive = {
+    attached(options: { requestUpdate(): void }): void;
+    paneViews(): { renderer(): { draw(target: unknown): void } | null }[];
+  };
+  let profilePrimitive: ChartPrimitive;
   let markers: { time: number; text: string }[] = [];
   type ChartEvent = { time?: number; paneIndex: number };
   const crosshairMoves: ((event: ChartEvent) => void)[] = [];
@@ -65,9 +71,11 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
               return line;
             },
             removePriceLine(line: object) { priceLines.delete(line); },
-            attachPrimitive(primitive: { attached(options: {requestUpdate(): void}): void }) {
+            attachPrimitive(primitive: ChartPrimitive) {
+              if (paneIndex === 0) profilePrimitive = primitive;
               primitive.attached({ requestUpdate() {} });
             },
+            priceToCoordinate: (price: number) => (13 - price) * 80,
             setData(data: typeof plotted) {
               if (paneIndex === 1) volumes = data;
               else if (paneIndex === 2) mfiLines.set(this, data);
@@ -82,6 +90,8 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
         priceScale: () => ({ width: () => 0 }),
         subscribeCrosshairMove(callback: (event: ChartEvent) => void) { crosshairMoves.push(callback); },
         timeScale: () => ({
+          options: () => ({ barSpacing: 20 }),
+          timeToCoordinate: (t: number) => plotted.findIndex(bar => bar.time === t) * 20 + 10,
           coordinateToTime: (x: number) => plotted[x]?.time,
           fitContent() {},
           applyOptions(options: { secondsVisible: boolean }) { secondsVisible = options.secondsVisible; },
@@ -97,9 +107,8 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
   runInContext(source.replace(/^import[^\n]+\n/gm, ""), context);
   const quote = () => element("quote-bar").children.find(row => !row.inert)!;
   return { context, element, quote, plotted: () => plotted, volumes: () => volumes, mfiLines,
-    levels: () => Array.from(priceLines.values())
-      .filter(level => level.lineVisible !== false && level.axisLabelVisible !== false)
-      .sort((a, b) => b.price - a.price).map(level => [level.title, level.price]),
+    levels: () => axisLabels().map(level => [level.title, level.price]),
+    axisLabels, profileViews: () => profilePrimitive.paneViews(),
     hover: (time?: number) => crosshairMoves.forEach(move => move({ time, paneIndex: 0 })),
     click: (time: number, paneIndex = 0) => {
       const event = { clientX: plotted.findIndex(bar => bar.time === time), clientY: paneIndex * 100 + 50,
@@ -163,11 +172,48 @@ test("fixed range profile uses displayed candles, supports reverse picks, and re
   ui.click(target);
   ui.click(target);
   assert.deepEqual(ui.levels(), [["VAH / VAL", 10]]);
+  assert.equal(ui.axisLabels()[0]?.color, "#e7cd84");
   ui.context.data = { ...data, candles: [], reference: undefined };
   runInContext("render(data)", ui.context);
   assert.equal(status(), "");
   assert.equal(ui.element("profile-tool").hidden, true);
   assert.deepEqual(ui.levels(), []);
+});
+
+test("profile draws solid 1.5px levels and displays the volumes in each direction", () => {
+  const ui = loadUi();
+  const target = 1_795_419_000;
+  const up = { time: target, open: "9", high: "12", low: "9", close: "12", volume: "1200", complete: true };
+  const down = { ...up, time: target + 1, open: "12", close: "9", volume: "600" };
+  ui.context.data = { interval: "1s", coin: "BTC", market: "spot", symbol: "btc_usdt", multiplier: 1,
+    from: target - 19, to: target + 20, targetTime: target, candles: [up, down] };
+  ui.element("profile-rows").value = "12";
+  runInContext("render(data)", ui.context);
+  ui.element("profile-draw").handlers.get("click")!();
+  ui.click(target - 10);
+  ui.click(target + 10);
+  assert.deepEqual(ui.axisLabels().map(level => [level.title, level.color, level.lineVisible]),
+    [["VAH", "#48bb9a", false], ["VAL", "#ee7982", false]]);
+
+  const strokes: { color: string; width: number; dash: number[] }[] = [];
+  const text: string[] = [];
+  let dash: number[] = [];
+  const context = {
+    strokeStyle: "", lineWidth: 1,
+    beginPath() {}, moveTo() {}, lineTo() {}, save() {}, restore() {}, fillRect() {},
+    setLineDash(value: number[]) { dash = value; },
+    stroke() { strokes.push({ color: this.strokeStyle, width: this.lineWidth, dash }); },
+    measureText(value: string) { return { width: value.length * 6 }; },
+    fillText(value: string) { text.push(value); }, strokeText() {},
+  };
+  const scope = { context, mediaSize: { width: 800, height: 400 } };
+  const targetCanvas = { useMediaCoordinateSpace(draw: (canvas: typeof scope) => void) { draw(scope); } };
+  for (const view of ui.profileViews()) view.renderer()?.draw(targetCanvas);
+  for (const color of ["#48bb9a", "#ee7982", "#e7cd84"]) {
+    assert.deepEqual(strokes.find(stroke => stroke.color === color), { color, width: 1.5, dash: [] });
+  }
+  assert.ok(text.includes("100"), "each price band has 100 up volume");
+  assert.ok(text.includes("50"), "each price band has 50 down volume");
 });
 
 test("signal links fill the form and load the ticker at the exact second once", async () => {
