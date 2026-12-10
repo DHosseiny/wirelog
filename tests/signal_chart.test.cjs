@@ -181,6 +181,37 @@ test("accepts ten native metrics once from the mounted frame and ignores late or
   controller.abort();
 });
 
+test("signal profit uses the chart's last known trade or finished close, bounded by coverage", async () => {
+  const market = {q: 0.5, tr: {t: [-500, 1000, 0, 999500], p: [200, 1, 1, 2]},
+    a: {s: [0, 1, 15, 1], c: [208, 2, -20, 40]}, b: {s: [0, 10], c: [206, 6]},
+    c: {s: [0, 30], c: [220, -60]}, d: {s: [0, 60], c: [180, 90]}};
+  async function lookup(doc) {
+    const slug = chartSlug(row);
+    const {api, controller, frame, container, window} = renderer(path =>
+      Response.json(path === "/peaks.json" ? {[slug]: [1]} : doc));
+    let profitAt;
+    await api.mount(container, row, controller.signal, true, (_, lookup) => { profitAt = lookup; });
+    const metrics = Array.from({length: 10}, () => ({label: "Price", value: "$100", detail: "", direction: ""}));
+    window.dispatchEvent(Object.assign(new Event("message"), {
+      source: frame.contentWindow, origin: "null", data: {type: "signal-chart-metrics", metrics},
+    }));
+    controller.abort();
+    return profitAt;
+  }
+  const chart = {stats: {p0: 100}, mk: market};
+  const long = await lookup(chart);
+  for (const [ms, expected] of [[0, 0], [0.499, 0], [0.5, 0.01], [999.999, 0.01], [1000, 0.02],
+    [2000, 0.05], [10000, 0.03], [16999.999, 0.03], [17000, -0.05], [20000, 0.06], [30000, 0.10],
+    [60000, -0.20], [120000, 0.35], [120001, null]]) assert.equal(long(ms), expected, String(ms));
+  const short = await lookup({...chart, short: true, stats: {p0: 100, coverage_s: 90}});
+  assert.equal(short(17000), 0.05);
+  assert.equal(short(90000), 0.20);
+  assert.equal(short(90001), null);
+  const collecting = await lookup({...chart, encours: true, jusqua_ms: 16000});
+  assert.equal(collecting(17000), null);
+  assert.equal(await lookup({mk: market}), null);
+});
+
 test("retries failed chart data and picks up a newly published chart on refresh", async () => {
   let published = false, fail = true;
   const slug = chartSlug(row);

@@ -39,6 +39,48 @@ function signalChartSlug(row) {
       }).catch(error => { templateRequest = null; throw error; });
   }
 
+  function chartProfitLookup(doc) {
+    const market = doc?.mk, unit = market?.q;
+    const entry = doc?.stats?.p0 ?? market?.pre?.[1] * unit;
+    if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(unit) || unit <= 0) return null;
+
+    const quotes = new Map([[0, entry]]);
+    function addPrices(offsets, deltas, stepSeconds) {
+      if (!Array.isArray(offsets) || !Array.isArray(deltas) || offsets.length !== deltas.length) return;
+      let offset = 0, price = 0;
+      for (let i = 0; i < offsets.length; i++) {
+        if (!Number.isSafeInteger(offsets[i]) || !Number.isSafeInteger(deltas[i]) || (i && offsets[i] < 0)) break;
+        offset += offsets[i];
+        price += deltas[i];
+        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(price)) break;
+        // Bars are stamped at their start. Their close becomes known at the end.
+        const ms = stepSeconds ? (offset + stepSeconds) * 1000 : offset / 1000;
+        if (ms > 0 && price > 0) quotes.set(ms, price * unit);
+      }
+    }
+    // At a shared timestamp prefer the finer close, then the last actual trade.
+    for (const [tier, step] of [["d", 60], ["c", 30], ["b", 10], ["a", 1]]) {
+      addPrices(market[tier]?.s, market[tier]?.c, step);
+    }
+    addPrices(market.tr?.t, market.tr?.p, 0);
+    const times = Float64Array.from(quotes.keys()).sort();
+    const prices = times.map(time => quotes.get(time));
+    const coverage = doc.stats?.coverage_s;
+    const end = Math.min(times.at(-1), Number.isFinite(coverage) ? coverage * 1000 : Infinity,
+      doc.encours && Number.isFinite(doc.jusqua_ms) ? doc.jusqua_ms : Infinity);
+    const direction = doc.short ? -1 : 1;
+    return ms => {
+      if (!Number.isFinite(ms) || ms < 0 || ms > end) return null;
+      let lo = 0, hi = times.length - 1;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (times[mid] <= ms) lo = mid;
+        else hi = mid - 1;
+      }
+      return direction * (prices[lo] - entry) / entry;
+    };
+  }
+
   function chartSession(signal) {
     let index, running = 0;
     const charts = new Map(), queue = [];
@@ -63,7 +105,7 @@ function signalChartSlug(row) {
             if (Number.isFinite(ms) && ms >= 0) peakTimes.set((doc.short ? "Low " : "Peak ") + period, ms);
           }
           // Keep the published JSON as inert text until the frame needs it.
-          job.resolve({json: JSON.stringify(doc).replaceAll("<", "\\u003c"), peakTimes});
+          job.resolve({json: JSON.stringify(doc).replaceAll("<", "\\u003c"), peakTimes, profitAt: chartProfitLookup(doc)});
         }).catch(error => {
           charts.delete(job.slug);
           job.reject(error);
@@ -159,7 +201,7 @@ function signalChartSlug(row) {
             if (data.peakTimes.has(metric.label)) metric.peakTimeMs = data.peakTimes.get(metric.label);
           }
         }
-        onMetrics(metrics);
+        onMetrics(metrics, data.profitAt);
         onMetrics = null;
       }
       if (event.data?.type !== "signal-chart-height") return;

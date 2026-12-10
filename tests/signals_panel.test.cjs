@@ -75,7 +75,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
               this.markup = value;
               scroller = makeScroller();
               for (const key of fields.keys()) if (key.startsWith("signal-chart-")) fields.delete(key);
-              for (const [, name, text] of value.matchAll(/id="(signal-peak-(?:(?:10s|1m|1h|24h)-)?(?:median|count))">([^<]+)</g)) {
+              for (const [, name, text] of value.matchAll(/id="(signal-peak-(?:(?:10s|1m|1h|24h)-)?(?:median|count|profit))">([^<]+)</g)) {
                 document.getElementById(name).textContent = text;
               }
             },
@@ -178,7 +178,7 @@ test("chart metrics show native labels, values, direction and supporting text on
     "Peak 24 h", "After 5 min", "After 1 h", "After 24 h"];
   const table = panel.document.getElementById("signals-results").innerHTML;
   assert.deepEqual([...table.matchAll(/id="(signal-peak-[^"]+)"/g)].map(match => match[1]),
-    ["signal-peak", ...peakPeriods.map(period => `signal-peak-${period}`)].flatMap(prefix => [`${prefix}-median`, `${prefix}-count`]));
+    ["signal-peak", ...peakPeriods.map(period => `signal-peak-${period}`)].flatMap(prefix => [`${prefix}-median`, `${prefix}-count`, `${prefix}-profit`]));
   assert.deepEqual([...table.matchAll(/<th scope="col">([^<]+)<\/th>/g)].slice(-9).map(match => match[1]), expectedHeaders);
   assert.doesNotMatch(table, /<th scope="col">Volume<\/th>/);
   const metricSpans = [...table.matchAll(/<span class="signal-metric"[^>]*>/g)];
@@ -251,6 +251,40 @@ test("chart metrics show native labels, values, direction and supporting text on
   checkMedians();
   panel.change("signal-exchange", "");
   checkMedians(loaded);
+});
+
+test("after scrolling, each median uses the returns of every chart priced at that exact time", async () => {
+  const rows = Array.from({length: 21}, (_, i) => ({...row, id: i + 1, exchange: i < 2 ? "Binance" : "Upbit"}));
+  const reports = new Map(), last = deferred();
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
+    reports.set(data.id, report);
+    if (data.id === 21) return last.promise;
+  });
+  const field = id => panel.document.getElementById(id);
+  const profits = () => ["signal-peak", ...peakPeriods.map(period => `signal-peak-${period}`)]
+    .map(prefix => field(`${prefix}-profit`).textContent);
+  const peaks = times => [null, null, null, ...times.map(peakTimeMs => ({label: "Peak", value: "1%", peakTimeMs}))];
+  field("signal-count").value = "21";
+  await panel.submit();
+  reports.get(1)(peaks([1000, 16000, 60000, 100000]), () => 0.80);
+  reports.get(2)(peaks([4000, 18000.25, 90000, 180000]), () => -0.02);
+  // This coin has prices but no peak times of its own.
+  const third = new Map([[39000.125, -0.01], [2500, 0], [17000.125, 0.04], [75000, 0.05]]);
+  reports.get(3)(peaks([]), ms => third.get(ms));
+  for (let id = 4; id <= 20; id++) reports.get(id)(null);
+  assert.equal(field("signal-peak-1m-median").textContent, "17 s");
+  assert.deepEqual(profits(), Array(5).fill("—"));
+  field("signals-results").querySelector(".signal-scroll").showThrough(17);
+  await flush();
+  assert.ok(reports.has(21));
+  assert.deepEqual(profits(), Array(5).fill("—"));
+  last.reject(Error("Chart unavailable"));
+  await flush();
+  assert.deepEqual(profits(), ["-1.00% (3/21)", "0.00% (3/21)", "+4.00% (3/21)", "+5.00% (3/21)", "+39.00% (2/21)"]);
+  panel.change("signal-exchange", "Binance");
+  assert.deepEqual(profits(), Array(5).fill("+39.00% (2/2)"));
+  await panel.submit();
+  assert.deepEqual(profits(), Array(5).fill("—"));
 });
 
 test("exchange changes immediately reuse measured rows while fresh lookups discard stale measurements", async () => {

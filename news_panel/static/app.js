@@ -205,7 +205,7 @@ const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", action: "Listing", result: null, visibleRows: [], loading: false, error: ""};
 const signalChartBatchSize = 20;
-const signalCharts = {session: null, preloaded: 0, mounted: new Map(), metricsById: new Map()};
+const signalCharts = {session: null, preloaded: 0, mounted: new Map(), measurementsById: new Map()};
 // The local chart is a separate document. Keep the table in this browser tab for the trip back.
 const signalCacheKey = "wirelog.listingSignals";
 const signalCacheVersion = 2;
@@ -280,16 +280,27 @@ function formatPeakTime(ms) {
   return [hours && `${hours} h`, minutes && `${minutes} min`, seconds && `${seconds} s`].filter(Boolean).join(" ");
 }
 
-function updatePeakMedian(idPrefix, times) {
-  let value = "—";
-  if (times.length) {
-    times.sort((a, b) => a - b);
-    const middle = Math.floor(times.length / 2);
-    const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
-    value = formatPeakTime(median);
-  }
-  byId(`${idPrefix}-median`).textContent = value;
+function median(values) {
+  if (!values.length) return null;
+  values.sort((a, b) => a - b);
+  const middle = Math.floor(values.length / 2);
+  return values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+}
+
+const profitPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay: "exceptZero",
+  minimumFractionDigits: 2, maximumFractionDigits: 2});
+
+function updatePeakMedian(idPrefix, times, measurements) {
+  const time = median(times);
+  byId(`${idPrefix}-median`).textContent = time === null ? "—" : formatPeakTime(time);
   byId(`${idPrefix}-count`).textContent = `${number(times.length)} peak ${times.length === 1 ? "time" : "times"}`;
+  let profit = "—";
+  if (measurements && time !== null) {
+    const returns = measurements.map(chart => chart?.profitAt?.(time)).filter(Number.isFinite);
+    const result = median(returns);
+    profit = `${result === null ? "—" : profitPercent.format(result)} (${returns.length}/${measurements.length})`;
+  }
+  byId(`${idPrefix}-profit`).textContent = profit;
 }
 
 function updatePeakMedians() {
@@ -302,8 +313,10 @@ function updatePeakMedians() {
     if (!peaksByRow.has(row)) peaksByRow.set(row, new Set());
     peaksByRow.get(row).add(time);
   }
-  updatePeakMedian("signal-peak", [...peaksByRow.values()].flatMap(times => [...times]));
-  for (const [period, times] of groups) updatePeakMedian(`signal-peak-${period}`, times);
+  const measurements = signals.visibleRows.map(row => signalCharts.measurementsById.get(signalPost(row)));
+  const settled = measurements.includes(undefined) ? null : measurements;
+  updatePeakMedian("signal-peak", [...peaksByRow.values()].flatMap(times => [...times]), settled);
+  for (const [period, times] of groups) updatePeakMedian(`signal-peak-${period}`, times, settled);
 }
 
 function updateSignalMetrics(detail, metrics, state = "unavailable", reset = false) {
@@ -364,13 +377,15 @@ function signalRow(row, index) {
 
 function signalTable(rows) {
   if (!rows.length) return "";
-  const summaries = Object.entries(peakColumns).map(([header, period]) =>
-    `<p title="Median elapsed time in the ${header} column of the displayed rows">Total best peak time (${header.replace("Peak ", "")})<br>
-      <strong id="signal-peak-${period}-median">—</strong> · <span id="signal-peak-${period}-count">0 peak times</span></p>`).join("");
+  function summary(prefix, label, title) {
+    return `<p title="${title}">${label}<br>
+      <strong id="${prefix}-median">—</strong> · <span id="${prefix}-count">0 peak times</span><br>
+      <span title="Median return from detection to this time, long for listings and short for delistings. Scroll to load all charts. The count shows priced signals out of displayed signals.">Median profit <strong id="${prefix}-profit">—</strong></span></p>`;
+  }
   return `<div class="caption signal-peak-summaries">
-    <p title="Median across all four Peak columns, counting each distinct peak time once per signal">Total best peak time<br>
-      <strong id="signal-peak-median">—</strong> · <span id="signal-peak-count">0 peak times</span></p>
-    ${summaries}
+    ${summary("signal-peak", "Total best peak time", "Median across all four Peak columns, counting each distinct peak time once per signal")}
+    ${Object.entries(peakColumns).map(([header, period]) => summary(`signal-peak-${period}`,
+      `Total best peak time (${header.replace("Peak ", "")})`, `Median elapsed time in the ${header} column of the displayed rows`)).join("")}
     </div>
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
@@ -395,11 +410,11 @@ function updateSignalResults(refresh = false) {
         // An expanded chart kept across a refresh still displays its own measurements.
         const retained = signalCharts.mounted.get(detail);
         const post = signalPost(row);
-        if (retained?.metrics) signalCharts.metricsById.set(post, retained.metrics);
-        const metrics = signalCharts.metricsById.get(post);
-        if (metrics || sameRows) {
-          const state = retained || index < previousCount ? "loading" : "deferred";
-          updateSignalMetrics(detail, metrics, state, true);
+        if (retained && "measurement" in retained) signalCharts.measurementsById.set(post, retained.measurement);
+        const measurement = signalCharts.measurementsById.get(post);
+        if (measurement !== undefined || sameRows) {
+          const state = measurement === null ? "unavailable" : retained || index < previousCount ? "loading" : "deferred";
+          updateSignalMetrics(detail, measurement?.metrics, state, true);
         }
       });
       updatePeakMedians();
@@ -488,20 +503,26 @@ async function mountSignalChart(index, detail) {
   const controller = new AbortController();
   const mount = {index, controller, ready: false};
   signalCharts.mounted.set(detail, mount);
+  if (signalCharts.measurementsById.get(post) === null) {
+    signalCharts.measurementsById.delete(post);
+    updatePeakMedians();
+  }
   updateSignalMetrics(detail, null, "loading");
+  function recordMeasurement(measurement) {
+    mount.measurement = measurement;
+    signalCharts.measurementsById.set(post, measurement);
+    updateSignalMetrics(detail, measurement?.metrics);
+    updatePeakMedians();
+  }
   try {
-    await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden, metrics => {
+    await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden, (metrics, profitAt) => {
       if (controller.signal.aborted) return;
-      mount.metrics = metrics;
-      if (metrics) signalCharts.metricsById.set(post, metrics);
-      else signalCharts.metricsById.delete(post);
-      updateSignalMetrics(detail, metrics);
-      updatePeakMedians();
+      recordMeasurement(metrics || profitAt ? {metrics, profitAt} : null);
     });
     mount.ready = true;
   } catch (error) {
     if (!controller.signal.aborted) {
-      if (!signalCharts.metricsById.has(post)) updateSignalMetrics(detail, null);
+      if (!signalCharts.measurementsById.has(post)) recordMeasurement(null);
       failure(container, error);
       container.dataset.chartRetry = "true";
     }
@@ -590,7 +611,7 @@ async function loadSignals() {
     if (exchange) params.set("exchange", exchange);
     if (action) params.set("action", action);
     const {rows} = await request(`/api/signals?${params}`);
-    signalCharts.metricsById.clear();
+    signalCharts.measurementsById.clear();
     signals.result = {requested: count, rows, loadedExchange: exchange, loadedAction: action};
     cacheSignals();
   } catch (error) {
