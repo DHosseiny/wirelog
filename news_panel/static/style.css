@@ -185,6 +185,30 @@ html:has(#messages-dialog[open]) { overflow: hidden; }
 .signal-peak-summaries { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 8px 16px; margin-bottom: 12px; }
 .signal-peak-summaries strong { color: var(--ink); font-variant-numeric: tabular-nums; }
 .signal-scroll { container-type: inline-size; }
+.signal-profit-chart { margin-top: 20px; }
+.signal-profit-chart > .caption { margin: 0; padding: 14px 20px; }
+#signal-profit-plot:not(:empty) { padding: 8px 20px 16px; }
+.profit-plot { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 9px; }
+.profit-plot-scroll { overflow-x: auto; }
+.profit-series { margin-inline: 5px; padding-top: 5px; }
+@media (hover: hover) and (pointer: fine) { .profit-series { min-width: var(--profit-min-width); } }
+.profit-plot-area, .profit-y-axis { height: clamp(180px, 26vw, 280px); }
+.profit-plot-area { position: relative; cursor: crosshair; }
+.profit-plot-area svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.profit-plot-area path { fill: none; vector-effect: non-scaling-stroke; }
+.profit-grid { stroke: var(--line); stroke-width: 1px; }
+.profit-grid.zero { stroke: var(--muted); }
+.profit-line { stroke: var(--green); stroke-width: 2px; stroke-linecap: round; stroke-linejoin: round; }
+.profit-cursor { position: absolute; inset-block: 0; width: 0; border-left: 1px dashed var(--muted); pointer-events: none; }
+.profit-cursor i { position: absolute; width: 8px; height: 8px; transform: translate(-50%, -50%); border: 1px solid var(--surface); border-radius: 50%; background: var(--green); }
+.profit-y-axis, .profit-x-axis { color: var(--muted); font: 12px var(--mono); }
+.profit-y-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; line-height: 0; margin-top: 5px; }
+.profit-x-axis { position: relative; height: 24px; margin-top: 8px; }
+.profit-x-axis span { position: absolute; transform: translateX(-50%); }
+.profit-x-axis span:first-child { transform: none; }
+.profit-x-axis span:last-child { transform: translateX(-100%); }
+.profit-x-title { grid-column: 2; text-align: center; color: var(--muted); font-size: 13px; }
+.profit-plot-readout { margin: 12px 0 0; font-size: 14px; font-variant-numeric: tabular-nums; }
 .signals-table { width: max-content; min-width: 100%; }
 .signals-table th { position: sticky; top: 0; z-index: 1; }
 .signals-table td { position: relative; }

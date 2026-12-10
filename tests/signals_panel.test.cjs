@@ -97,8 +97,13 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     return preloadChart(rows, signal);
   }};
   vm.runInContext(script, context);
+  const profitCharts = [];
+  context.renderSignalProfitChart = (container, points, delayMs) => {
+    container.textContent = "Rendered chart";
+    profitCharts.push({container, points, delayMs});
+  };
   await flush();
-  return {main, document, location, copied, preloads, background, navigate: () => vm.runInContext("navigate()", context),
+  return {main, document, location, copied, preloads, background, profitCharts, navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
@@ -354,6 +359,57 @@ test("profit averages all priced signals at each median peak time", async () => 
   assert.deepEqual(profits(), Array(5).fill("+39.00% (2/2)"));
   await panel.submit();
   assert.deepEqual(profits(), Array(5).fill("—"));
+});
+
+test("the 20-minute chart averages the priced trades at each second after all displayed chart data arrives", async () => {
+  const rows = Array.from({length: 21}, (_, i) => ({...row, id: i + 1, exchange: i === 0 ? "Binance" : "Upbit"}));
+  const reports = new Map();
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
+    reports.set(data.id, report);
+  });
+  const field = id => panel.document.getElementById(id);
+  const editDelay = value => panel.input(Object.assign(field("signal-delay"), {
+    valueAsNumber: value, validity: {valid: Number.isFinite(value)}, reportValidity: () => Number.isFinite(value),
+  }));
+  const samples = points => Array.from(points, ({profit, tradeCount}) => [profit, tradeCount]);
+  field("signal-count").value = String(rows.length);
+  await panel.submit();
+  reports.get(1)({peakTimes: {}, profitAt: (exit, entry) => (exit - entry) / 100000});
+  for (let id = 2; id <= 20; id++) reports.get(id)(null);
+  assert.equal(panel.profitCharts.length, 0);
+
+  // The final signal has a priced entry at +600 ms, and coverage ends at +2.6 s.
+  panel.background[0].report(0, {peakTimes: {}, profitAt: (exit, entry) =>
+    entry < 100 || exit > 2600 ? null : -(exit - entry) / 200000});
+  const chart = panel.profitCharts.at(-1);
+  const table = field("signals-results").innerHTML;
+  assert.ok(table.indexOf(`id="${chart.container.id}"`) > table.indexOf("</table>"));
+  assert.equal(reports.has(21), false, "background data suffices without mounting the last chart");
+  assert.equal(chart.delayMs, 600);
+  assert.equal(chart.points.length, 1201);
+  assert.deepEqual(samples(chart.points.slice(0, 3)), [[0, 2], [0.0025, 2], [0.005, 2]]);
+  assert.deepEqual(samples(chart.points.slice(3)), Array.from({length: 1198}, (_, i) => [(i + 3) / 100, 1]),
+    "the remaining trade supplies each second's profit once the second trade loses coverage");
+
+  const renders = panel.profitCharts.length;
+  editDelay(NaN);
+  assert.equal(panel.profitCharts.length, renders);
+  assert.equal(chart.container.textContent, "");
+  assert.match(field("signal-profit-summary").textContent, /valid trade delay/i);
+  editDelay(0.25);
+  const delayed = panel.profitCharts.at(-1);
+  assert.equal(delayed.delayMs, 0.25);
+  assert.deepEqual(samples(delayed.points), Array.from({length: 1201}, (_, second) => [second / 100, 1]));
+  panel.change("signal-exchange", "Upbit");
+  for (let id = 2; id <= 20; id++) reports.get(id)(null);
+  assert.equal(panel.profitCharts.at(-1), delayed, "no displayed trade can enter at this delay");
+  assert.equal(field("signal-profit-plot").textContent, "");
+  assert.match(field("signal-profit-summary").textContent, /no displayed signal/i);
+  editDelay(600);
+  const filtered = panel.profitCharts.at(-1);
+  assert.deepEqual(samples(filtered.points.slice(0, 3)), [[0, 1], [-0.005, 1], [-0.01, 1]]);
+  assert.ok(filtered.points.slice(3).every(point => point.profit === null && point.tradeCount === 0),
+    "a gap has zero priced trades");
 });
 
 test("exchange changes immediately reuse measured rows while fresh lookups discard stale measurements", async () => {

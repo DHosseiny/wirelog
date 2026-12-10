@@ -291,9 +291,6 @@ function median(values) {
   return values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
 }
 
-const profitPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay: "exceptZero",
-  minimumFractionDigits: 2, maximumFractionDigits: 2});
-
 function updatePeakMedian(idPrefix, times, measurements) {
   const time = median(times);
   byId(`${idPrefix}-median`).textContent = time === null ? "—" : formatPeakTime(time);
@@ -311,7 +308,37 @@ function updatePeakMedian(idPrefix, times, measurements) {
   }
 }
 
-function updatePeakMedians() {
+function updateSignalProfitChart(measurements, delayMs) {
+  const plot = byId("signal-profit-plot");
+  const summary = byId("signal-profit-summary");
+  plot.textContent = "";
+  if (!measurements || !Number.isFinite(delayMs)) {
+    summary.textContent = measurements ? "Enter a valid trade delay." : "Loading chart data…";
+    return;
+  }
+  const trades = measurements.filter(chart => Number.isFinite(chart?.profitAt?.(delayMs, delayMs)));
+  if (!trades.length) {
+    summary.textContent = "No displayed signal has a price at the selected entry time.";
+    return;
+  }
+
+  const points = Array.from({length: 20 * 60 + 1}, (_, second) => {
+    const exitMs = delayMs + second * 1000;
+    let total = 0, tradeCount = 0;
+    for (const trade of trades) {
+      const profit = trade.profitAt(exitMs, delayMs);
+      if (!Number.isFinite(profit)) continue;
+      total += profit;
+      tradeCount++;
+    }
+    return {profit: tradeCount ? total / tradeCount : null, tradeCount};
+  });
+  summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} signals priced at entry. ` +
+    "Each second averages trades with an exit price.";
+  renderSignalProfitChart(plot, points, delayMs);
+}
+
+function updateSignalSummaries() {
   const groups = new Map(Object.values(peakColumns).map(period => [period, []]));
   const measurements = signals.visibleRows.map(row => signalCharts.measurementsById.get(signalPost(row)));
   const allTimes = [];
@@ -323,6 +350,7 @@ function updatePeakMedians() {
   const settled = measurements.includes(undefined) ? null : measurements;
   updatePeakMedian("signal-peak", allTimes, settled);
   for (const [period, times] of groups) updatePeakMedian(`signal-peak-${period}`, times, settled);
+  updateSignalProfitChart(settled, signals.delayMs);
 }
 
 function updateSignalMetrics(detail, metrics, state = "unavailable", reset = false) {
@@ -387,7 +415,10 @@ function signalTable(rows) {
     </div>
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
-    <tbody>${rows.map(signalRow).join("")}</tbody></table></div>`;
+    <tbody>${rows.map(signalRow).join("")}</tbody></table></div>
+    <section class="panel signal-profit-chart" aria-labelledby="signal-profit-heading">
+    <div class="panel-head"><h2 id="signal-profit-heading">Portfolio profit by exit time</h2></div>
+    <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot"></div></section>`;
 }
 
 function updateSignalResults(refresh = false) {
@@ -415,7 +446,7 @@ function updateSignalResults(refresh = false) {
           updateSignalMetrics(detail, measurement?.metrics, state, true);
         }
       });
-      updatePeakMedians();
+      updateSignalSummaries();
       preloadSignalCharts(visible, previousCount);
     }
     for (const {index, detail} of reopen) mountSignalChart(index, detail);
@@ -505,7 +536,7 @@ function recordSignalMeasurement(index, measurement) {
   if (signalCharts.measurementsById.get(post) === measurement) return;
   signalCharts.measurementsById.set(post, measurement);
   updateSignalMetrics(byId(`signal-chart-${index}`), measurement?.metrics);
-  updatePeakMedians();
+  updateSignalSummaries();
 }
 
 async function mountSignalChart(index, detail) {
@@ -518,7 +549,7 @@ async function mountSignalChart(index, detail) {
   signalCharts.mounted.set(detail, mount);
   if (signalCharts.measurementsById.get(post) === null) {
     signalCharts.measurementsById.delete(post);
-    updatePeakMedians();
+    updateSignalSummaries();
   }
   updateSignalMetrics(detail, null, "loading");
   try {
@@ -966,7 +997,7 @@ document.addEventListener("input", event => {
   if (input.id === "signal-count") signals.count = input.value;
   if (input.id === "signal-delay") {
     signals.delayMs = input.validity.valid ? input.valueAsNumber : null;
-    if (signals.visibleRows.length) updatePeakMedians();
+    if (signals.visibleRows.length) updateSignalSummaries();
   }
   if (input.id === "start-date") {
     state.start_date = input.value;
