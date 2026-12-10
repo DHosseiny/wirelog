@@ -305,8 +305,9 @@ function updatePeakMedian(idPrefix, times, measurements) {
     profit.textContent = "— (peak before entry)";
   } else {
     const returns = measurements.map(chart => chart?.profitAt?.(time, signals.delayMs)).filter(Number.isFinite);
-    const result = median(returns);
-    profit.textContent = `${result === null ? "—" : profitPercent.format(result)} (${returns.length}/${measurements.length})`;
+    const total = returns.reduce((sum, value) => sum + value, 0);
+    const average = returns.length ? profitPercent.format(total / returns.length) : "—";
+    profit.textContent = `${average} (${returns.length}/${measurements.length})`;
   }
 }
 
@@ -387,7 +388,7 @@ function signalTable(rows) {
   function summary(prefix, label, title) {
     return `<p title="${title}">${label}<br>
       <strong id="${prefix}-median">—</strong> · <span id="${prefix}-count">0 peak times</span><br>
-      <span title="Median return from the delayed entry to this peak time, long for listings and short for delistings. Scroll to load all charts. The count shows priced signals out of displayed signals.">Median profit <strong id="${prefix}-profit">—</strong></span></p>`;
+      <span title="Average return from the delayed entry to this peak time, long for listings and short for delistings. Scroll to load all charts. The count shows priced signals out of displayed signals.">Average profit <strong id="${prefix}-profit">—</strong></span></p>`;
   }
   return `<div class="caption signal-peak-summaries">
     ${summary("signal-peak", "Total best peak time", "Median across all four Peak columns, counting each distinct peak time once per signal")}

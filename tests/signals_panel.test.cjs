@@ -309,7 +309,7 @@ test("chart metrics show native labels, values, direction and supporting text on
   checkMedians(loaded);
 });
 
-test("after scrolling, each median uses the returns of every chart priced at that exact time", async () => {
+test("profit averages all priced signals at each median peak time", async () => {
   const rows = Array.from({length: 21}, (_, i) => ({...row, id: i + 1, exchange: i < 2 ? "Binance" : "Upbit"}));
   const reports = new Map(), last = deferred(), storage = new Map();
   let requests = 0;
@@ -343,7 +343,7 @@ test("after scrolling, each median uses the returns of every chart priced at tha
   assert.deepEqual(profits(), Array(5).fill("—"));
   last.reject(Error("Chart unavailable"));
   await flush();
-  assert.deepEqual(profits(), ["-1.00% (3/21)", "0.00% (3/21)", "+4.00% (3/21)", "+5.00% (3/21)", "+39.00% (2/21)"]);
+  assert.deepEqual(profits(), ["+25.67% (3/21)", "+26.00% (3/21)", "+27.33% (3/21)", "+27.67% (3/21)", "+39.00% (2/21)"]);
   const batches = panel.preloads.length;
   editDelay(2500.5);
   assert.equal(profits()[1], "— (peak before entry)");
@@ -351,7 +351,7 @@ test("after scrolling, each median uses the returns of every chart priced at tha
   editDelay(NaN, false);
   assert.deepEqual(profits(), Array(5).fill("—"));
   editDelay(0);
-  assert.deepEqual(profits(), [...Array(4).fill("-2.00% (3/21)"), "-11.00% (2/21)"]);
+  assert.deepEqual(profits(), ["-7.67% (3/21)", "-7.33% (3/21)", "-6.00% (3/21)", "-5.67% (3/21)", "-11.00% (2/21)"]);
   assert.equal(requests, 1);
   assert.equal(panel.preloads.length, batches);
   panel.change("signal-delay", "0");
