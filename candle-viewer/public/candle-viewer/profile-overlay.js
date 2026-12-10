@@ -2,7 +2,7 @@ import { calculateVolumeProfile } from "./volume-profile.js";
 
 const highColor = "#48bb9a";
 const lowColor = "#ee7982";
-const pocColor = "#e7cd84";
+const pocColor = "#ffffff";
 
 const rowFont = "bold 10px sans-serif";
 const compactVolume = new Intl.NumberFormat("en-US", { notation: "compact", maximumSignificantDigits: 3 });
@@ -40,7 +40,7 @@ class ProfileOverlay {
   constructor(chart, series) {
     this.scale = chart.timeScale();
     this.series = series;
-    this.areaLines = [];
+    this.priceLines = [];
     const foreground = { draw: target => this.drawForeground(target) };
     this.views = [
       { zOrder: () => "bottom", renderer: () => this.range ? this : null },
@@ -54,43 +54,41 @@ class ProfileOverlay {
   setRange(range, profile) {
     this.range = range;
     this.profile = profile;
-    const levels = [];
+    this.levels = [];
     if (profile) {
-      const { valueAreaHigh: high, valueAreaLow: low } = profile;
-      if (high === low) levels.push({ title: "VAH / VAL", price: high, color: pocColor });
-      else levels.push({ title: "VAH", price: high, color: highColor }, { title: "VAL", price: low, color: lowColor });
+      const { valueAreaHigh: high, valueAreaLow: low, poc } = profile;
+      this.levels = high === low ? [{ title: "VAH / POC / VAL", price: poc, color: pocColor }] : [
+        { title: "VAH", price: high, color: highColor },
+        { title: "POC", price: poc, color: pocColor },
+        { title: "VAL", price: low, color: lowColor },
+      ];
     }
-    while (this.areaLines.length > levels.length) this.series.removePriceLine(this.areaLines.pop());
-    levels.forEach((level, index) => {
-      if (this.areaLines[index]) this.areaLines[index].applyOptions(level);
-      else this.areaLines.push(this.series.createPriceLine({
+    while (this.priceLines.length > this.levels.length) this.series.removePriceLine(this.priceLines.pop());
+    this.levels.forEach((level, index) => {
+      if (this.priceLines[index]) this.priceLines[index].applyOptions(level);
+      else this.priceLines.push(this.series.createPriceLine({
         ...level, lineVisible: false, axisLabelVisible: true,
       }));
     });
     this.requestUpdate();
   }
 
-  drawLevels(ctx, paneWidth, left, right) {
-    const { valueAreaHigh, valueAreaLow, poc } = this.profile;
+  drawLevels(ctx, paneWidth) {
     // Native price lines round their stroke to whole device pixels. Keep their
     // axis labels, and draw the lines at 1.5 CSS pixels at every pixel density.
     ctx.save();
     ctx.globalAlpha = 1;
     ctx.lineWidth = 1.5;
     ctx.setLineDash([]);
-    const stroke = (price, color, start, end) => {
+    for (const { price, color } of this.levels) {
       const y = this.series.priceToCoordinate(price);
-      if (y == null) return;
+      if (y == null) continue;
       ctx.beginPath();
       ctx.strokeStyle = color;
-      ctx.moveTo(start, y);
-      ctx.lineTo(end, y);
+      ctx.moveTo(0, y);
+      ctx.lineTo(paneWidth, y);
       ctx.stroke();
-    };
-    const flat = valueAreaHigh === valueAreaLow;
-    stroke(valueAreaHigh, highColor, 0, flat ? paneWidth / 2 : paneWidth);
-    stroke(valueAreaLow, lowColor, flat ? paneWidth / 2 : 0, paneWidth);
-    stroke(poc, pocColor, left, right);
+    }
     ctx.restore();
   }
 
@@ -115,9 +113,9 @@ class ProfileOverlay {
 
       this.labelBounds = { left, right };
       ctx.font = rowFont;
-      // The chart draws the VA titles inside the right edge of the price pane.
-      const axisTitle = profile.valueAreaHigh === profile.valueAreaLow ? "VAH / VAL" : "VAH";
-      const labelRight = mediaSize.width - ctx.measureText(axisTitle).width - 16;
+      // The chart draws price-line titles inside the right edge of the price pane.
+      const titleWidth = Math.max(...this.levels.map(level => ctx.measureText(level.title).width));
+      const labelRight = mediaSize.width - titleWidth - 16;
       const volumeScale = width * 0.38 / profile.maxVolume;
       for (const [index, row] of profile.rows.entries()) {
         if (row.total <= 0) continue;
@@ -128,9 +126,9 @@ class ProfileOverlay {
         const y = Math.min(top, bottom);
         const inValueArea = index >= profile.valueAreaLowIndex && index <= profile.valueAreaHighIndex;
         ctx.globalAlpha = inValueArea ? 0.78 : 0.37;
-        ctx.fillStyle = "#63b8d3";
+        ctx.fillStyle = "#4299ff";
         ctx.fillRect(left, y, row.up * volumeScale, height);
-        ctx.fillStyle = "#ab8fcd";
+        ctx.fillStyle = "#f58bb7";
         ctx.fillRect(left + row.up * volumeScale, y, row.down * volumeScale, height);
         const center = (top + bottom) / 2;
         if (center < 5 || center > mediaSize.height - 5) continue;
@@ -146,7 +144,7 @@ class ProfileOverlay {
     if (!this.labelBounds) return;
     const { left, right } = this.labelBounds;
     target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
-      this.drawLevels(ctx, mediaSize.width, left, right);
+      this.drawLevels(ctx, mediaSize.width);
       ctx.font = rowFont;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";

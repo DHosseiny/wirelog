@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import type { CandleWindow } from "../src/candle-viewer/candles.js";
 const { createProfileTool } = await import(new URL("../../public/candle-viewer/profile-overlay.js", import.meta.url).href);
+const priceToCoordinate = (price: number) => (13 - price) * 80;
 
 class Element {
   textContent = "";
@@ -75,7 +76,7 @@ function loadUi(search = "", lookup?: (query: URLSearchParams) => Promise<unknow
               if (paneIndex === 0) profilePrimitive = primitive;
               primitive.attached({ requestUpdate() {} });
             },
-            priceToCoordinate: (price: number) => (13 - price) * 80,
+            priceToCoordinate,
             setData(data: typeof plotted) {
               if (paneIndex === 1) volumes = data;
               else if (paneIndex === 2) mfiLines.set(this, data);
@@ -144,15 +145,15 @@ test("fixed range profile uses displayed candles, supports reverse picks, and re
   assert.match(selected, /POC .*Volume 16 .*2\/4 candles with volume/);
   assert.equal(ui.element("profile-from").value, String(target));
   assert.equal(ui.element("profile-to").value, String(target + 3));
-  assert.deepEqual(ui.levels(), [["VAH", 11], ["VAL", 9]]);
+  assert.deepEqual(ui.levels(), [["VAH", 11], ["POC", 9.0625], ["VAL", 9]]);
   action("profile-draw");
   ui.click(target + 1);
   action("profile-draw");
   assert.equal(status(), selected);
-  assert.deepEqual(ui.levels(), [["VAH", 11], ["VAL", 9]]);
+  assert.deepEqual(ui.levels(), [["VAH", 11], ["POC", 9.0625], ["VAL", 9]]);
   ui.element("profile-rows").value = "48";
   action("profile-rows", "change");
-  assert.deepEqual(ui.levels(), [["VAH", 11.0625], ["VAL", 9]]);
+  assert.deepEqual(ui.levels(), [["VAH", 11.0625], ["POC", 9.03125], ["VAL", 9]]);
   action("profile-clear");
   assert.equal(status(), "");
   assert.deepEqual(ui.levels(), []);
@@ -171,8 +172,8 @@ test("fixed range profile uses displayed candles, supports reverse picks, and re
   action("profile-draw");
   ui.click(target);
   ui.click(target);
-  assert.deepEqual(ui.levels(), [["VAH / VAL", 10]]);
-  assert.equal(ui.axisLabels()[0]?.color, "#e7cd84");
+  assert.deepEqual(ui.levels(), [["VAH / POC / VAL", 10]]);
+  assert.equal(ui.axisLabels()[0]?.color, "#ffffff");
   ui.context.data = { ...data, candles: [], reference: undefined };
   runInContext("render(data)", ui.context);
   assert.equal(status(), "");
@@ -193,25 +194,38 @@ test("profile draws solid 1.5px levels and displays the volumes in each directio
   ui.click(target - 10);
   ui.click(target + 10);
   assert.deepEqual(ui.axisLabels().map(level => [level.title, level.color, level.lineVisible]),
-    [["VAH", "#48bb9a", false], ["VAL", "#ee7982", false]]);
+    [["VAH", "#48bb9a", false], ["POC", "#ffffff", false], ["VAL", "#ee7982", false]]);
 
-  const strokes: { color: string; width: number; dash: number[] }[] = [];
+  const strokes: { color: string; width: number; dash: number[]; points: number[][] }[] = [];
+  const fills: { color: string; width: number }[] = [];
   const text: string[] = [];
+  let points: number[][] = [];
   let dash: number[] = [];
   const context = {
-    strokeStyle: "", lineWidth: 1,
-    beginPath() {}, moveTo() {}, lineTo() {}, save() {}, restore() {}, fillRect() {},
+    fillStyle: "", strokeStyle: "", lineWidth: 1,
+    beginPath() { points = []; },
+    moveTo(x: number, y: number) { points.push([x, y]); },
+    lineTo(x: number, y: number) { points.push([x, y]); },
+    save() {}, restore() {},
+    fillRect(_x: number, _y: number, width: number) { fills.push({ color: this.fillStyle, width }); },
     setLineDash(value: number[]) { dash = value; },
-    stroke() { strokes.push({ color: this.strokeStyle, width: this.lineWidth, dash }); },
+    stroke() { strokes.push({ color: this.strokeStyle, width: this.lineWidth, dash, points }); },
     measureText(value: string) { return { width: value.length * 6 }; },
     fillText(value: string) { text.push(value); }, strokeText() {},
   };
   const scope = { context, mediaSize: { width: 800, height: 400 } };
   const targetCanvas = { useMediaCoordinateSpace(draw: (canvas: typeof scope) => void) { draw(scope); } };
   for (const view of ui.profileViews()) view.renderer()?.draw(targetCanvas);
-  for (const color of ["#48bb9a", "#ee7982", "#e7cd84"]) {
-    assert.deepEqual(strokes.find(stroke => stroke.color === color), { color, width: 1.5, dash: [] });
+  for (const { color, price } of ui.axisLabels()) {
+    const y = priceToCoordinate(price);
+    assert.deepEqual(strokes.find(stroke => stroke.color === color),
+      { color, width: 1.5, dash: [], points: [[0, y], [scope.mediaSize.width, y]] });
   }
+  const buyBars = fills.filter(fill => fill.color === "#4299ff");
+  const sellBars = fills.filter(fill => fill.color === "#f58bb7");
+  assert.equal(buyBars.length, 12);
+  assert.equal(sellBars.length, 12);
+  assert.ok(buyBars.every((buy, index) => buy.width > 0 && buy.width === 2 * sellBars[index]!.width));
   assert.ok(text.includes("100"), "each price band has 100 up volume");
   assert.ok(text.includes("50"), "each price band has 50 down volume");
 });
