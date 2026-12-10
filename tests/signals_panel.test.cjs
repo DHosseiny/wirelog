@@ -5,6 +5,7 @@ const {join} = require("node:path");
 const vm = require("node:vm");
 
 const script = readFileSync(join(__dirname, "../news_panel/static/app.js"), "utf8");
+const chartScript = readFileSync(join(__dirname, "../news_panel/static/signal-chart.js"), "utf8");
 const config = {date_range: true, google: {}, sources: [],
   signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]};
 const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
@@ -46,6 +47,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
   }
   const location = {hash: "#signals"};
   const document = {
+    currentScript: {src: "http://localhost/static/signal-chart.js"},
     querySelector: () => main, querySelectorAll: () => [],
     addEventListener(type, fn) { handlers[type] = fn; },
     getElementById(id) {
@@ -89,18 +91,19 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     body: {classList: {toggle() {}}},
   };
   const window = {ResizeObserver, addEventListener() {}, getSelection: () => ({isCollapsed: true})};
-  window.wirelogSignalChart = {mount: mountChart, preload(rows, signal) {
-    preloads.push({rows, signal});
-    return preloadChart(rows, signal);
-  }};
   if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request, latestSignals};
-  const context = vm.createContext({document, window, location, URL, URLSearchParams, AbortController, ResizeObserver, clearTimeout, setTimeout: () => 0,
+  const context = vm.createContext({document, window, location, URL, URLSearchParams, TextEncoder, AbortController, ResizeObserver, clearTimeout, setTimeout: () => 0,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
     sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val)},
     localStorage: {getItem: key => localStore.get(key) ?? null, setItem: (key, val) => localStore.set(key, val)},
     fetch: async path => Response.json(path === "/api/config" ? config :
       path === "/static/odaily-filters.json" ? null : await request(path)),
   });
+  vm.runInContext(chartScript, context);
+  window.wirelogSignalChart = {mount: mountChart, preload(rows, signal) {
+    preloads.push({rows, signal});
+    return preloadChart(rows, signal);
+  }};
   vm.runInContext(script, context);
   await flush();
   return {main, document, location, copied, preloads, navigate: () => vm.runInContext("navigate()", context),
@@ -604,24 +607,25 @@ for (const isHosted of [false, true]) {
     assert.equal(container.dataset.chartRetry, undefined, "a stale rejection cannot mark the replacement");
   });
 
-  test(`${isHosted ? "hosted" : "local"} NewListings buttons require a listing page and support older results`, async () => {
+  test(`${isHosted ? "hosted" : "local"} chart icons open the CryptoListing.ws event for each supported row`, async () => {
     const rows = [
-      {...row, newlistings_url: undefined},
-      {...row, newlistings_url: "https://example.com/listings/upbit/one-F7Qr29"},
-      {...row, newlistings_url: "https://newlistings.pro/"},
-      {...row, newlistings_url: undefined, announcement_url: row.newlistings_url},
+      {...row, ticker: "IOTX", timestamp: "2026-12-09T11:40:02Z", newlistings_url: undefined},
+      {...row, exchange: "Binance", market: "Futures", action: "Delisting", ticker: "ABC"},
+      {...row, exchange: "Coinbase"},
     ];
     const panel = await openPanel(isHosted, new Map(), async () => ({rows}));
+    panel.change("signal-action", "");
     panel.document.getElementById("signal-count").value = String(rows.length);
     await panel.submit();
     const table = panel.document.getElementById("signals-results").innerHTML;
     const messageCells = [...table.matchAll(/<tr><td>(.*?)<\/td>/gs)].map(match => match[1]);
     assert.equal(messageCells.length, rows.length);
-    const listingLink = /<a\b[^>]*\baria-label="Open listing on NewListings"[^>]*>/;
-    for (const cell of messageCells.slice(0, -1)) assert.doesNotMatch(cell, listingLink);
-    const legacy = messageCells.at(-1).match(listingLink);
-    assert.ok(legacy);
-    assert.ok(legacy[0].includes(`href="${row.newlistings_url}"`));
+    const chartLink = /<a\b[^>]*href="([^"]+)"[^>]*aria-label="Open chart on CryptoListing.ws"/;
+    assert.deepEqual(messageCells.map(cell => cell.match(chartLink)?.[1]), [
+      "https://cryptolisting.ws/listings/upbit-spot-listing-iotx-2026-12-09/",
+      "https://cryptolisting.ws/listings/binance-futures-delisting-abc-2026-12-02/",
+      undefined,
+    ]);
   });
 
   test(`${isHosted ? "hosted" : "local"} signal type filters rows and peak times alongside exchange`, async () => {
@@ -767,12 +771,12 @@ for (const isHosted of [false, true]) {
     assert.match(links[4][0], /aria-label="Open 10-second chart/);
     const message = cells[0].match(/<a\b([^>]*\bclass="signal-message"[^>]*)>(.*?)<\/a>/s);
     const arrow = cells[0].match(/<a\b([^>]*\baria-label="Open announcement"[^>]*)>(.*?)<\/a>/s);
-    const listing = cells[0].match(/<a\b([^>]*\baria-label="Open listing on NewListings"[^>]*)>(.*?)<\/a>/s);
+    const listing = cells[0].match(/<a\b([^>]*\baria-label="Open chart on CryptoListing.ws"[^>]*)>(.*?)<\/a>/s);
     assert.ok(message && arrow && listing);
     assert.match(message[1], /href="https:\/\/t\.me\/NewListingsFeed\/42"/);
     assert.ok(arrow[1].includes(`href="${row.announcement_url}"`));
     assert.match(arrow[2], /↗/);
-    assert.ok(listing[1].includes(`href="${row.newlistings_url}"`));
+    assert.ok(listing[1].includes('href="https://cryptolisting.ws/listings/upbit-spot-listing-u-e794b2-2026-12-02/"'));
     for (const attributes of [message[1], arrow[1], listing[1]]) {
       assert.match(attributes, /target="_blank"/);
       assert.match(attributes, /rel="noopener noreferrer"/);
