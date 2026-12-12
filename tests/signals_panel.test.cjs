@@ -500,13 +500,18 @@ test("the TP chart averages filled targets and timed exits across participating 
   report(44, 1.2, 0.15);
   const table = field("signals-results").innerHTML;
   assert.ok(table.indexOf('id="signal-tp-plot"') > table.indexOf("</table>"));
-  assert.equal(panel.tpCharts.at(-1).points.length, 101);
+  assert.equal(panel.tpCharts.at(-1).points.length, 301);
   check(0, 0, 3);
   check(10, 0.10, 3);
   check(11, 0.11, 2);
   check(25, 0.25, 2);
   check(26, 0.105, 2);
   check(100, 0.475, 2);
+  check(120, 0.575, 2);
+  check(121, 0.05, 2);
+  check(300, 0.05, 2);
+  report(44, 3, 0.15);
+  check(300, 1.475, 2);
 
   panel.change("signal-exchange", "Binance");
   check(10, 0.10, 1);

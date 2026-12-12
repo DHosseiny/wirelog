@@ -208,6 +208,7 @@ const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", 
 const signalFilterFields = {"signal-exchange": "exchange", "signal-action": "action", "signal-ticker-count": "tickerCount"};
 const signalChartBatchSize = 20;
 const signalHoldingSeconds = 20 * 60;
+const maxTakeProfitPercent = 300;
 const signalCharts = {session: null, preloaded: 0, mounted: new Map(), measurementsById: new Map()};
 const signalCacheKey = "wirelog.listingSignals";
 // A table change invalidates every saved lookup, including the last-view snapshot.
@@ -360,7 +361,7 @@ function updatePeakMedian(idPrefix, times, measurements) {
 }
 
 function signalTakeProfitPoints(trades) {
-  return Array.from({length: 101}, (_, percent) => {
+  return Array.from({length: maxTakeProfitPercent + 1}, (_, percent) => {
     const target = percent / 100;
     let total = 0, tradeCount = 0;
     for (const {peakProfit, timeoutProfit} of trades) {
