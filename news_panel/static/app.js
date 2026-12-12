@@ -359,13 +359,11 @@ function updatePeakMedian(idPrefix, times, measurements) {
   }
 }
 
-function signalTakeProfitPoints(trades, entryMs) {
-  const deadlineMs = entryMs + signalHoldingSeconds * 1000;
-  const windows = trades.map(trade => trade.takeProfitWindow?.(entryMs, deadlineMs)).filter(Boolean);
+function signalTakeProfitPoints(trades) {
   return Array.from({length: 101}, (_, percent) => {
     const target = percent / 100;
     let total = 0, tradeCount = 0;
-    for (const {peakProfit, timeoutProfit} of windows) {
+    for (const {peakProfit, timeoutProfit} of trades) {
       // Allow for rounding when a quoted price lands exactly on a whole-percent target.
       const profit = peakProfit + 4 * Number.EPSILON >= target ? target : timeoutProfit;
       if (!Number.isFinite(profit)) continue;
@@ -386,28 +384,33 @@ function updateSignalProfitCharts(measurements, delayMs) {
     summary.textContent = tpSummary.textContent = measurements ? "Enter a valid trade delay." : "Loading chart data…";
     return;
   }
-  const trades = measurements.filter(chart => Number.isFinite(chart?.profitAt?.(delayMs, delayMs)));
+  const deadlineMs = delayMs + signalHoldingSeconds * 1000;
+  const trades = [];
+  for (const chart of measurements) {
+    const outcome = chart?.takeProfitWindow?.(delayMs, deadlineMs);
+    if (outcome) trades.push({chart, ...outcome});
+  }
   if (!trades.length) {
-    summary.textContent = tpSummary.textContent = "No displayed signal has a price at the selected entry time.";
+    summary.textContent = tpSummary.textContent = "No displayed signal has both an entry price and a later price within 20 minutes.";
     return;
   }
 
   const points = Array.from({length: signalHoldingSeconds + 1}, (_, second) => {
     const exitMs = delayMs + second * 1000;
     let total = 0, tradeCount = 0;
-    for (const trade of trades) {
-      const profit = trade.profitAt(exitMs, delayMs);
+    for (const {chart} of trades) {
+      const profit = chart.profitAt(exitMs, delayMs);
       if (!Number.isFinite(profit)) continue;
       total += profit;
       tradeCount++;
     }
     return {profit: tradeCount ? total / tradeCount : null, tradeCount};
   });
-  summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} signals priced at entry. ` +
+  summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} signals with entry and exit data. ` +
     "Each second averages trades with an exit price.";
   renderSignalProfitChart(plot, points, delayMs);
   tpSummary.textContent = "Average return before fees across participating coins. Each trade closes at its target or 20 minutes after entry.";
-  renderSignalTakeProfitChart(tpPlot, signalTakeProfitPoints(trades, delayMs));
+  renderSignalTakeProfitChart(tpPlot, signalTakeProfitPoints(trades));
 }
 
 function updateSignalSummaries() {

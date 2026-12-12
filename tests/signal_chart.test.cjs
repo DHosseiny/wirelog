@@ -182,7 +182,7 @@ test("signal profit uses the chart's last known trade or finished close, bounded
   }
   const chart = {stats: {p0: 100}, mk: market};
   const long = await lookup(chart);
-  for (const [ms, expected] of [[0, 0], [0.499, 0], [0.5, 0.01], [999.999, 0.01], [1000, 0.02],
+  for (const [ms, expected] of [[0, 0], [0.499, null], [0.5, 0.01], [999.999, 0.01], [1000, 0.02],
     [2000, 0.05], [10000, 0.03], [16999.999, 0.03], [17000, -0.05], [20000, 0.06], [30000, 0.10],
     [60000, -0.20], [120000, 0.35], [120001, null]]) assert.equal(long(ms), expected, String(ms));
   const short = await lookup({...chart, short: true, stats: {p0: 100, coverage_s: 90}});
@@ -201,6 +201,53 @@ test("signal profit uses the chart's last known trade or finished close, bounded
   assert.equal(lateStart(17000, 599.999), null);
   assert.equal(lateStart(17000, 600), 0.2);
   assert.equal(await lookup({mk: {q: 1}}), null);
+});
+
+test("profit requires a later observation within the trade, even with full-day coverage", async () => {
+  // Like AXIS, the first completed candle after detection closes 4 h 22 min later.
+  const doc = {
+    stats: {p0: 100, coverage_s: 86400, p_5m: 100, p_1h: 100, p_24h: 110, dd_from_peak_1h_pct: 0,
+      peak_10s: {at_ms: 0, price: 100, pct: 0}, peak_1h: {at_ms: 0, price: 100, pct: 0},
+      peak_24h: {at_ms: 15780000, price: 110, pct: 10}},
+    mk: {q: 1, d: {s: [-1800, 17460, 60, 70620], c: [100, 0, 10, 0]}},
+  };
+  const {api, controller, container} = renderer(() => Response.json(doc));
+  let chart;
+  await api.mount(container, row, controller.signal, true, measurement => { chart = measurement; });
+  controller.abort();
+  const payload = container.child.srcdoc.match(/<script type="application\/json" id="chart-data">([^<]+)<\/script>/)[1];
+  const {stats} = JSON.parse(payload);
+  assert.equal(stats.p_5m, undefined);
+  assert.equal(stats.p_1h, undefined);
+  assert.equal(stats.dd_from_peak_1h_pct, undefined);
+  assert.equal(stats.p_24h, 110);
+  assert.equal(chart.profitAt(1200600, 600), null);
+  assert.equal(chart.takeProfitWindow(600, 1200600), null);
+  assert.deepEqual({...chart.peakTimes}, {"24h": 15780000});
+  assert.deepEqual(Array.from(chart.metrics, metric => metric.value),
+    ["100.00", "n/a", "n/a", "n/a", "n/a", "+10.0%", "n/a", "n/a", "+10.0%"]);
+  assert.equal(chart.metrics[6].detail, "");
+  const firstClose = 15720000;
+  assert.equal(chart.profitAt(firstClose, 600), 0);
+  assert.deepEqual({...chart.takeProfitWindow(600, firstClose)}, {peakProfit: 0, timeoutProfit: 0});
+  assert.equal(chart.takeProfitWindow(firstClose, firstClose + 59999), null);
+  assert.equal(chart.profitAt(firstClose + 60000, firstClose), 0.1);
+});
+
+test("empty candles cannot supply prices or TP hits, but later flat trades count", async () => {
+  const doc = {stats: {p0: 100, p_5m: 100, p_1h: 100, coverage_s: 3600},
+    mk: {q: 1, d: {s: [-60, 60, 240, 60, 3240], c: [100, 0, 0, 0, 0],
+      h: [100, 40, 0, -40, 0], v: [5, -5, 0, 2, 0]}}};
+  const {api, controller} = renderer(() => Response.json(doc));
+  let chart;
+  await api.preload([row], controller.signal, (_, measurement) => { chart = measurement; });
+  controller.abort();
+  assert.equal(chart.profitAt(300000, 600), null);
+  assert.equal(chart.takeProfitWindow(600, 300000), null);
+  assert.equal(chart.profitAt(360000, 600), 0);
+  assert.deepEqual({...chart.takeProfitWindow(600, 1200600)}, {peakProfit: 0, timeoutProfit: 0});
+  assert.equal(chart.metrics[6].value, "n/a");
+  assert.equal(chart.metrics[7].value, "+0.0%");
 });
 
 test("take-profit windows use post-entry trades, full candle extremes and the priced deadline", async () => {

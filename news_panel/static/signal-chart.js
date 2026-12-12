@@ -128,6 +128,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
   const templateUrl = new URL("signal-chart.html.txt", document.currentScript.src);
   const assets = "https://static.cryptolisting.ws";
   const peakPeriods = {"10s": "10 s", "1m": "1 min", "1h": "1 h", "24h": "24 h"};
+  const periodMs = {"10s": 10000, "1m": 60000, "5m": 300000, "1h": 3600000, "24h": 86400000};
   let templateRequest, current;
 
   function template() {
@@ -145,9 +146,10 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
     const market = doc?.mk, unit = market?.q;
     if (!Number.isFinite(unit) || unit <= 0) return unavailablePrices;
 
-    function readPrices(offsets, deltas, stepSeconds, visit, throughMs = Infinity) {
+    function readPrices(offsets, deltas, volumes, stepSeconds, visit, throughMs = Infinity) {
       if (!Array.isArray(offsets) || !Array.isArray(deltas) || offsets.length !== deltas.length) return;
       let offset = 0, price = 0;
+      let volume = Array.isArray(volumes) ? 0 : null;
       for (let i = 0; i < offsets.length; i++) {
         if (!Number.isSafeInteger(offsets[i]) || !Number.isSafeInteger(deltas[i]) || (i && offsets[i] < 0)) break;
         offset += offsets[i];
@@ -156,6 +158,11 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
         // Bars are stamped at their start. Their close becomes known at the end.
         const ms = stepSeconds ? (offset + stepSeconds) * 1000 : offset / 1000;
         if (ms > throughMs) break;
+        // Empty candles can repeat a previous close. Volume uses its own delta column.
+        if (volume !== null) {
+          volume = Number.isSafeInteger(volumes[i]) ? volume + volumes[i] : null;
+          if (volume === 0) continue;
+        }
         if (price > 0) visit(ms, price * unit);
       }
     }
@@ -165,12 +172,12 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
     for (const [tier, step] of [["d", 60], ["c", 30], ["b", 10], ["a", 1]]) {
       const bars = market[tier];
       if (!bars) continue;
-      readPrices(bars.s, bars.c, step, (ms, price) => quotes.set(ms, price));
+      readPrices(bars.s, bars.c, bars.v, step, (ms, price) => quotes.set(ms, price));
       const extremes = doc.short ? bars.l : bars.h;
-      if (Array.isArray(extremes)) barExtremes.push({offsets: bars.s, extremes, step});
+      if (Array.isArray(extremes)) barExtremes.push({offsets: bars.s, extremes, volumes: bars.v, step});
     }
     let lastTradeMs;
-    readPrices(market.tr?.t, market.tr?.p, 0, (ms, price) => {
+    readPrices(market.tr?.t, market.tr?.p, null, 0, (ms, price) => {
       if (ms === lastTradeMs) sameTimeTrades.set(ms, best(sameTimeTrades.get(ms) ?? quotes.get(ms), price));
       quotes.set(ms, price);
       lastTradeMs = ms;
@@ -198,21 +205,24 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
     function profitAt(exitMs, entryMs = 0) {
       if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
           entryMs < start || exitMs < entryMs || exitMs > end) return null;
-      const entryPrice = prices[indexAt(entryMs)];
-      return direction * (prices[indexAt(exitMs)] - entryPrice) / entryPrice;
+      const first = indexAt(entryMs), last = indexAt(exitMs);
+      // Check quote timestamps so a genuine flat exit still counts.
+      if (exitMs > entryMs && first === last) return null;
+      return direction * (prices[last] - prices[first]) / prices[first];
     }
     function takeProfitWindow(entryMs, exitMs) {
       if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
           entryMs < start || entryMs > end || exitMs < entryMs) return null;
       const throughMs = Math.min(end, exitMs);
       const first = indexAt(entryMs), last = indexAt(throughMs);
+      if (exitMs > entryMs && first === last) return null;
       const entryPrice = prices[first];
       let peakPrice = entryPrice;
       for (let i = first + 1; i <= last; i++) {
         peakPrice = best(peakPrice, sameTimeTrades.get(times[i]) ?? prices[i]);
       }
-      for (const {offsets, extremes, step} of barExtremes) {
-        readPrices(offsets, extremes, step, (closeMs, price) => {
+      for (const {offsets, extremes, volumes, step} of barExtremes) {
+        readPrices(offsets, extremes, volumes, step, (closeMs, price) => {
           // A bar straddling entry or the time limit can't establish when its high/low occurred.
           if (closeMs - step * 1000 >= entryMs) peakPrice = best(peakPrice, price);
         }, throughMs);
@@ -222,7 +232,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
         timeoutProfit: exitMs <= end ? direction * (prices[last] - entryPrice) / entryPrice : null,
       };
     }
-    return {profitAt, takeProfitWindow};
+    const firstUpdateMs = times.find(time => time > 0 && time <= end);
+    return {profitAt, takeProfitWindow, firstUpdateMs};
   }
 
   function chartPrice(price) {
@@ -275,10 +286,28 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
     for (const [period, label] of [["5m", "5 min"], ["1h", "1 h"], ["24h", "24 h"]]) {
       const price = stats["p_" + period];
       const percent = Number.isFinite(price) && price > 0 && p0 > 0 ? (price / p0 - 1) * 100 : null;
-      const coverage = Number.isFinite(stats.coverage_s) ? (stats.coverage_s / 3600).toFixed(1) + " h of data" : "";
+      const coverage = Number.isFinite(stats.coverage_s) && stats.coverage_s * 1000 < periodMs[period]
+        ? (stats.coverage_s / 3600).toFixed(1) + " h of data" : "";
       metrics.push(percentMetric("After " + label, percent, chartPrice(price) || coverage));
     }
-    return {metrics, peakTimes, ...chartProfitLookup(doc)};
+    return {metrics, peakTimes};
+  }
+
+  function prepareChart(doc) {
+    const {firstUpdateMs = Infinity, ...prices} = chartProfitLookup(doc);
+    // The panel and the embedded chart both read these stats, which can repeat the detection price.
+    if (doc.mk && doc.stats) {
+      for (const [period, duration] of Object.entries(periodMs)) {
+        if (firstUpdateMs <= duration) continue;
+        delete doc.stats["peak_" + period];
+        delete doc.stats["p_" + period];
+        if (period === "1h") delete doc.stats.dd_from_peak_1h_pct;
+      }
+    }
+    return {
+      json: JSON.stringify(doc).replaceAll("<", "\\u003c"),
+      measurement: {...chartMeasurement(doc), ...prices},
+    };
   }
 
   // Reuse completed charts when the table is sliced or extended. Live charts can still change.
@@ -314,7 +343,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
         running++;
         json("/charts/" + job.slug + ".json").then(doc => {
           // Keep the published JSON as inert text until the frame needs it.
-          const result = doc && {json: JSON.stringify(doc).replaceAll("<", "\\u003c"), measurement: chartMeasurement(doc)};
+          const result = doc && prepareChart(doc);
           if (doc && !doc.encours && !signal.aborted) {
             completed.set(job.slug, result);
             if (completed.size > 200) completed.delete(completed.keys().next().value);

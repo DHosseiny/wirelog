@@ -427,14 +427,21 @@ test("the 20-minute chart averages the priced trades at each second after all di
   const samples = points => Array.from(points, ({profit, tradeCount}) => [profit, tradeCount]);
   field("signal-count").value = String(rows.length);
   await panel.submit();
-  reports.get(1)({peakTimes: {}, profitAt: (exit, entry) => (exit - entry) / 100000});
-  for (let id = 2; id <= 20; id++) reports.get(id)(null);
+  reports.get(1)({peakTimes: {}, profitAt: (exit, entry) => (exit - entry) / 100000,
+    takeProfitWindow: () => ({peakProfit: 12, timeoutProfit: 12})});
+  // This signal has an entry quote but no subsequent observation in the 20-minute window.
+  reports.get(2)({peakTimes: {}, profitAt: (exit, entry) => exit === entry ? 0 : null, takeProfitWindow: () => null});
+  for (let id = 3; id <= 20; id++) reports.get(id)(null);
   assert.equal(panel.profitCharts.length, 0);
 
   // The final signal has a priced entry at +600 ms, and coverage ends at +2.6 s.
   panel.background[0].report(0, {peakTimes: {}, profitAt: (exit, entry) =>
-    entry < 100 || exit > 2600 ? null : -(exit - entry) / 200000});
+    entry < 100 || exit > 2600 ? null : -(exit - entry) / 200000,
+    takeProfitWindow: entry => entry < 100 ? null : {peakProfit: 0, timeoutProfit: null}});
   const chart = panel.profitCharts.at(-1);
+  assert.equal(panel.tpCharts.at(-1).points[0].tradeCount, 2);
+  assert.equal(panel.tpCharts.at(-1).points[37].tradeCount, 1);
+  assert.match(field("signal-profit-summary").textContent, /2 of 21 signals/);
   const table = field("signals-results").innerHTML;
   assert.ok(table.indexOf(`id="${chart.container.id}"`) > table.indexOf("</table>"));
   assert.equal(reports.has(21), false, "background data suffices without mounting the last chart");
