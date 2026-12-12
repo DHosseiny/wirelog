@@ -42,7 +42,7 @@ function renderSignalProfitChart(container, points, delayMs) {
 function renderSignalTakeProfitChart(container, points) {
   renderProfitPlot(container, points, {
     axisTitle: "Take-profit target (%)", sliderLabel: "Take-profit target in percent", formatTick: target => `${target}%`,
-    describe: (target, value, count) => `TP ${target}% · Total profit ${value} · Coins ${count}`,
+    describe: (target, value, count) => `TP ${target}% · Average profit ${value} · Coins ${count}`,
   });
 }
 

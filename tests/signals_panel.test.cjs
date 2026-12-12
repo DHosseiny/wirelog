@@ -462,7 +462,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
     "a gap has zero priced trades");
 });
 
-test("the TP chart sums filled targets and timed exits for the displayed signals", async () => {
+test("the TP chart averages filled targets and timed exits across participating signals", async () => {
   const rows = [row, {...row, id: 43, exchange: "Binance"}, {...row, id: 44}];
   const reports = new Map();
   const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
@@ -492,11 +492,11 @@ test("the TP chart sums filled targets and timed exits for the displayed signals
   assert.ok(table.indexOf('id="signal-tp-plot"') > table.indexOf("</table>"));
   assert.equal(panel.tpCharts.at(-1).points.length, 101);
   check(0, 0, 3);
-  check(10, 0.30, 3);
-  check(11, 0.22, 2);
-  check(25, 0.50, 2);
-  check(26, 0.21, 2);
-  check(100, 0.95, 2);
+  check(10, 0.10, 3);
+  check(11, 0.11, 2);
+  check(25, 0.25, 2);
+  check(26, 0.105, 2);
+  check(100, 0.475, 2);
 
   panel.change("signal-exchange", "Binance");
   check(10, 0.10, 1);

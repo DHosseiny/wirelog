@@ -325,7 +325,7 @@ function signalTakeProfitPoints(trades, entryMs) {
       total += profit;
       tradeCount++;
     }
-    return {profit: tradeCount ? total : null, tradeCount};
+    return {profit: tradeCount ? total / tradeCount : null, tradeCount};
   });
 }
 
@@ -359,7 +359,7 @@ function updateSignalProfitCharts(measurements, delayMs) {
   summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} signals priced at entry. ` +
     "Each second averages trades with an exit price.";
   renderSignalProfitChart(plot, points, delayMs);
-  tpSummary.textContent = "Sum of returns before fees, with the same stake per signal. Each trade closes at its target or 20 minutes after entry.";
+  tpSummary.textContent = "Average return before fees across participating coins. Each trade closes at its target or 20 minutes after entry.";
   renderSignalTakeProfitChart(tpPlot, signalTakeProfitPoints(trades, delayMs));
 }
 
@@ -445,7 +445,7 @@ function signalTable(rows) {
     <div class="panel-head"><h2 id="signal-profit-heading">Portfolio profit by exit time</h2></div>
     <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot"></div></section>
     <section class="panel signal-profit-chart" aria-labelledby="signal-tp-heading">
-    <div class="panel-head"><h2 id="signal-tp-heading">Total profit by take-profit target</h2></div>
+    <div class="panel-head"><h2 id="signal-tp-heading">Average profit by take-profit target</h2></div>
     <p id="signal-tp-summary" class="caption"></p><div id="signal-tp-plot"></div></section>`;
 }
 
