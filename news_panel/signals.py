@@ -3,7 +3,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from heapq import merge
-from itertools import islice
+from itertools import chain, islice
 from urllib.parse import urlsplit
 
 import requests
@@ -188,11 +188,10 @@ def _fill_listing_details(row):
     return row
 
 
-def _feed_signals(http, exchange, action, charts):
+def _feed_signals(http, exchange, action, charts, before=None, after=None):
     url = f"https://t.me/s/{FEEDS[action]}"
     first_chart_day = min(slug[-10:] for slug in charts)
     seen = set()
-    before = None
     while True:
         try:
             response = http.get(url, params={"before": before} if before else {})
@@ -206,6 +205,8 @@ def _feed_signals(http, exchange, action, charts):
         if older is not None and before is not None and older >= before:
             raise SignalFeedError("Telegram history pagination stopped advancing.")
         for row in sorted(batch, key=lambda row: row["id"], reverse=True):
+            if after and row["id"] <= after:
+                return
             if row["id"] in seen or (before is not None and row["id"] >= before):
                 continue
             seen.add(row["id"])
@@ -213,12 +214,13 @@ def _feed_signals(http, exchange, action, charts):
                 return
             if _chart_slug(row) in charts:
                 yield row
-        if older is None:
+        if older is None or (after and older <= after + 1):
             return
         before = older
 
 
-def collect_signals(count, exchange=None, action=None, ticker_count=None):
+def collect_signals(count, exchange=None, action=None, ticker_count=None, before_listing=None, before_delisting=None,
+                    after_listing=None, after_delisting=None, cached_count=0, oldest=None):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
     if exchange is not None and exchange not in SIGNAL_EXCHANGES:
@@ -227,16 +229,48 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None):
         raise ValueError("Choose a supported signal type.")
     if ticker_count not in (None, "single", "multi"):
         raise ValueError("Choose a supported ticker count.")
+    before = {"Listing": before_listing, "Delisting": before_delisting}
+    after = {"Listing": after_listing, "Delisting": after_delisting}
+    for cursor in (*before.values(), *after.values()):
+        if cursor is not None and (type(cursor) is not int or cursor < 1):
+            raise ValueError("Invalid signal history cursor.")
+    if type(cached_count) is not int or cached_count < 0:
+        raise ValueError("Invalid cached signal count.")
+    if cached_count and not any(after.values()):
+        raise ValueError("Missing latest signal cursor.")
+    if oldest is not None and (not isinstance(oldest, str) or not datetime.fromisoformat(oldest).tzinfo):
+        raise ValueError("Invalid oldest signal timestamp.")
+
+    def matching(feed):
+        for row in feed:
+            if ticker_count is None or (row["ticker_count"] == 1) == (ticker_count == "single"):
+                yield row
+
+    def published(row):
+        return datetime.fromisoformat(row["timestamp"])
+
     with HTTP() as http:
         charts = _published_charts(http, exchange, action)
-        feeds = [_feed_signals(http, exchange, kind, matches) for kind, matches in charts.items()]
-        # Telegram IDs are local to each channel. Merge by publication time before applying the count.
-        newest = merge(*feeds, key=lambda row: datetime.fromisoformat(row["timestamp"]), reverse=True)
-        if ticker_count == "single":
-            newest = (row for row in newest if row["ticker_count"] == 1)
-        elif ticker_count == "multi":
-            newest = (row for row in newest if row["ticker_count"] > 1)
-        rows = list(islice(newest, count))
+        rows, history = [], []
+        for kind, matches in charts.items():
+            older = _feed_signals(http, exchange, kind, matches, before[kind])
+            if after[kind]:
+                rows.extend(matching(_feed_signals(http, exchange, kind, matches, after=after[kind])))
+            elif cached_count and oldest:
+                # The combined cache may contain no posts yet from this channel.
+                boundary = datetime.fromisoformat(oldest)
+                for row in matching(older):
+                    if published(row) < boundary:
+                        older = chain([row], older)
+                        break
+                    rows.append(row)
+            history.append(matching(older))
+        rows.sort(key=published, reverse=True)
+        remaining = max(0, count - cached_count - len(rows))
+        if remaining:
+            rows.extend(islice(merge(*history, key=published, reverse=True), remaining))
+    if not rows:
+        return {"rows": []}
     with ThreadPoolExecutor(max_workers=4) as pool:
         rows = list(pool.map(_fill_listing_details, rows))
     fill_newlistings_detection_times(rows)

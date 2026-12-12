@@ -210,7 +210,47 @@ const signalChartBatchSize = 20;
 const signalHoldingSeconds = 20 * 60;
 const signalCharts = {session: null, preloaded: 0, mounted: new Map(), measurementsById: new Map()};
 const signalCacheKey = "wirelog.listingSignals";
-const signalCacheVersion = 2;
+// A table change invalidates every saved lookup, including the last-view snapshot.
+const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker", "ticker_count", "market",
+  "currency", "announcement_url", "newlistings_url", "detected_at", "trade_times"];
+const signalCacheVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields]);
+const signalLookups = new Map();
+
+function validSignalRows(rows) {
+  return Array.isArray(rows) && rows.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
+    ["Listing", "Delisting"].includes(row.action) && signalFields.every(field => Object.hasOwn(row, field)));
+}
+
+function signalLookupKey({exchange, action, tickerCount} = signals) {
+  return signalCacheKey + "." + JSON.stringify([hosted ? state.config.repository : "local",
+    exchange, action, tickerCount]);
+}
+
+function mergeSignalRows(rows) {
+  const posts = new Map(rows.map(row => [signalPost(row), row]));
+  return [...posts.values()].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp) ||
+    (a.action === b.action ? b.id - a.id : a.action === "Listing" ? -1 : 1));
+}
+
+function savedLookup(key) {
+  let entry = signalLookups.get(key);
+  try {
+    const stored = JSON.parse(localStorage.getItem(key));
+    if (stored && (!entry || stored.savedAt >= entry.savedAt)) entry = stored;
+  } catch { /* Storage is optional. */ }
+  if (entry?.version === signalCacheVersion && validSignalRows(entry.rows)) return entry;
+  signalLookups.delete(key);
+  try { localStorage.removeItem(key); } catch { /* Storage is optional. */ }
+  return null;
+}
+
+function rememberLookup(key, rows, runId) {
+  if (!validSignalRows(rows)) return;
+  const entry = {rows, runId, version: signalCacheVersion, savedAt: Date.now()};
+  signalLookups.set(key, entry);
+  try { localStorage.setItem(key, JSON.stringify(entry)); } catch { /* Keep the in-memory copy. */ }
+}
+
 function cacheSignals(freshLookup = false) {
   if (hosted || !signals.result) return;
   const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
@@ -229,7 +269,14 @@ function restoreLocalSignals() {
   const saved = (latest?.savedAt || 0) > (tab?.savedAt || 0) ? latest : tab;
   if (!Number.isSafeInteger(saved?.requested) || saved.requested < 1 || !Array.isArray(saved.rows)) return;
   if (signals.result && (!saved.savedAt || signals.result.savedAt >= saved.savedAt)) return;
-  if (saved.version === signalCacheVersion) signals.result = saved;
+  if (saved.version === signalCacheVersion && validSignalRows(saved.rows)) {
+    signals.result = saved;
+    const key = signalLookupKey({exchange: saved.loadedExchange, action: saved.loadedAction, tickerCount: saved.loadedTickerCount});
+    if (!savedLookup(key)) rememberLookup(key, saved.rows);
+  } else {
+    try { sessionStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
+    try { localStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
+  }
   signals.count = String(saved.requested);
   signals.exchange = saved.exchange || "";
   signals.action = saved.action ?? signals.action;
@@ -659,14 +706,16 @@ async function signalsPage(version) {
     try {
       const saved = await hosted.latestSignals(signals.result?.runId);
       if (version !== state.version) return;
-      if (saved) {
-        const {rows, runId, query} = saved;
-        // Older archive files contain only rows. Show all of them.
+      if (saved && saved.query?.schema === signalCacheVersion && validSignalRows(saved.rows)) {
+        const {runId, query} = saved;
+        const rows = mergeSignalRows(saved.rows);
         signals.count = String(query?.count || rows.length || 20);
         signals.exchange = query?.exchange || "";
         signals.action = query?.action || "";
         signals.tickerCount = query?.ticker_count || "";
-        signals.result = {rows, runId, requested: query?.count, loadedExchange: signals.exchange,
+        const key = signalLookupKey();
+        if (savedLookup(key)?.runId !== runId) rememberLookup(key, rows, runId);
+        signals.result = {rows: rows.slice(0, query.count), runId, requested: query.count, loadedExchange: signals.exchange,
           loadedAction: signals.action, loadedTickerCount: signals.tickerCount};
         signals.error = "";
         signalCharts.measurementsById.clear();
@@ -707,24 +756,47 @@ async function loadSignals() {
   }
   signals.count = String(count);
   signals.error = "";
+  let fresh = false;
   signals.loading = true;
   updateSignalStatus();
   try {
-    const params = new URLSearchParams({count});
     const {exchange, action, tickerCount} = signals;
+    const key = signalLookupKey();
+    const cached = savedLookup(key);
+    const rows = cached?.rows || [];
+    const scope = {requested: count, loadedExchange: exchange, loadedAction: action, loadedTickerCount: tickerCount};
+    const params = new URLSearchParams({count});
     if (exchange) params.set("exchange", exchange);
     if (action) params.set("action", action);
     if (tickerCount) params.set("ticker_count", tickerCount);
-    const {rows, runId} = await request(`/api/signals?${params}`);
-    signalCharts.measurementsById.clear();
-    signals.result = {requested: count, rows, loadedExchange: exchange, loadedAction: action,
-      loadedTickerCount: tickerCount, runId, savedAt: Date.now()};
+    if (rows.length) {
+      // Show the saved slice immediately while checking both ends of each channel.
+      signals.result = {...scope, rows: rows.slice(0, count), runId: cached.runId};
+      updateSignalResults();
+      params.set("cached_count", rows.length);
+      for (const row of rows) {
+        const channel = row.action.toLowerCase();
+        if (!params.has("after_" + channel)) params.set("after_" + channel, row.id);
+        params.set("before_" + channel, row.id);
+      }
+      if (!action && (!params.has("after_listing") || !params.has("after_delisting"))) {
+        params.set("oldest", rows.at(-1).timestamp);
+      }
+      if (hosted && cached.runId) params.set("base_run", cached.runId);
+    }
+    const path = `/api/signals?${params}`;
+    const next = hosted ? await hosted.request(path, undefined, signalCacheVersion) : await request(path);
+    const merged = rows.length ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
+    if (!rows.length || next.rows.length) rememberLookup(key, merged, next.runId);
+    fresh = !cached;
+    if (fresh) signalCharts.measurementsById.clear();
+    signals.result = {...scope, rows: merged.slice(0, count), runId: next.runId, savedAt: Date.now()};
     cacheSignals(true);
   } catch (error) {
     signals.error = message(error);
   } finally {
     signals.loading = false;
-    if (state.route.section === "signals" && byId("load-signals")) updateSignalResults(!signals.error);
+    if (state.route.section === "signals" && byId("load-signals")) updateSignalResults(fresh && !signals.error);
   }
 }
 

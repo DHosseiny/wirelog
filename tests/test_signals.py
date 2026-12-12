@@ -249,6 +249,51 @@ def test_exchange_selection_collects_requested_matches_across_pages(tmp_path, mo
     assert calls.cursors == [None, 8, 6]
 
 
+def test_cached_lookup_collects_all_new_posts_before_filling_only_the_gap(tmp_path, monkeypatch):
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(15, "$ONE listed on Upbit spot"), before=15),
+        15: page(message(14, "$ONE listed on Upbit spot"), message(12, "$ONE listed on Upbit spot"), before=12),
+        8: page(message(7, "$ONE listed on Upbit spot"), message(6, "$ONE listed on Upbit spot")),
+    })
+    params = {"exchange": "Upbit", "action": "Listing", "after_listing": 12, "before_listing": 8, "cached_count": 5}
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        small = client.get("/api/signals", params={**params, "count": 1})
+        assert [row["id"] for row in small.json()["rows"]] == [15, 14]
+        assert calls.cursors == [None, 15]
+        larger = client.get("/api/signals", params={**params, "count": 8})
+        assert [row["id"] for row in larger.json()["rows"]] == [15, 14, 7]
+        assert calls.cursors == [None, 15, None, 15, 8]
+
+
+def test_cached_lookup_checks_both_channels_when_only_one_was_cached(monkeypatch):
+    index = chart_index("upbit-spot-listing-one", "upbit-spot-delisting-two")
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(12, "$ONE listed on Upbit spot"), before=12),
+        12: page(message(9, "$ONE listed on Upbit spot", "2026-11-13T00:00:00Z")),
+    }, index, delistings={
+        None: page(message(12, "$TWO delisted from Upbit spot", "2026-11-13T05:00:00Z", "DelistingsFeed"),
+                   message(11, "$TWO delisted from Upbit spot", "2026-11-13T01:00:00Z", "DelistingsFeed")),
+    })
+    params = dict(after_listing=12, before_listing=12, cached_count=1, oldest="2026-11-13T04:46:42Z")
+    assert [row["id"] for row in signals.collect_signals(1, **params)["rows"]] == [12]
+    assert [row["id"] for row in signals.collect_signals(3, **params)["rows"]] == [12, 11]
+    assert calls.delisting_cursors == [None, None]
+
+
+def test_resume_each_channel_before_its_last_cached_post(tmp_path, monkeypatch):
+    index = chart_index("upbit-spot-listing-one", "upbit-spot-delisting-two")
+    calls = mock_feeds(monkeypatch, {
+        41: page(message(41, "$ONE listed on Upbit spot"), message(40, "$ONE listed on Upbit spot")),
+    }, index, delistings={
+        11: page(message(10, "$TWO delisted from Upbit spot", "2026-11-13T05:00:00Z", "DelistingsFeed")),
+    })
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        assert client.get("/api/signals?before_listing=0").status_code == 422
+        response = client.get("/api/signals?count=2&exchange=Upbit&before_listing=41&before_delisting=11")
+        assert [row["id"] for row in response.json()["rows"]] == [10, 40]
+    assert calls.cursors == [41] and calls.delisting_cursors == [11]
+
+
 def test_all_merges_channels_by_time_before_limiting_and_keeps_overlapping_ids(monkeypatch):
     index = chart_index("upbit-spot-listing-one", "upbit-spot-listing-two", "bithumb-spot-delisting-pyr")
     calls = mock_feeds(monkeypatch, {
@@ -378,7 +423,7 @@ def test_bad_upstream_is_reported(monkeypatch, pages, error):
 def test_api_default_count_validation_and_upstream_error(tmp_path, monkeypatch):
     counts = []
 
-    def collect(count, exchange=None, action=None, ticker_count=None):
+    def collect(count, exchange=None, action=None, ticker_count=None, *cursors):
         counts.append(count)
         assert exchange is None
         assert action is None

@@ -201,11 +201,29 @@ window.wirelogHosted = (() => {
       if (runId === currentRunId) return null;
       const file = await archive(`signals/${path}`, true);
       const result = file && await file.json();
-      if (Array.isArray(result?.rows)) return {...result, runId};
+      if (!Array.isArray(result?.rows)) continue;
+      if (!result.query?.base_run) return {...result, runId};
+      // Reassemble additions from both ends of the cached history.
+      const pages = [result.rows];
+      let query = result.query, count = query.count;
+      const seen = new Set([runId]);
+      while (query.base_run) {
+        const base = query.base_run;
+        if (!numericId(base) || seen.has(base)) break;
+        seen.add(base);
+        const previous = await archive(`signals/${base}.json`, true);
+        const page = previous && await previous.json();
+        if (!Array.isArray(page?.rows) || !page.query ||
+            ["schema", "exchange", "action", "ticker_count"].some(key => page.query[key] !== query[key])) break;
+        pages.push(page.rows);
+        if (!result.query.cached_count) count += page.rows.length;
+        query = page.query;
+      }
+      if (!query.base_run) return {rows: pages.reverse().flat(), query: {...result.query, count}, runId};
     }
     return null;
   }
-  async function request(path, data) {
+  async function request(path, data, schema) {
     credential();
     const url = new URL(path, location.origin);
     if (url.pathname === "/api/signals" && data === undefined) {
@@ -221,6 +239,14 @@ window.wirelogHosted = (() => {
       if (exchange) spec.exchange = exchange;
       if (action) spec.action = action;
       if (tickerCount) spec.ticker_count = tickerCount;
+      if (schema) spec.schema = schema;
+      if (url.searchParams.has("oldest")) spec.oldest = url.searchParams.get("oldest");
+      for (const name of ["before_listing", "before_delisting", "after_listing", "after_delisting", "cached_count", "base_run"]) {
+        const value = url.searchParams.get(name);
+        if (value === null) continue;
+        if (!numericId(value)) throw new Error("Invalid signal history cursor.");
+        spec[name] = name === "base_run" ? value : Number(value);
+      }
       return lookup("signals", spec);
     }
     if (url.pathname === "/api/jobs") {

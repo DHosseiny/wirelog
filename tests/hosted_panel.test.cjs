@@ -60,6 +60,20 @@ test("reads the newest archived signals table by run ID and skips saved failures
   assert.deepEqual(reads, ["contents/signals/11.json", "contents/signals/10.json", "contents/signals/11.json"]);
 });
 
+test("reopens the full table when the latest hosted run only collected older rows", async () => {
+  const app = panel(url => {
+    const query = {exchange: "Upbit", schema: "v3"};
+    if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "11.json"}]});
+    if (url.includes("11.json")) return json({rows: [3], query: {...query, count: 2, base_run: "10"}});
+    if (url.includes("10.json")) return json({rows: [4], query: {...query, count: 1, base_run: "9"}});
+    return json({rows: [6, 5], query: {...query, count: 2}});
+  });
+  await app.initialize();
+  const saved = await app.latestSignals();
+  assert.deepEqual(Array.from(saved.rows), [6, 5, 4, 3]);
+  assert.equal(saved.query.count, 5);
+});
+
 test("a missing signals archive opens as an empty history", async () => {
   const app = panel(() => json({}, 404));
   await app.initialize();

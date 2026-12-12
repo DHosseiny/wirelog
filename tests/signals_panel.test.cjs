@@ -8,7 +8,7 @@ const script = readFileSync(join(__dirname, "../news_panel/static/app.js"), "utf
 const chartScript = readFileSync(join(__dirname, "../news_panel/static/signal-chart.js"), "utf8");
 const config = {date_range: true, google: {}, sources: [],
   signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]};
-const row = {id: 42, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
+const row = {id: 42, ticker_count: 2, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
   detected_at: "2026-12-02T21:15:06.123456Z",
   trade_times: {current: ["2026-12-03T02:00:00Z"], previous: ["2026-12-02T21:00:00Z", "2026-12-02T23:00:00Z"],
     qualifiers: {"2026-12-03T02:00:00Z": "on_or_after"}},
@@ -85,8 +85,8 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
   if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request, latestSignals};
   const context = vm.createContext({document, window, location, URL, URLSearchParams, TextEncoder, AbortController, ResizeObserver, clearTimeout, setTimeout: () => 0,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
-    sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val)},
-    localStorage: {getItem: key => localStore.get(key) ?? null, setItem: (key, val) => localStore.set(key, val)},
+    sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val), removeItem: key => storage.delete(key)},
+    localStorage: {getItem: key => localStore.get(key) ?? null, setItem: (key, val) => localStore.set(key, val), removeItem: key => localStore.delete(key)},
     fetch: async path => Response.json(path === "/api/config" ? config :
       path === "/static/odaily-filters.json" ? null : await request(path)),
   });
@@ -111,14 +111,16 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
+    schema: vm.runInContext("signalCacheVersion", context),
     submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
 }
 
-test("opening Signals restores old and new hosted results without dispatching a lookup", async () => {
+test("opening Signals restores compatible hosted results without dispatching a lookup", async () => {
   const delisting = {...row, action: "Delisting"};
+  const {schema} = await openPanel(false, new Map());
   const archived = [
-    {runId: "9", rows: [row, delisting]},
-    {runId: "10", rows: [], query: {count: 7, exchange: "Upbit", action: "Delisting", ticker_count: "multi"}},
+    {runId: "9", rows: [row, delisting], query: {schema, count: 2}},
+    {runId: "10", rows: [], query: {schema, count: 7, exchange: "Upbit", action: "Delisting", ticker_count: "multi"}},
   ];
   const reads = [];
   const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: id => {
@@ -167,9 +169,9 @@ test("a fresh local tab restores the last query even if the original tab changed
 });
 
 test("ticker count filters loaded signals by coin, combines with other filters and scopes the next lookup", async () => {
-  const single = {...row, id: 43, text: "$甲 listed on Upbit spot (KRW, BTC, USDT)・\nSee also $B and $C"};
+  const single = {...row, ticker_count: 1, id: 43, text: "$甲 listed on Upbit spot (KRW, BTC, USDT)・\nSee also $B and $C"};
   const delisting = {...row, id: 44, text: "$甲, $B delisted from Upbit spot", action: "Delisting", ticker_count: 2};
-  const repeated = {...row, id: 45, text: "$甲, $甲 listed on Binance spot", exchange: "Binance"};
+  const repeated = {...row, ticker_count: 1, id: 45, text: "$甲, $甲 listed on Binance spot", exchange: "Binance"};
   const rows = [row, single, delisting, repeated];
   const storage = new Map(), queries = [];
   const request = async path => {
@@ -211,8 +213,9 @@ test("ticker count filters loaded signals by coin, combines with other filters a
 });
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
-  const saved = {version: 2, requested: 2, rows: [
-    {...row, detected_at: undefined, currency: undefined, announcement_url: undefined, trade_times: undefined},
+  const {schema} = await openPanel(false, new Map());
+  const saved = {version: schema, requested: 2, rows: [
+    {...row, detected_at: null, currency: null, announcement_url: null, trade_times: null},
     {...row, id: 43, detected_at: null, currency: null, announcement_url: "javascript:void(0)",
       trade_times: {current: [], previous: ["2026-12-02T21:00:00Z"]}},
   ]};
@@ -547,9 +550,11 @@ test("exchange changes immediately reuse measured rows while fresh lookups disca
 
   await chartControl(panel, 0).click();
   reports.get(rows[0].id)(peaks(100, 300));
+  panel.change("signal-action", "");
   await panel.submit();
   assert.deepEqual(summaries(), ["200 ms", "2 peak times", "300 ms", "1 peak time"], "identical lookup retains the expanded chart's snapshot");
   result = rows.slice(0, 3);
+  panel.change("signal-exchange", "Upbit");
   await panel.submit();
   assert.deepEqual(summaries(), ["—", "0 peak times", "—", "0 peak times"], "new result starts fresh even when it contains a previously measured row");
   reports.get(rows[0].id)(peaks(20, 40));
@@ -708,6 +713,7 @@ for (const isHosted of [false, true]) {
     await twentyFirst.click();
     assert.equal(mounts[20].signal.aborted, true, "a later row releases its frame on collapse");
 
+    panel.change("signal-action", "");
     await panel.submit();
     assert.equal(mounts[19].signal.aborted, false, "the expanded frame keeps its selected range");
     assert.ok(mounts.slice(0, 19).every(mount => mount.signal.aborted));
@@ -741,6 +747,7 @@ for (const isHosted of [false, true]) {
     await control.click();
     await control.click();
     assert.equal(mounts.length, 2, "opening during preparation uses the in-flight mount");
+    panel.change("signal-action", "");
     await panel.submit();
     assert.equal(mounts[1].aborted, true);
     assert.equal(mounts.length, 3, "a fresh lookup restarts an incomplete expanded frame");
@@ -977,3 +984,61 @@ for (const isHosted of [false, true]) {
     assert.equal(requests, 2);
   });
 }
+
+for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} caches per filter, slices without truncating and resumes both feeds`, async () => {
+    const localStore = new Map(), requests = [];
+    const request = async path => {
+      requests.push(path);
+      if (requests.length === 1) return {rows: [row, {...row, action: "Delisting"}], runId: "123"};
+      if (requests.length === 3) return {rows: [{...row, id: 43, timestamp: "2026-12-03T00:00:00Z"}], runId: "124"};
+      if (requests.length === 4) return {rows: [{...row, id: 41, timestamp: "2026-12-01T00:00:00Z"}], runId: "125"};
+      return {rows: []};
+    };
+    const open = () => openPanel(hosted, new Map(), request, undefined, undefined, {localStore});
+    let panel = await open();
+    const field = id => panel.document.getElementById(id);
+    async function load(count) {
+      panel.change("signal-exchange", "Upbit");
+      panel.change("signal-action", "");
+      field("signal-count").value = String(count);
+      await panel.submit();
+      return [...field("signals-results").innerHTML.matchAll(/t\.me\/(\w+\/\d+)/g)].map(m => m[1]);
+    }
+    const first = ["NewListingsFeed/42", "DelistingsFeed/42"];
+    assert.deepEqual(await load(2), first);
+    assert.deepEqual(await load(2), first);
+    assert.equal(panel.preloads.length, 1);
+    const latest = ["NewListingsFeed/43", ...first];
+    assert.deepEqual(await load(1), latest.slice(0, 1));
+    panel = await open();
+    assert.deepEqual(await load(4), [...latest, "NewListingsFeed/41"]);
+    assert.deepEqual(await load(2), latest.slice(0, 2));
+    assert.deepEqual(await load(3), latest);
+    const queries = requests.map(path => new URL(path, "https://wirelog.test").searchParams);
+    assert.deepEqual(queries.map(q => q.get("cached_count")), [null, "2", "2", "3", "4", "4"]);
+    assert.deepEqual(queries.map(q => q.get("after_listing")), [null, "42", "42", "43", "43", "43"]);
+    assert.deepEqual(queries.map(q => q.get("before_listing")), [null, "42", "42", "42", "41", "41"]);
+    assert.ok(queries.slice(1).every(q => q.get("after_delisting") === "42" && q.get("before_delisting") === "42"));
+    if (hosted) assert.deepEqual(queries.map(q => q.get("base_run")), [null, "123", "123", "124", "125", "125"]);
+  });
+}
+
+test("missing fields and outdated table schemas discard the entire cached lookup before retry", async () => {
+  const localStore = new Map(), paths = [];
+  const panel = await openPanel(false, new Map(), async path => {
+    paths.push(path);
+    return {rows: [row]};
+  }, undefined, undefined, {localStore});
+  panel.document.getElementById("signal-count").value = "1";
+  await panel.submit();
+  const key = [...localStore.keys()].find(key => key.startsWith("wirelog.listingSignals."));
+  for (const change of [entry => delete entry.rows[0].currency, entry => entry.version = "old"]) {
+    const entry = JSON.parse(localStore.get(key));
+    change(entry);
+    localStore.set(key, JSON.stringify(entry));
+    await panel.submit();
+    assert.equal(JSON.parse(localStore.get(key)).rows[0].currency, row.currency);
+  }
+  assert.deepEqual(paths, Array(3).fill("/api/signals?count=1&action=Listing"));
+});

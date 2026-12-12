@@ -35,6 +35,17 @@ def test_invalid_signals_spec(raw):
     assert hosted_signals.lookup(raw)["error"]
 
 
+def test_incremental_lookup_archives_prefix_reference_and_forwards_only_feed_parameters(monkeypatch):
+    query = {"count": 3, "before_listing": 42, "before_delisting": 12, "base_run": "99", "schema": "v3"}
+
+    def collect(**params):
+        assert params == {"count": 3, "before_listing": 42, "before_delisting": 12}
+        return {"rows": []}
+
+    monkeypatch.setattr(hosted_signals, "collect_signals", collect)
+    assert hosted_signals.lookup(json.dumps(query)) == {"rows": [], "query": query}
+
+
 def test_feed_failure_reaches_the_archived_result(monkeypatch):
     def unavailable(count):
         raise SignalFeedError("Telegram is unavailable.")

@@ -281,6 +281,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
     return {metrics, peakTimes, ...chartProfitLookup(doc)};
   }
 
+  // Reuse completed charts when the table is sliced or extended. Live charts can still change.
+  const completed = new Map();
   function chartSession(signal) {
     let running = 0;
     const charts = new Map(), queue = [];
@@ -312,7 +314,12 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
         running++;
         json("/charts/" + job.slug + ".json").then(doc => {
           // Keep the published JSON as inert text until the frame needs it.
-          job.resolve(doc && {json: JSON.stringify(doc).replaceAll("<", "\\u003c"), measurement: chartMeasurement(doc)});
+          const result = doc && {json: JSON.stringify(doc).replaceAll("<", "\\u003c"), measurement: chartMeasurement(doc)};
+          if (doc && !doc.encours && !signal.aborted) {
+            completed.set(job.slug, result);
+            if (completed.size > 200) completed.delete(completed.keys().next().value);
+          }
+          job.resolve(result);
         }).catch(error => {
           charts.delete(job.slug);
           job.reject(error);
@@ -322,6 +329,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
 
     async function data(slug, foreground = false) {
       signal.throwIfAborted();
+      if (completed.has(slug)) return completed.get(slug);
       let job = charts.get(slug);
       if (!job) {
         job = {slug};

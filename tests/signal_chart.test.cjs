@@ -237,6 +237,14 @@ test("take-profit windows use post-entry trades, full candle extremes and the pr
   assert.equal((await lookup({mk: {q: 1}}))(0, 1000), null);
 });
 
+test("completed charts survive table resizing", async () => {
+  const {api, controller, calls} = renderer(() => Response.json({tk: row.ticker, encours: false}));
+  await api.preload([row], controller.signal);
+  controller.abort();
+  await api.preload([row], new AbortController().signal);
+  assert.equal(calls.length, 1);
+});
+
 test("retries failed chart data and picks up a newly published chart on refresh", async () => {
   let published = false, attempts = 0;
   const slug = chartSlug(row);
