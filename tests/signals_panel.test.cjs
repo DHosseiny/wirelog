@@ -97,13 +97,17 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     return preloadChart(rows, signal);
   }};
   vm.runInContext(script, context);
-  const profitCharts = [];
+  const profitCharts = [], tpCharts = [];
   context.renderSignalProfitChart = (container, points, delayMs) => {
     container.textContent = "Rendered chart";
     profitCharts.push({container, points, delayMs});
   };
+  context.renderSignalTakeProfitChart = (container, points) => {
+    container.textContent = "Rendered chart";
+    tpCharts.push({container, points});
+  };
   await flush();
-  return {main, document, location, copied, preloads, background, profitCharts, navigate: () => vm.runInContext("navigate()", context),
+  return {main, document, location, copied, preloads, background, profitCharts, tpCharts, navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
@@ -456,6 +460,53 @@ test("the 20-minute chart averages the priced trades at each second after all di
   assert.deepEqual(samples(filtered.points.slice(0, 3)), [[0, 1], [-0.005, 1], [-0.01, 1]]);
   assert.ok(filtered.points.slice(3).every(point => point.profit === null && point.tradeCount === 0),
     "a gap has zero priced trades");
+});
+
+test("the TP chart sums filled targets and timed exits for the displayed signals", async () => {
+  const rows = [row, {...row, id: 43, exchange: "Binance"}, {...row, id: 44}];
+  const reports = new Map();
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
+    reports.set(data.id, report);
+  });
+  const field = id => panel.document.getElementById(id);
+  function report(id, peakProfit, timeoutProfit) {
+    reports.get(id)({peakTimes: {}, profitAt: () => 0, takeProfitWindow(entryMs, exitMs) {
+      assert.equal(exitMs, entryMs + 1200000);
+      return {peakProfit: entryMs === 600 ? peakProfit : 0, timeoutProfit};
+    }});
+  }
+  function check(percent, expectedProfit, count) {
+    const point = panel.tpCharts.at(-1).points[percent];
+    assert.equal(point.tradeCount, count);
+    if (expectedProfit === null) assert.equal(point.profit, null);
+    else assert.ok(Math.abs(point.profit - expectedProfit) < 1e-12, `TP ${percent}%: ${point.profit}`);
+  }
+  field("signal-count").value = "3";
+  await panel.submit();
+  report(42, 0.25, -0.05);
+  report(43, 0.1 - Number.EPSILON, null);
+  assert.equal(panel.tpCharts.length, 0);
+  assert.match(field("signal-tp-summary").textContent, /Loading chart data/);
+  report(44, 1.2, 0.15);
+  const table = field("signals-results").innerHTML;
+  assert.ok(table.indexOf('id="signal-tp-plot"') > table.indexOf("</table>"));
+  assert.equal(panel.tpCharts.at(-1).points.length, 101);
+  check(0, 0, 3);
+  check(10, 0.30, 3);
+  check(11, 0.22, 2);
+  check(25, 0.50, 2);
+  check(26, 0.21, 2);
+  check(100, 0.95, 2);
+
+  panel.change("signal-exchange", "Binance");
+  check(10, 0.10, 1);
+  check(11, null, 0);
+  panel.input(Object.assign(field("signal-delay"), {valueAsNumber: 1250.5, validity: {valid: true}}));
+  check(0, 0, 1);
+  check(1, null, 0);
+  panel.input(Object.assign(field("signal-delay"), {valueAsNumber: NaN, validity: {valid: false}}));
+  assert.equal(field("signal-tp-plot").textContent, "");
+  assert.match(field("signal-tp-summary").textContent, /valid trade delay/);
 });
 
 test("exchange changes immediately reuse measured rows while fresh lookups discard stale measurements", async () => {

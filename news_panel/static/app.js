@@ -207,6 +207,7 @@ const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", 
   result: null, visibleRows: [], loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-action": "action", "signal-ticker-count": "tickerCount"};
 const signalChartBatchSize = 20;
+const signalHoldingSeconds = 20 * 60;
 const signalCharts = {session: null, preloaded: 0, mounted: new Map(), measurementsById: new Map()};
 const signalCacheKey = "wirelog.listingSignals";
 const signalCacheVersion = 2;
@@ -311,21 +312,40 @@ function updatePeakMedian(idPrefix, times, measurements) {
   }
 }
 
-function updateSignalProfitChart(measurements, delayMs) {
+function signalTakeProfitPoints(trades, entryMs) {
+  const deadlineMs = entryMs + signalHoldingSeconds * 1000;
+  const windows = trades.map(trade => trade.takeProfitWindow?.(entryMs, deadlineMs)).filter(Boolean);
+  return Array.from({length: 101}, (_, percent) => {
+    const target = percent / 100;
+    let total = 0, tradeCount = 0;
+    for (const {peakProfit, timeoutProfit} of windows) {
+      // Allow for rounding when a quoted price lands exactly on a whole-percent target.
+      const profit = peakProfit + 4 * Number.EPSILON >= target ? target : timeoutProfit;
+      if (!Number.isFinite(profit)) continue;
+      total += profit;
+      tradeCount++;
+    }
+    return {profit: tradeCount ? total : null, tradeCount};
+  });
+}
+
+function updateSignalProfitCharts(measurements, delayMs) {
   const plot = byId("signal-profit-plot");
   const summary = byId("signal-profit-summary");
-  plot.textContent = "";
+  const tpPlot = byId("signal-tp-plot");
+  const tpSummary = byId("signal-tp-summary");
+  plot.textContent = tpPlot.textContent = "";
   if (!measurements || !Number.isFinite(delayMs)) {
-    summary.textContent = measurements ? "Enter a valid trade delay." : "Loading chart data…";
+    summary.textContent = tpSummary.textContent = measurements ? "Enter a valid trade delay." : "Loading chart data…";
     return;
   }
   const trades = measurements.filter(chart => Number.isFinite(chart?.profitAt?.(delayMs, delayMs)));
   if (!trades.length) {
-    summary.textContent = "No displayed signal has a price at the selected entry time.";
+    summary.textContent = tpSummary.textContent = "No displayed signal has a price at the selected entry time.";
     return;
   }
 
-  const points = Array.from({length: 20 * 60 + 1}, (_, second) => {
+  const points = Array.from({length: signalHoldingSeconds + 1}, (_, second) => {
     const exitMs = delayMs + second * 1000;
     let total = 0, tradeCount = 0;
     for (const trade of trades) {
@@ -339,6 +359,8 @@ function updateSignalProfitChart(measurements, delayMs) {
   summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} signals priced at entry. ` +
     "Each second averages trades with an exit price.";
   renderSignalProfitChart(plot, points, delayMs);
+  tpSummary.textContent = "Sum of returns before fees, with the same stake per signal. Each trade closes at its target or 20 minutes after entry.";
+  renderSignalTakeProfitChart(tpPlot, signalTakeProfitPoints(trades, delayMs));
 }
 
 function updateSignalSummaries() {
@@ -353,7 +375,7 @@ function updateSignalSummaries() {
   const settled = measurements.includes(undefined) ? null : measurements;
   updatePeakMedian("signal-peak", allTimes, settled);
   for (const [period, times] of groups) updatePeakMedian(`signal-peak-${period}`, times, settled);
-  updateSignalProfitChart(settled, signals.delayMs);
+  updateSignalProfitCharts(settled, signals.delayMs);
 }
 
 function updateSignalMetrics(detail, metrics, state = "unavailable", reset = false) {
@@ -421,7 +443,10 @@ function signalTable(rows) {
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>
     <section class="panel signal-profit-chart" aria-labelledby="signal-profit-heading">
     <div class="panel-head"><h2 id="signal-profit-heading">Portfolio profit by exit time</h2></div>
-    <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot"></div></section>`;
+    <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot"></div></section>
+    <section class="panel signal-profit-chart" aria-labelledby="signal-tp-heading">
+    <div class="panel-head"><h2 id="signal-tp-heading">Total profit by take-profit target</h2></div>
+    <p id="signal-tp-summary" class="caption"></p><div id="signal-tp-plot"></div></section>`;
 }
 
 function matchesTickerCount(row, selection) {

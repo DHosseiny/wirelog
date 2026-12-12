@@ -187,7 +187,7 @@ html:has(#messages-dialog[open]) { overflow: hidden; }
 .signal-scroll { container-type: inline-size; }
 .signal-profit-chart { margin-top: 20px; }
 .signal-profit-chart > .caption { margin: 0; padding: 14px 20px; }
-#signal-profit-plot:not(:empty) { padding: 8px 20px 16px; }
+:is(#signal-profit-plot, #signal-tp-plot):not(:empty) { padding: 8px 20px 16px; }
 .profit-plot { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 9px; }
 .profit-plot-scroll { overflow-x: auto; }
 .profit-series { margin-inline: 5px; padding-top: 5px; }

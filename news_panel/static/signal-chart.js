@@ -28,9 +28,28 @@ const profitPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay
   minimumFractionDigits: 2, maximumFractionDigits: 2});
 
 function renderSignalProfitChart(container, points, delayMs) {
-  const lastSecond = points.length - 1;
   const enteredTrades = points[0].tradeCount;
-  const priced = points.map(point => point.profit).filter(Number.isFinite);
+  const secondsFormat = new Intl.NumberFormat("en", {minimumIntegerDigits: 2, maximumFractionDigits: 9});
+  function duration(seconds) {
+    return `${Math.floor(seconds / 60)}:${secondsFormat.format(seconds % 60)}`;
+  }
+  renderProfitPlot(container, points, {
+    axisTitle: "Time after entry (min:sec)", sliderLabel: "Exit time after entry in seconds", formatTick: duration,
+    describe: (second, value, count) => `Profit ${value} · Trades ${count}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since detection`,
+  });
+}
+
+function renderSignalTakeProfitChart(container, points) {
+  renderProfitPlot(container, points, {
+    axisTitle: "Take-profit target (%)", sliderLabel: "Take-profit target in percent", formatTick: target => `${target}%`,
+    describe: (target, value, count) => `TP ${target}% · Total profit ${value} · Coins ${count}`,
+  });
+}
+
+function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick, describe}) {
+  const lastIndex = points.length - 1;
+  const profits = points.map(point => point.tradeCount ? point.profit : null);
+  const priced = profits.filter(Number.isFinite);
   let low = Math.min(0, ...priced), high = Math.max(0, ...priced);
   if (low === high) { low = -0.01; high = 0.01; }
   const rawStep = Math.max((high - low) / 4, 0.0001);
@@ -40,65 +59,60 @@ function renderSignalProfitChart(container, points, delayMs) {
   const y = profit => 100 * (top - profit / step) / (top - bottom);
   const ticks = Array.from({length: top - bottom + 1}, (_, i) => (top - i) * step);
   const tickPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay: "exceptZero", maximumFractionDigits: 2});
-  const secondsFormat = new Intl.NumberFormat("en", {minimumIntegerDigits: 2, maximumFractionDigits: 9});
-  function duration(seconds) {
-    return `${Math.floor(seconds / 60)}:${secondsFormat.format(seconds % 60)}`;
-  }
-
   // Start a new line after each gap. A zero-length segment also draws an isolated price.
-  const line = points.map(({profit}, second) => {
+  const line = profits.map((profit, index) => {
     if (!Number.isFinite(profit)) return "";
-    const point = `${second} ${y(profit).toFixed(3)}`;
-    return Number.isFinite(points[second - 1]?.profit) ? `L${point}` : `M${point}h0`;
+    const point = `${index} ${y(profit).toFixed(3)}`;
+    return Number.isFinite(profits[index - 1]) ? `L${point}` : `M${point}h0`;
   }).join("");
   const labels = ticks.map(tick => `<span>${tickPercent.format(tick)}</span>`).join("");
-  const grid = ticks.map(tick => `<path class="profit-grid${tick === 0 ? " zero" : ""}" d="M0 ${y(tick)}H${lastSecond}"/>`).join("");
-  const times = [0, 25, 50, 75, 100].map(percent =>
-    `<span style="left:${percent}%">${duration(lastSecond * percent / 100)}</span>`).join("");
+  const grid = ticks.map(tick => `<path class="profit-grid${tick === 0 ? " zero" : ""}" d="M0 ${y(tick)}H${lastIndex}"/>`).join("");
+  const xLabels = [0, 25, 50, 75, 100].map(percent =>
+    `<span style="left:${percent}%">${formatTick(lastIndex * percent / 100)}</span>`).join("");
   container.innerHTML = `<div class="profit-plot">
     <div class="profit-y-axis" aria-hidden="true">${labels}</div>
     <div class="profit-plot-scroll"><div class="profit-series" style="--profit-min-width:${points.length}px">
-      <div class="profit-plot-area" tabindex="0" role="slider" aria-label="Exit time after entry in seconds"
-        aria-valuemin="0" aria-valuemax="${lastSecond}">
-        <svg viewBox="0 0 ${lastSecond} 100" preserveAspectRatio="none" aria-hidden="true">
+      <div class="profit-plot-area" tabindex="0" role="slider" aria-label="${sliderLabel}"
+        aria-valuemin="0" aria-valuemax="${lastIndex}">
+        <svg viewBox="0 0 ${lastIndex} 100" preserveAspectRatio="none" aria-hidden="true">
           ${grid}<path class="profit-line" d="${line}"/>
         </svg><div class="profit-cursor"><i></i></div>
       </div>
-      <div class="profit-x-axis" aria-hidden="true">${times}</div>
+      <div class="profit-x-axis" aria-hidden="true">${xLabels}</div>
     </div></div>
-    <div class="profit-x-title">Time after entry (min:sec)</div>
+    <div class="profit-x-title">${axisTitle}</div>
     </div><p class="profit-plot-readout"></p>`;
   const plot = container.querySelector(".profit-plot-area");
   const cursor = container.querySelector(".profit-cursor");
   const marker = cursor.firstElementChild;
   const readout = container.querySelector(".profit-plot-readout");
   let selected;
-  function select(second) {
-    second = Math.max(0, Math.min(lastSecond, second));
-    if (selected === second) return;
-    selected = second;
-    const {profit, tradeCount} = points[second];
-    cursor.style.left = `${100 * second / lastSecond}%`;
+  function select(index) {
+    index = Math.max(0, Math.min(lastIndex, index));
+    if (selected === index) return;
+    selected = index;
+    const profit = profits[index];
+    cursor.style.left = `${100 * index / lastIndex}%`;
     marker.hidden = !Number.isFinite(profit);
     if (!marker.hidden) marker.style.top = `${y(profit)}%`;
     const value = marker.hidden ? "unavailable" : profitPercent.format(profit);
-    const text = `Profit ${value} · Trades ${tradeCount}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since detection`;
+    const text = describe(index, value, points[index].tradeCount);
     readout.textContent = text;
-    plot.setAttribute("aria-valuenow", second);
+    plot.setAttribute("aria-valuenow", index);
     plot.setAttribute("aria-valuetext", text);
   }
   function selectAtPointer(event) {
     const rect = plot.getBoundingClientRect();
     // Both endpoints must be selectable even when the box starts between pixels.
     const firstPixel = Math.ceil(rect.left), lastPixel = Math.ceil(rect.right) - 1;
-    if (lastPixel > firstPixel) select(Math.round((event.clientX - firstPixel) / (lastPixel - firstPixel) * lastSecond));
+    if (lastPixel > firstPixel) select(Math.round((event.clientX - firstPixel) / (lastPixel - firstPixel) * lastIndex));
   }
   plot.onpointerdown = plot.onpointermove = selectAtPointer;
   plot.onkeydown = event => {
     if (event.key === "ArrowLeft" || event.key === "ArrowDown") select(selected - 1);
     else if (event.key === "ArrowRight" || event.key === "ArrowUp") select(selected + 1);
     else if (event.key === "Home") select(0);
-    else if (event.key === "End") select(lastSecond);
+    else if (event.key === "End") select(lastIndex);
     else return;
     event.preventDefault();
     const scroller = container.querySelector(".profit-plot-scroll");
@@ -125,12 +139,13 @@ function renderSignalProfitChart(container, points, delayMs) {
       }).catch(error => { templateRequest = null; throw error; });
   }
 
+  const unavailablePrices = {profitAt: null, takeProfitWindow: () => null};
+
   function chartProfitLookup(doc) {
     const market = doc?.mk, unit = market?.q;
-    if (!Number.isFinite(unit) || unit <= 0) return null;
+    if (!Number.isFinite(unit) || unit <= 0) return unavailablePrices;
 
-    const quotes = new Map();
-    function addPrices(offsets, deltas, stepSeconds) {
+    function readPrices(offsets, deltas, stepSeconds, visit, throughMs = Infinity) {
       if (!Array.isArray(offsets) || !Array.isArray(deltas) || offsets.length !== deltas.length) return;
       let offset = 0, price = 0;
       for (let i = 0; i < offsets.length; i++) {
@@ -140,39 +155,74 @@ function renderSignalProfitChart(container, points, delayMs) {
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(price)) break;
         // Bars are stamped at their start. Their close becomes known at the end.
         const ms = stepSeconds ? (offset + stepSeconds) * 1000 : offset / 1000;
-        if (price > 0) quotes.set(ms, price * unit);
+        if (ms > throughMs) break;
+        if (price > 0) visit(ms, price * unit);
       }
     }
+    const quotes = new Map(), barExtremes = [], sameTimeTrades = new Map();
+    const best = doc.short ? Math.min : Math.max;
     // At a shared timestamp prefer the finer close, then the last actual trade.
     for (const [tier, step] of [["d", 60], ["c", 30], ["b", 10], ["a", 1]]) {
-      addPrices(market[tier]?.s, market[tier]?.c, step);
+      const bars = market[tier];
+      if (!bars) continue;
+      readPrices(bars.s, bars.c, step, (ms, price) => quotes.set(ms, price));
+      const extremes = doc.short ? bars.l : bars.h;
+      if (Array.isArray(extremes)) barExtremes.push({offsets: bars.s, extremes, step});
     }
-    addPrices(market.tr?.t, market.tr?.p, 0);
+    let lastTradeMs;
+    readPrices(market.tr?.t, market.tr?.p, 0, (ms, price) => {
+      if (ms === lastTradeMs) sameTimeTrades.set(ms, best(sameTimeTrades.get(ms) ?? quotes.get(ms), price));
+      quotes.set(ms, price);
+      lastTradeMs = ms;
+    });
     const detectionPrice = doc.stats?.p0 ?? market.pre?.[1] * unit;
     if (Number.isFinite(detectionPrice) && detectionPrice > 0) quotes.set(0, detectionPrice);
-    if (!quotes.size) return null;
+    if (!quotes.size) return unavailablePrices;
     const times = Float64Array.from(quotes.keys()).sort();
     const prices = times.map(time => quotes.get(time));
+    quotes.clear();
     const start = Math.max(0, times[0]);
     const coverage = doc.stats?.coverage_s;
     const end = Math.min(times.at(-1), Number.isFinite(coverage) ? coverage * 1000 : Infinity,
       doc.encours && Number.isFinite(doc.jusqua_ms) ? doc.jusqua_ms : Infinity);
     const direction = doc.short ? -1 : 1;
-    function priceAt(ms) {
+    function indexAt(ms) {
       let lo = 0, hi = times.length - 1;
       while (lo < hi) {
         const mid = Math.ceil((lo + hi) / 2);
         if (times[mid] <= ms) lo = mid;
         else hi = mid - 1;
       }
-      return prices[lo];
+      return lo;
     }
-    return (exitMs, entryMs = 0) => {
+    function profitAt(exitMs, entryMs = 0) {
       if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
           entryMs < start || exitMs < entryMs || exitMs > end) return null;
-      const entryPrice = priceAt(entryMs);
-      return direction * (priceAt(exitMs) - entryPrice) / entryPrice;
-    };
+      const entryPrice = prices[indexAt(entryMs)];
+      return direction * (prices[indexAt(exitMs)] - entryPrice) / entryPrice;
+    }
+    function takeProfitWindow(entryMs, exitMs) {
+      if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
+          entryMs < start || entryMs > end || exitMs < entryMs) return null;
+      const throughMs = Math.min(end, exitMs);
+      const first = indexAt(entryMs), last = indexAt(throughMs);
+      const entryPrice = prices[first];
+      let peakPrice = entryPrice;
+      for (let i = first + 1; i <= last; i++) {
+        peakPrice = best(peakPrice, sameTimeTrades.get(times[i]) ?? prices[i]);
+      }
+      for (const {offsets, extremes, step} of barExtremes) {
+        readPrices(offsets, extremes, step, (closeMs, price) => {
+          // A bar straddling entry or the time limit can't establish when its high/low occurred.
+          if (closeMs - step * 1000 >= entryMs) peakPrice = best(peakPrice, price);
+        }, throughMs);
+      }
+      return {
+        peakProfit: Math.abs(peakPrice - entryPrice) / entryPrice,
+        timeoutProfit: exitMs <= end ? direction * (prices[last] - entryPrice) / entryPrice : null,
+      };
+    }
+    return {profitAt, takeProfitWindow};
   }
 
   function chartPrice(price) {
@@ -228,7 +278,7 @@ function renderSignalProfitChart(container, points, delayMs) {
       const coverage = Number.isFinite(stats.coverage_s) ? (stats.coverage_s / 3600).toFixed(1) + " h of data" : "";
       metrics.push(percentMetric("After " + label, percent, chartPrice(price) || coverage));
     }
-    return {metrics, peakTimes, profitAt: chartProfitLookup(doc)};
+    return {metrics, peakTimes, ...chartProfitLookup(doc)};
   }
 
   function chartSession(signal) {

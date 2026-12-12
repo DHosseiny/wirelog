@@ -203,6 +203,40 @@ test("signal profit uses the chart's last known trade or finished close, bounded
   assert.equal(await lookup({mk: {q: 1}}), null);
 });
 
+test("take-profit windows use post-entry trades, full candle extremes and the priced deadline", async () => {
+  const mk = {q: 1,
+    // At 600 ms the entry is the final trade at 100. Later pairs briefly hit 120 and 84.
+    tr: {t: [400000, 200000, 0, 100000, 0, 100000, 0], p: [160, -10, -50, 20, -21, -15, 14]},
+    a: {s: [0, 1, 1], c: [100, -10, -10], h: [180, -50, 60], l: [40, 30, -40]},
+    b: {s: [0], c: [75], h: [210], l: [20]},
+  };
+  async function lookup(doc) {
+    const {api, controller} = renderer(() => Response.json(doc));
+    let takeProfitWindow;
+    await api.preload([row], controller.signal, (_, measurement) => { takeProfitWindow = measurement.takeProfitWindow; });
+    controller.abort();
+    return takeProfitWindow;
+  }
+  const long = await lookup({mk}), short = await lookup({mk, short: true});
+  assert.equal(long(399.999, 3000), null, "entry before the first known price");
+  assert.equal(long(11000, 12000), null, "entry after coverage");
+  assert.equal(long(600, 599.999), null);
+  assert.deepEqual({...long(600, 600)}, {peakProfit: 0, timeoutProfit: 0});
+  assert.deepEqual({...long(600, 999)}, {peakProfit: 0.20, timeoutProfit: -0.02});
+  assert.deepEqual({...short(600, 999)}, {peakProfit: 0.16, timeoutProfit: 0.02});
+  assert.deepEqual({...long(600, 1999.999)}, {peakProfit: 0.20, timeoutProfit: 0});
+  assert.deepEqual({...long(600, 2000)}, {peakProfit: 0.30, timeoutProfit: -0.10});
+  assert.deepEqual({...short(600, 2000)}, {peakProfit: 0.30, timeoutProfit: 0.10});
+  assert.deepEqual({...long(600, 10000)}, {peakProfit: 0.90, timeoutProfit: -0.25},
+    "ignore the 10-second high because entry was inside that bar");
+  const collecting = await lookup({mk, stats: {coverage_s: 2.8}, encours: true, jusqua_ms: 2500});
+  assert.deepEqual({...collecting(600, 2500)}, {peakProfit: 0.30, timeoutProfit: -0.10});
+  assert.deepEqual({...collecting(600, 3000)}, {peakProfit: 0.30, timeoutProfit: null});
+  const closes = await lookup({mk: {q: 1, a: {s: [0, 1, 1], c: [100, 25, -50]}}});
+  assert.deepEqual({...closes(1000, 3000)}, {peakProfit: 0.25, timeoutProfit: -0.25});
+  assert.equal((await lookup({mk: {q: 1}}))(0, 1000), null);
+});
+
 test("retries failed chart data and picks up a newly published chart on refresh", async () => {
   let published = false, attempts = 0;
   const slug = chartSlug(row);
