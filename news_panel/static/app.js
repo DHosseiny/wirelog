@@ -204,7 +204,7 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", delayMs: 600,
-  result: null, visibleRows: [], loading: false, error: ""};
+  result: null, visibleRows: [], pending: null, loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-action": "action", "signal-ticker-count": "tickerCount"};
 const signalChartBatchSize = 20;
 const signalHoldingSeconds = 20 * 60;
@@ -696,12 +696,12 @@ function updateSignalStatus(visibleCount) {
     if (rows.length < requested) {
       status.textContent = (filters.length ? summary + ". " : "") +
         `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals with CryptoListing.ws charts in the available history.`;
-    } else status.textContent = `${summary} · Newest first`;
+    } else status.textContent = `${summary} · Newest first` + (signals.pending ? " · Checking for new posts…" : "");
   } else status.textContent = "";
 }
 
 async function signalsPage(version) {
-  if (hosted && !signals.loading) {
+  if (hosted && !signals.pending) {
     main.innerHTML = title("Listing Signals") + '<p class="caption" role="status">Opening the last saved signals…</p>';
     try {
       const saved = await hosted.latestSignals(signals.result?.runId);
@@ -724,7 +724,7 @@ async function signalsPage(version) {
       if (version !== state.version) return;
       announce(`Could not open the saved signals. ${message(error)}`);
     }
-  } else if (!hosted && !signals.loading) restoreLocalSignals();
+  } else if (!hosted && !signals.pending) restoreLocalSignals();
   main.innerHTML = title("Listing Signals", "Expand a row for its CryptoListing.ws chart. Click a message to open Telegram, another field to copy it, or empty space to open the 10-second candle viewer.") +
     `<div class="signal-controls"><form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
@@ -757,13 +757,15 @@ async function loadSignals() {
   signals.count = String(count);
   signals.error = "";
   let fresh = false;
-  signals.loading = true;
-  updateSignalStatus();
+  const key = signalLookupKey();
+  const cached = savedLookup(key);
+  const rows = cached?.rows || [];
+  const pending = {key, count};
+  signals.pending = pending;
+  signals.loading = rows.length < count;
+  if (!rows.length) updateSignalStatus();
   try {
     const {exchange, action, tickerCount} = signals;
-    const key = signalLookupKey();
-    const cached = savedLookup(key);
-    const rows = cached?.rows || [];
     const scope = {requested: count, loadedExchange: exchange, loadedAction: action, loadedTickerCount: tickerCount};
     const params = new URLSearchParams({count});
     if (exchange) params.set("exchange", exchange);
@@ -771,7 +773,7 @@ async function loadSignals() {
     if (tickerCount) params.set("ticker_count", tickerCount);
     if (rows.length) {
       // Show the saved slice immediately while checking both ends of each channel.
-      signals.result = {...scope, rows: rows.slice(0, count), runId: cached.runId};
+      signals.result = {...scope, rows: rows.slice(0, count), runId: cached.runId, savedAt: Date.now()};
       updateSignalResults();
       params.set("cached_count", rows.length);
       for (const row of rows) {
@@ -786,6 +788,7 @@ async function loadSignals() {
     }
     const path = `/api/signals?${params}`;
     const next = hosted ? await hosted.request(path, undefined, signalCacheVersion) : await request(path);
+    if (signals.pending !== pending) return;
     const merged = rows.length ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
     if (!rows.length || next.rows.length) rememberLookup(key, merged, next.runId);
     fresh = !cached;
@@ -793,10 +796,13 @@ async function loadSignals() {
     signals.result = {...scope, rows: merged.slice(0, count), runId: next.runId, savedAt: Date.now()};
     cacheSignals(true);
   } catch (error) {
-    signals.error = message(error);
+    if (signals.pending === pending) signals.error = message(error);
   } finally {
-    signals.loading = false;
-    if (state.route.section === "signals" && byId("load-signals")) updateSignalResults(fresh && !signals.error);
+    if (signals.pending === pending) {
+      signals.pending = null;
+      signals.loading = false;
+      if (state.route.section === "signals" && byId("load-signals")) updateSignalResults(fresh && !signals.error);
+    }
   }
 }
 

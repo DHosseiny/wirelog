@@ -986,6 +986,31 @@ for (const isHosted of [false, true]) {
 }
 
 for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} keeps Load signals usable during a cached background check`, async () => {
+    const check = deferred(), more = deferred();
+    const replies = [{rows: [row]}, check.promise, more.promise];
+    const panel = await openPanel(hosted, new Map(), () => replies.shift());
+    const field = id => panel.document.getElementById(id);
+    field("signal-count").value = "1";
+    await panel.submit();
+    const pending = panel.submit();
+    assert.equal(field("load-signals").textContent, "Load signals");
+    assert.equal(field("load-signals").disabled, false);
+    assert.equal(field("signal-count").disabled, false);
+    assert.match(field("signals-status").textContent, /Checking for new posts/);
+    assert.match(field("signals-results").innerHTML, /NewListingsFeed\/42/);
+    field("signal-count").value = "2";
+    const larger = panel.submit();
+    assert.match(field("load-signals").textContent, /Loading/);
+    check.resolve({rows: []});
+    await pending;
+    assert.match(field("load-signals").textContent, /Loading/);
+    more.resolve({rows: [{...row, id: 41}]});
+    await larger;
+    assert.equal(field("load-signals").textContent, "Load signals");
+    assert.match(field("signals-results").innerHTML, /NewListingsFeed\/41/);
+  });
+
   test(`${hosted ? "hosted" : "local"} caches per filter, slices without truncating and resumes both feeds`, async () => {
     const localStore = new Map(), requests = [];
     const request = async path => {
