@@ -570,6 +570,61 @@ test("the TP chart averages filled targets and timed exits across participating 
   assert.match(field("signal-tp-summary").textContent, /valid trade delay/);
 });
 
+test("trade duration controls TP hits and both chart deadlines from delayed entry", async () => {
+  // Enter at 100 after 600 ms. Price reaches 150 at 40 min, drops to 90 at 100 min,
+  // then jumps to 180 just 1 ms past that deadline. Trade offsets are in microseconds.
+  const minute = 60e6;
+  const doc = {mk: {q: 1, tr: {
+    t: [600000, minute, 39 * minute, 60 * minute, 1000, 1340 * minute - 1000],
+    p: [100, 5, 45, -60, 90, -70],
+  }}};
+  const window = {};
+  vm.runInNewContext(chartScript, {window, URL, TextEncoder, AbortSignal,
+    document: {currentScript: {src: "http://localhost/static/signal-chart.js"}},
+    fetch: async () => Response.json(doc)});
+  let measurement;
+  await window.wirelogSignalChart.preload([row], new AbortController().signal, (_, data) => { measurement = data; });
+  const storage = new Map();
+  const panel = await openPanel(false, storage, async () => ({rows: [row]}),
+    (_, data, signal, foreground, report) => report(measurement));
+  const field = id => panel.document.getElementById(id);
+  const edit = (value, valid = true) => panel.input(Object.assign(field("signal-duration"), {
+    valueAsNumber: value, validity: {valid}, reportValidity: () => valid,
+  }));
+  const tp = target => panel.tpCharts.at(-1).points[target].profit;
+  const exits = () => panel.profitCharts.at(-1).points;
+  assert.match(panel.main.innerHTML, /id="signal-duration" min="1" max="1440" step="1" required value="20"/);
+  field("signal-count").value = "1";
+  await panel.submit();
+  assert.equal(tp(37), 0.05);
+  edit(100);
+  assert.equal(exits().length, 6001);
+  assert.equal(exits().at(-1).profit, -0.10);
+  assert.equal(tp(37), 0.37);
+  assert.equal(tp(50), 0.50);
+  assert.equal(tp(51), -0.10);
+  assert.match(field("signal-tp-summary").textContent, /100 minutes after entry/);
+  panel.change("signal-duration", "100");
+  const restored = await openPanel(false, storage);
+  assert.match(restored.main.innerHTML, /id="signal-duration"[^>]+value="100"/);
+
+  for (const invalid of [NaN, 0, 1.5, 1441]) {
+    edit(invalid, false);
+    for (const chart of ["profit", "tp"]) {
+      assert.equal(field(`signal-${chart}-plot`).textContent, "");
+      assert.match(field(`signal-${chart}-summary`).textContent, /whole number of minutes/);
+    }
+  }
+  edit(1440);
+  assert.equal(exits().length, 86401);
+  assert.equal(exits().at(-1).profit, 0.10);
+  assert.equal(tp(51), 0.51);
+  edit(1);
+  assert.equal(exits().length, 61);
+  assert.equal(tp(37), 0.05);
+  assert.equal(panel.preloads.length, 1);
+});
+
 test("exchange changes immediately reuse measured rows while fresh lookups discard stale measurements", async () => {
   const rows = Array.from({length: 24}, (_, i) => ({...row, id: i + 1, ticker: `C${i}`,
     exchange: [1, 2].includes(i) ? "Binance" : "Upbit"}));

@@ -29,12 +29,16 @@ const profitPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay
 
 function renderSignalProfitChart(container, points, delayMs) {
   const enteredTrades = points[0].tradeCount;
+  const showHours = points.length - 1 >= 3600;
   const secondsFormat = new Intl.NumberFormat("en", {minimumIntegerDigits: 2, maximumFractionDigits: 9});
   function duration(seconds) {
-    return `${Math.floor(seconds / 60)}:${secondsFormat.format(seconds % 60)}`;
+    const minutes = Math.floor(seconds / 60);
+    const prefix = showHours ? `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}` : minutes;
+    return `${prefix}:${secondsFormat.format(seconds % 60)}`;
   }
   renderProfitPlot(container, points, {
-    axisTitle: "Time after entry (min:sec)", sliderLabel: "Exit time after entry in seconds", formatTick: duration,
+    axisTitle: showHours ? "Time after entry (hr:min:sec)" : "Time after entry (min:sec)",
+    sliderLabel: "Exit time after entry in seconds", formatTick: duration,
     describe: (second, value, count) => `Profit ${value} · Trades ${count}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since detection`,
   });
 }
@@ -46,11 +50,36 @@ function renderSignalTakeProfitChart(container, points) {
   });
 }
 
+function profitPlotPath(profits, y, bucketSize) {
+  const line = [];
+  for (let start = 0; start < profits.length;) {
+    if (!Number.isFinite(profits[start])) { start++; continue; }
+    // Keep the endpoints and both extremes in time order. End the bucket at a gap.
+    let min = start, max = start, end = start + 1;
+    const limit = Math.min(start + bucketSize, profits.length);
+    for (; end < limit && Number.isFinite(profits[end]); end++) {
+      if (profits[end] < profits[min]) min = end;
+      if (profits[end] > profits[max]) max = end;
+    }
+    for (const index of new Set([start, Math.min(min, max), Math.max(min, max), end - 1])) {
+      const point = `${index} ${y(profits[index]).toFixed(3)}`;
+      // The zero-length segment makes a single priced second between gaps visible.
+      line.push(Number.isFinite(profits[index - 1]) ? `L${point}` : `M${point}h0`);
+    }
+    start = end;
+  }
+  return line.join("");
+}
+
 function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick, describe}) {
   const lastIndex = points.length - 1;
   const profits = points.map(point => point.tradeCount ? point.profit : null);
-  const priced = profits.filter(Number.isFinite);
-  let low = Math.min(0, ...priced), high = Math.max(0, ...priced);
+  let low = 0, high = 0;
+  for (const profit of profits) {
+    if (!Number.isFinite(profit)) continue;
+    low = Math.min(low, profit);
+    high = Math.max(high, profit);
+  }
   if (low === high) { low = -0.01; high = 0.01; }
   const rawStep = Math.max((high - low) / 4, 0.0001);
   const magnitude = 10 ** Math.floor(Math.log10(rawStep));
@@ -59,19 +88,17 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
   const y = profit => 100 * (top - profit / step) / (top - bottom);
   const ticks = Array.from({length: top - bottom + 1}, (_, i) => (top - i) * step);
   const tickPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay: "exceptZero", maximumFractionDigits: 2});
-  // Start a new line after each gap. A zero-length segment also draws an isolated price.
-  const line = profits.map((profit, index) => {
-    if (!Number.isFinite(profit)) return "";
-    const point = `${index} ${y(profit).toFixed(3)}`;
-    return Number.isFinite(profits[index - 1]) ? `L${point}` : `M${point}h0`;
-  }).join("");
+  // Keep individual seconds pointer-selectable through 20 minutes, then fit the whole series.
+  const maxColumns = 1201;
+  const minWidth = points.length <= maxColumns ? points.length : 0;
+  const line = profitPlotPath(profits, y, Math.ceil(points.length / maxColumns));
   const labels = ticks.map(tick => `<span>${tickPercent.format(tick)}</span>`).join("");
   const grid = ticks.map(tick => `<path class="profit-grid${tick === 0 ? " zero" : ""}" d="M0 ${y(tick)}H${lastIndex}"/>`).join("");
   const xLabels = [0, 25, 50, 75, 100].map(percent =>
     `<span style="left:${percent}%">${formatTick(lastIndex * percent / 100)}</span>`).join("");
   container.innerHTML = `<div class="profit-plot">
     <div class="profit-y-axis" aria-hidden="true">${labels}</div>
-    <div class="profit-plot-scroll"><div class="profit-series" style="--profit-min-width:${points.length}px">
+    <div class="profit-plot-scroll"><div class="profit-series" style="--profit-min-width:${minWidth}px">
       <div class="profit-plot-area" tabindex="0" role="slider" aria-label="${sliderLabel}"
         aria-valuemin="0" aria-valuemax="${lastIndex}">
         <svg viewBox="0 0 ${lastIndex} 100" preserveAspectRatio="none" aria-hidden="true">
@@ -202,13 +229,20 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
       }
       return lo;
     }
+    // Consecutive seconds often share a candle, especially on day-long charts.
+    let cachedEntryMs, entryIndex, exitIndex;
     function profitAt(exitMs, entryMs = 0) {
       if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
           entryMs < start || exitMs < entryMs || exitMs > end) return null;
-      const first = indexAt(entryMs), last = indexAt(exitMs);
+      if (entryMs !== cachedEntryMs) {
+        cachedEntryMs = entryMs;
+        entryIndex = indexAt(entryMs);
+        exitIndex = entryIndex;
+      }
+      if (times[exitIndex] > exitMs || times[exitIndex + 1] <= exitMs) exitIndex = indexAt(exitMs);
       // Check quote timestamps so a genuine flat exit still counts.
-      if (exitMs > entryMs && first === last) return null;
-      return direction * (prices[last] - prices[first]) / prices[first];
+      if (exitMs > entryMs && entryIndex === exitIndex) return null;
+      return direction * (prices[exitIndex] - prices[entryIndex]) / prices[entryIndex];
     }
     function takeProfitWindow(entryMs, exitMs) {
       if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
