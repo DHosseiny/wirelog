@@ -381,18 +381,40 @@ function signalTakeProfitPoints(trades) {
   });
 }
 
+function recordTrailingExits(stops, trade, profit, atDeadline) {
+  let closeThrough = stops.length - 1;
+  if (!atDeadline) {
+    if (profit > trade.bestProfit) {
+      trade.bestProfit = profit;
+      return;
+    }
+    // Both profits are relative to entry. The stop distance is relative to
+    // the highest sampled price for a long or the lowest for a short.
+    const bestPriceRatio = 1 + (trade.chart.short ? -trade.bestProfit : trade.bestProfit);
+    const drawdownPct = 100 * (trade.bestProfit - profit) / bestPriceRatio;
+    closeThrough = Math.min(closeThrough, Math.floor(drawdownPct + 1e-10));
+  }
+  // Smaller stops fire first. At the deadline, close every remaining stop.
+  for (; trade.nextStop <= closeThrough; trade.nextStop++) {
+    stops[trade.nextStop].total += profit;
+    stops[trade.nextStop].tradeCount++;
+  }
+}
+
 function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
   const plot = byId("signal-profit-plot");
   const summary = byId("signal-profit-summary");
   const tpPlot = byId("signal-tp-plot");
   const tpSummary = byId("signal-tp-summary");
-  plot.textContent = tpPlot.textContent = "";
+  const trailingPlot = byId("signal-trailing-plot");
+  const trailingSummary = byId("signal-trailing-summary");
+  plot.textContent = tpPlot.textContent = trailingPlot.textContent = "";
   if (!measurements || !Number.isFinite(delayMs)) {
-    summary.textContent = tpSummary.textContent = measurements ? "Enter a valid trade delay." : "Loading chart data…";
+    summary.textContent = tpSummary.textContent = trailingSummary.textContent = measurements ? "Enter a valid trade delay." : "Loading chart data…";
     return;
   }
   if (!validSignalDuration(durationMinutes)) {
-    summary.textContent = tpSummary.textContent = "Enter a whole number of minutes from 1 to 1,440.";
+    summary.textContent = tpSummary.textContent = trailingSummary.textContent = "Enter a whole number of minutes from 1 to 1,440.";
     return;
   }
   const duration = durationMinutes === 1 ? "1 minute" : `${number(durationMinutes)} minutes`;
@@ -401,23 +423,25 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
   const trades = [];
   for (const chart of measurements) {
     const outcome = chart?.takeProfitWindow?.(delayMs, deadlineMs);
-    if (outcome) trades.push({chart, ...outcome});
+    if (outcome) trades.push({chart, ...outcome, bestProfit: 0, nextStop: 0});
   }
   if (!trades.length) {
-    summary.textContent = tpSummary.textContent = measurements.length
+    summary.textContent = tpSummary.textContent = trailingSummary.textContent = measurements.length
       ? `No eligible signal has both an entry price and a later price within ${duration}.`
       : "No displayed signal is eligible for calculations.";
     return;
   }
 
+  const stops = Array.from({length: 51}, () => ({total: 0, tradeCount: 0}));
   const points = Array.from({length: holdingSeconds + 1}, (_, second) => {
     const exitMs = delayMs + second * 1000;
     let total = 0, tradeCount = 0;
-    for (const {chart} of trades) {
-      const profit = chart.profitAt(exitMs, delayMs);
+    for (const trade of trades) {
+      const profit = trade.chart.profitAt(exitMs, delayMs);
       if (!Number.isFinite(profit)) continue;
       total += profit;
       tradeCount++;
+      if (second > 0 && trade.nextStop < stops.length) recordTrailingExits(stops, trade, profit, second === holdingSeconds);
     }
     return {profit: tradeCount ? total / tradeCount : null, tradeCount};
   });
@@ -426,6 +450,14 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
   renderSignalProfitChart(plot, points, delayMs);
   tpSummary.textContent = `Average return before fees across participating coins. Each trade closes at its target or ${duration} after entry.`;
   renderSignalTakeProfitChart(tpPlot, signalTakeProfitPoints(trades));
+  if (!stops.some(point => point.tradeCount)) {
+    trailingSummary.textContent = "No eligible trade has a priced stop or timed exit for this duration.";
+    return;
+  }
+  trailingSummary.textContent = `Stops are checked every second after entry. Open trades close after ${duration}. ` +
+    "Each point averages returns before fees for trades with a priced exit.";
+  const stopPoints = stops.map(({total, tradeCount}) => ({profit: tradeCount ? total / tradeCount : null, tradeCount}));
+  renderSignalTrailingProfitChart(trailingPlot, stopPoints, measurements.length);
 }
 
 function updateSignalSummaries() {
@@ -508,6 +540,9 @@ function signalTable(rows) {
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>
+    <section class="panel signal-profit-chart" aria-labelledby="signal-trailing-heading">
+    <div class="panel-head"><h2 id="signal-trailing-heading">Average profit by trailing stop</h2></div>
+    <p id="signal-trailing-summary" class="caption"></p><div id="signal-trailing-plot"></div></section>
     <section class="panel signal-profit-chart" aria-labelledby="signal-profit-heading">
     <div class="panel-head"><h2 id="signal-profit-heading">Portfolio profit by exit time</h2></div>
     <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot"></div></section>

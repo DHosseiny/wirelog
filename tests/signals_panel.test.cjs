@@ -97,7 +97,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     return preloadChart(rows, signal);
   }};
   vm.runInContext(script, context);
-  const profitCharts = [], tpCharts = [];
+  const profitCharts = [], tpCharts = [], trailingCharts = [];
   context.renderSignalProfitChart = (container, points, delayMs) => {
     container.textContent = "Rendered chart";
     profitCharts.push({container, points, delayMs});
@@ -106,8 +106,13 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     container.textContent = "Rendered chart";
     tpCharts.push({container, points});
   };
+  context.renderSignalTrailingProfitChart = (container, points, displayedCount) => {
+    container.textContent = "Rendered chart";
+    trailingCharts.push({container, points, displayedCount});
+  };
   await flush();
-  return {main, document, location, copied, preloads, background, profitCharts, tpCharts, navigate: () => vm.runInContext("navigate()", context),
+  return {main, document, location, copied, preloads, background, profitCharts, tpCharts, trailingCharts,
+    navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
@@ -388,6 +393,8 @@ test("only the Upbit RITUAL listing is excluded from summaries and profit charts
   assert.match(field("signal-profit-summary").textContent, /2 of 2 signals/);
   assert.equal(panel.profitCharts.at(-1).points[1].tradeCount, 2);
   assert.equal(panel.tpCharts.at(-1).points[10].tradeCount, 2);
+  assert.equal(panel.trailingCharts.at(-1).displayedCount, 2);
+  assert.equal(panel.trailingCharts.at(-1).points[10].tradeCount, 2);
 
   panel.change("signal-exchange", "Bithumb");
   assert.equal(field("signal-peak-profit").textContent, "+10.00% (1/1)");
@@ -399,6 +406,7 @@ test("only the Upbit RITUAL listing is excluded from summaries and profit charts
   assert.match(field("signal-profit-summary").textContent, /no displayed signal is eligible/i);
   assert.equal(field("signal-profit-plot").textContent, "");
   assert.equal(field("signal-tp-plot").textContent, "");
+  assert.equal(field("signal-trailing-plot").textContent, "");
 
   panel.change("signal-action", "Delisting");
   reports.get(41)({peakTimes: {"10s": 3000}, profitAt: () => 0.05});
@@ -570,20 +578,87 @@ test("the TP chart averages filled targets and timed exits across participating 
   assert.match(field("signal-tp-summary").textContent, /valid trade delay/);
 });
 
-test("trade duration controls TP hits and both chart deadlines from delayed entry", async () => {
-  // Enter at 100 after 600 ms. Price reaches 150 at 40 min, drops to 90 at 100 min,
-  // then jumps to 180 just 1 ms past that deadline. Trade offsets are in microseconds.
-  const minute = 60e6;
-  const doc = {mk: {q: 1, tr: {
-    t: [600000, minute, 39 * minute, 60 * minute, 1000, 1340 * minute - 1000],
-    p: [100, 5, 45, -60, 90, -70],
-  }}};
+async function preloadMeasurement(doc) {
   const window = {};
   vm.runInNewContext(chartScript, {window, URL, TextEncoder, AbortSignal,
     document: {currentScript: {src: "http://localhost/static/signal-chart.js"}},
     fetch: async () => Response.json(doc)});
   let measurement;
   await window.wirelogSignalChart.preload([row], new AbortController().signal, (_, data) => { measurement = data; });
+  return measurement;
+}
+
+test("trailing stops average first sampled stop and timed exits for each displayed trade", async () => {
+  const rows = [
+    {...row, id: 1, ticker: "A"}, {...row, id: 2, ticker: "B", action: "Delisting", exchange: "Binance"},
+    {...row, id: 3, ticker: "C"}, {...row, id: 4, ticker: "D"},
+  ];
+  const delayMs = 600.25;
+  const measurements = await Promise.all([
+    // Both trades gap through 10%. They recover before the two-minute deadline.
+    {prices: [100, 125, 110, 115, 140], seconds: [0, 1, 2, 60, 120]},
+    {prices: [100, 80, 89, 85, 60], seconds: [0, 1, 2, 60, 120], short: true},
+    // No update until second two. A flat trade precedes the final 20% drawdown.
+    {prices: [100, 100, 80], seconds: [0, 2, 3]},
+    {prices: [100, 150], seconds: [0, 150]},
+  ].map(({prices, seconds, short}) => preloadMeasurement({short, mk: {q: 1, tr: {
+    t: seconds.map((s, i) => i ? (s - seconds[i - 1]) * 1e6 : delayMs * 1000),
+    p: prices.map((p, i) => i ? p - prices[i - 1] : p),
+  }}})));
+  const reports = new Map();
+  let requests = 0;
+  const panel = await openPanel(false, new Map(), async () => { requests++; return {rows}; },
+    (_, data, signal, foreground, report) => reports.set(data.id, report));
+  const field = id => panel.document.getElementById(id);
+  const edit = (id, value) => panel.input(Object.assign(field(id), {valueAsNumber: value, validity: {valid: true}}));
+  const latest = () => panel.trailingCharts.at(-1);
+  function check(stop, expected, count) {
+    const {profit, tradeCount} = latest().points[stop];
+    assert.equal(tradeCount, count, `trade count at ${stop}%`);
+    assert.ok(Math.abs(profit - expected) < 1e-12, `return at ${stop}%: ${profit} versus ${expected}`);
+  }
+  panel.change("signal-action", "");
+  field("signal-count").value = String(rows.length);
+  await panel.submit();
+  edit("signal-duration", 2);
+  edit("signal-delay", delayMs);
+  for (const id of [1, 2, 3]) reports.get(id)(measurements[id - 1]);
+  assert.equal(panel.trailingCharts.length, 0);
+  assert.match(field("signal-trailing-summary").textContent, /Loading chart data/);
+  reports.get(4)(measurements[3]);
+  const table = field("signals-results").innerHTML;
+  assert.ok(table.indexOf('id="signal-trailing-plot"') > table.indexOf("</table>"));
+  assert.equal(latest().points.length, 51);
+  assert.equal(latest().displayedCount, 4);
+  check(0, (0.10 + 0.11 + 0) / 3, 3);
+  check(10, (0.10 + 0.11 - 0.20) / 3, 3);
+  check(12, (0.10 + 0.40 - 0.20) / 3, 3);  // 110 hits exactly 12% below 125.
+  check(13, (0.40 + 0.40 - 0.20) / 3, 3);
+  check(20, (0.40 + 0.40 - 0.20) / 3, 3);
+  check(21, 0.40, 2); // Only two trades can reach the deadline.
+  check(50, 0.40, 2);
+
+  const batches = panel.preloads.length;
+  edit("signal-duration", 1);
+  check(50, 0.15, 2);
+  edit("signal-delay", delayMs + 1000);
+  check(0, (-0.12 - 0.1125 + 0) / 3, 3);
+  check(50, (-0.08 - 0.0625) / 2, 2);
+  assert.equal(panel.preloads.length, batches, "input edits reuse cached prices");
+  panel.change("signal-exchange", "Binance");
+  assert.equal(latest().displayedCount, 1);
+  check(50, -0.0625, 1);
+  assert.equal(requests, 1);
+});
+
+test("trade duration controls TP hits and chart deadlines from delayed entry", async () => {
+  // Enter at 100 after 600 ms. Price reaches 150 at 40 min, drops to 90 at 100 min,
+  // then jumps to 180 just 1 ms past that deadline. Trade offsets are in microseconds.
+  const minute = 60e6;
+  const measurement = await preloadMeasurement({mk: {q: 1, tr: {
+    t: [600000, minute, 39 * minute, 60 * minute, 1000, 1340 * minute - 1000],
+    p: [100, 5, 45, -60, 90, -70],
+  }}});
   const storage = new Map();
   const panel = await openPanel(false, storage, async () => ({rows: [row]}),
     (_, data, signal, foreground, report) => report(measurement));
@@ -610,7 +685,7 @@ test("trade duration controls TP hits and both chart deadlines from delayed entr
 
   for (const invalid of [NaN, 0, 1.5, 1441]) {
     edit(invalid, false);
-    for (const chart of ["profit", "tp"]) {
+    for (const chart of ["profit", "tp", "trailing"]) {
       assert.equal(field(`signal-${chart}-plot`).textContent, "");
       assert.match(field(`signal-${chart}-summary`).textContent, /whole number of minutes/);
     }

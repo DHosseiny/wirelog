@@ -50,6 +50,14 @@ function renderSignalTakeProfitChart(container, points) {
   });
 }
 
+function renderSignalTrailingProfitChart(container, points, displayedCount) {
+  renderProfitPlot(container, points, {
+    axisTitle: "Trailing stop (%)", sliderLabel: "Trailing stop in percent",
+    tickIntervals: 5, formatTick: stop => `${stop}%`,
+    describe: (stop, value, count) => `Trailing stop ${stop}% · Average profit ${value} · Priced trades ${count}/${displayedCount}`,
+  });
+}
+
 function profitPlotPath(profits, y, bucketSize) {
   const line = [];
   for (let start = 0; start < profits.length;) {
@@ -71,7 +79,7 @@ function profitPlotPath(profits, y, bucketSize) {
   return line.join("");
 }
 
-function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick, describe}) {
+function renderProfitPlot(container, points, {axisTitle, sliderLabel, tickIntervals = 4, formatTick, describe}) {
   const lastIndex = points.length - 1;
   const profits = points.map(point => point.tradeCount ? point.profit : null);
   let low = 0, high = 0;
@@ -94,9 +102,10 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
   const line = profitPlotPath(profits, y, Math.ceil(points.length / maxColumns));
   const labels = ticks.map(tick => `<span>${tickPercent.format(tick)}</span>`).join("");
   const grid = ticks.map(tick => `<path class="profit-grid${tick === 0 ? " zero" : ""}" d="M0 ${y(tick)}H${lastIndex}"/>`).join("");
-  const xLabels = [0, 25, 50, 75, 100].map(percent =>
-    `<span style="left:${percent}%">${formatTick(lastIndex * percent / 100)}</span>`).join("");
+  const xLabels = Array.from({length: tickIntervals + 1}, (_, i) =>
+    `<span style="left:${100 * i / tickIntervals}%">${formatTick(lastIndex * i / tickIntervals)}</span>`).join("");
   container.innerHTML = `<div class="profit-plot">
+    <div class="profit-y-title">Average profit (%)</div>
     <div class="profit-y-axis" aria-hidden="true">${labels}</div>
     <div class="profit-plot-scroll"><div class="profit-series" style="--profit-min-width:${minWidth}px">
       <div class="profit-plot-area" tabindex="0" role="slider" aria-label="${sliderLabel}"
@@ -340,7 +349,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, formatTick
     }
     return {
       json: JSON.stringify(doc).replaceAll("<", "\\u003c"),
-      measurement: {...chartMeasurement(doc), ...prices},
+      measurement: {...chartMeasurement(doc), ...prices, short: Boolean(doc.short)},
     };
   }
 

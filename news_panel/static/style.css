@@ -187,7 +187,7 @@ html:has(#messages-dialog[open]) { overflow: hidden; }
 .signal-scroll { container-type: inline-size; }
 .signal-profit-chart { margin-top: 20px; }
 .signal-profit-chart > .caption { margin: 0; padding: 14px 20px; }
-:is(#signal-profit-plot, #signal-tp-plot):not(:empty) { padding: 8px 20px 16px; }
+:is(#signal-profit-plot, #signal-tp-plot, #signal-trailing-plot):not(:empty) { padding: 8px 20px 16px; }
 .profit-plot { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 9px; }
 .profit-plot-scroll { overflow-x: auto; }
 .profit-series { margin-inline: 5px; padding-top: 5px; }
@@ -207,7 +207,9 @@ html:has(#messages-dialog[open]) { overflow: hidden; }
 .profit-x-axis span { position: absolute; transform: translateX(-50%); }
 .profit-x-axis span:first-child { transform: none; }
 .profit-x-axis span:last-child { transform: translateX(-100%); }
-.profit-x-title { grid-column: 2; text-align: center; color: var(--muted); font-size: 13px; }
+.profit-y-title, .profit-x-title { color: var(--muted); font-size: 13px; }
+.profit-y-title { grid-column: 1 / -1; margin-bottom: 8px; }
+.profit-x-title { grid-column: 2; text-align: center; }
 .profit-plot-readout { margin: 12px 0 0; font-size: 14px; font-variant-numeric: tabular-nums; }
 .signals-table { width: max-content; min-width: 100%; }
 .signals-table th { position: sticky; top: 0; z-index: 1; }
