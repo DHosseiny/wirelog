@@ -102,13 +102,13 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     container.textContent = "Rendered chart";
     profitCharts.push({container, points, delayMs});
   };
-  context.renderSignalTakeProfitChart = (container, points) => {
+  context.renderSignalTakeProfitChart = (container, points, method) => {
     container.textContent = "Rendered chart";
-    tpCharts.push({container, points});
+    tpCharts.push({container, points, method});
   };
-  context.renderSignalTrailingProfitChart = (container, points, displayedCount) => {
+  context.renderSignalTrailingProfitChart = (container, points, displayedCount, method) => {
     container.textContent = "Rendered chart";
-    trailingCharts.push({container, points, displayedCount});
+    trailingCharts.push({container, points, displayedCount, method});
   };
   await flush();
   return {main, document, location, copied, preloads, background, profitCharts, tpCharts, trailingCharts,
@@ -587,6 +587,55 @@ async function preloadMeasurement(doc) {
   await window.wirelogSignalChart.preload([row], new AbortController().signal, (_, data) => { measurement = data; });
   return measurement;
 }
+
+test("the profit selector switches TP and trailing stops together using only priced exits", async () => {
+  // The fourth trade hits 20% and then drops to -10% before its data ends at two seconds.
+  const measurements = await Promise.all([[100, 60, -20], [100, 5, -10], [100, 0, 0], [100, 20, -30]]
+    .map((p, i) => preloadMeasurement({mk: {q: 1, tr: {t: [600000, 1e6, i === 3 ? 1e6 : 59e6], p}}})));
+  const rows = measurements.map((_, i) => ({...row, id: i + 1}));
+  const storage = new Map();
+  const mount = (_, data, signal, foreground, report) => report(measurements[data.id - 1]);
+  const panel = await openPanel(false, storage, async () => ({rows}), mount);
+  const field = id => panel.document.getElementById(id);
+  const tp = target => panel.tpCharts.at(-1).points[target];
+  const stop = percent => panel.trailingCharts.at(-1).points[percent];
+  const duration = minutes => panel.input(Object.assign(field("signal-duration"), {
+    valueAsNumber: minutes, validity: {valid: true},
+  }));
+  assert.match(panel.main.innerHTML, /id="signal-profit-method">\s*<option value="average">Average<\/option><option value="median">Median</);
+  assert.equal(field("signal-profit-method").value, "average");
+  field("signal-count").value = "4";
+  duration(1);
+  await panel.submit();
+  const timed = panel.profitCharts.at(-1);
+  assert.ok(Math.abs(tp(20).profit - 0.0875) < 1e-12);
+  assert.ok(Math.abs(stop(10).profit - 0.0625) < 1e-12);
+
+  panel.change("signal-profit-method", "median");
+  assert.equal(panel.tpCharts.at(-1).method, "median");
+  assert.equal(panel.trailingCharts.at(-1).method, "median");
+  assert.match(field("signal-tp-heading").textContent, /Median profit/);
+  assert.match(field("signal-trailing-summary").textContent, /median return/);
+  assert.deepEqual({...tp(20)}, {profit: 0.10, tradeCount: 4});
+  assert.deepEqual({...tp(30)}, {profit: 0, tradeCount: 3});
+  assert.deepEqual({...stop(10)}, {profit: -0.025, tradeCount: 4});
+  panel.change("signal-trailing-interval", "60");
+  assert.deepEqual({...stop(10)}, {profit: 0, tradeCount: 3});
+  const restored = await openPanel(false, storage, assert.fail, mount);
+  assert.equal(restored.document.getElementById("signal-profit-method").value, "median");
+  assert.equal(restored.tpCharts.at(-1).points[20].profit, 0.10);
+
+  panel.change("signal-trailing-interval", "1");
+  panel.change("signal-profit-method", "average");
+  assert.ok(Math.abs(tp(20).profit - 0.0875) < 1e-12);
+  assert.ok(Math.abs(stop(10).profit - 0.0625) < 1e-12);
+  assert.equal(panel.profitCharts.at(-1), timed);
+  assert.equal(panel.preloads.length, 1);
+  duration(2);
+  panel.change("signal-profit-method", "median");
+  assert.deepEqual({...tp(61)}, {profit: null, tradeCount: 0});
+  assert.deepEqual({...stop(50)}, {profit: null, tradeCount: 0});
+});
 
 test("trailing stops average first sampled stop and timed exits for each displayed trade", async () => {
   const rows = [

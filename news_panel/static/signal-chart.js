@@ -38,25 +38,23 @@ function renderSignalProfitChart(container, points, delayMs) {
   }
   renderProfitPlot(container, points, {
     axisTitle: showHours ? "Time after entry (hr:min:sec)" : "Time after entry (min:sec)",
-    sliderLabel: "Exit time after entry in seconds", formatTick: duration,
+    sliderLabel: "Exit time after entry in seconds", initialIndex: 0, formatTick: duration,
     describe: (second, value, count) => `Profit ${value} · Trades ${count}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since detection`,
   });
 }
 
-function renderSignalTakeProfitChart(container, points) {
+function renderSignalTakeProfitChart(container, points, method) {
   renderProfitPlot(container, points, {
-    axisTitle: "Take-profit target (%)", sliderLabel: "Take-profit target in percent", formatTick: target => `${target}%`,
-    describe: (target, value, count) => `TP ${target}% · Average profit ${value} · Coins ${count}`,
+    method, axisTitle: "Take-profit target (%)", sliderLabel: "Take-profit target in percent", formatTick: target => `${target}%`,
+    describe: (target, value, count, label) => `TP ${target}% · ${label} ${value} · Coins ${count}`,
   });
 }
 
-function renderSignalTrailingProfitChart(container, points, displayedCount) {
-  // Keep the inspected stop selected while switching candle intervals.
-  const selectedStop = container.querySelector(".profit-plot-area")?.getAttribute("aria-valuenow");
+function renderSignalTrailingProfitChart(container, points, displayedCount, method) {
   renderProfitPlot(container, points, {
-    axisTitle: "Trailing stop (%)", sliderLabel: "Trailing stop in percent",
-    initialIndex: Number(selectedStop ?? 0), tickIntervals: 5, formatTick: stop => `${stop}%`,
-    describe: (stop, value, count) => `Trailing stop ${stop}% · Average profit ${value} · Priced trades ${count}/${displayedCount}`,
+    method, axisTitle: "Trailing stop (%)", sliderLabel: "Trailing stop in percent",
+    tickIntervals: 5, formatTick: stop => `${stop}%`,
+    describe: (stop, value, count, label) => `Trailing stop ${stop}% · ${label} ${value} · Priced trades ${count}/${displayedCount}`,
   });
 }
 
@@ -81,7 +79,10 @@ function profitPlotPath(profits, y, bucketSize) {
   return line.join("");
 }
 
-function renderProfitPlot(container, points, {axisTitle, sliderLabel, initialIndex = 0, tickIntervals = 4, formatTick, describe}) {
+function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, initialIndex, tickIntervals = 4, formatTick, describe}) {
+  const profitLabel = method === "median" ? "Median profit" : "Average profit";
+  // Keep the inspected target or stop when switching profit methods or candle intervals.
+  initialIndex ??= Number(container.querySelector(".profit-plot-area")?.getAttribute("aria-valuenow") ?? 0);
   const lastIndex = points.length - 1;
   const profits = points.map(point => point.tradeCount ? point.profit : null);
   let low = 0, high = 0;
@@ -107,7 +108,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, initialInd
   const xLabels = Array.from({length: tickIntervals + 1}, (_, i) =>
     `<span style="left:${100 * i / tickIntervals}%">${formatTick(lastIndex * i / tickIntervals)}</span>`).join("");
   container.innerHTML = `<div class="profit-plot">
-    <div class="profit-y-title">Average profit (%)</div>
+    <div class="profit-y-title">${profitLabel} (%)</div>
     <div class="profit-y-axis" aria-hidden="true">${labels}</div>
     <div class="profit-plot-scroll"><div class="profit-series" style="--profit-min-width:${minWidth}px">
       <div class="profit-plot-area" tabindex="0" role="slider" aria-label="${sliderLabel}"
@@ -134,7 +135,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, initialInd
     marker.hidden = !Number.isFinite(profit);
     if (!marker.hidden) marker.style.top = `${y(profit)}%`;
     const value = marker.hidden ? "unavailable" : profitPercent.format(profit);
-    const text = describe(index, value, points[index].tradeCount);
+    const text = describe(index, value, points[index].tradeCount, profitLabel);
     readout.textContent = text;
     plot.setAttribute("aria-valuenow", index);
     plot.setAttribute("aria-valuetext", text);

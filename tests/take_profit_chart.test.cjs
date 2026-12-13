@@ -6,12 +6,13 @@ const vm = require("node:vm");
 
 function plotFixture() {
   const script = readFileSync(join(__dirname, "../news_panel/static/signal-chart.js"), "utf8");
-  const charts = vm.runInNewContext(script + "\n({renderSignalTakeProfitChart, renderSignalProfitChart})", {
+  const charts = vm.runInNewContext(script + "\n({renderSignalTakeProfitChart, renderSignalTrailingProfitChart, renderSignalProfitChart})", {
     URL, window: {}, document: {currentScript: {src: "http://localhost/static/signal-chart.js"}},
   });
   const bounds = () => ({left: 0.5, right: 301.5});
   const attributes = new Map();
-  const plot = {getBoundingClientRect: bounds, setAttribute: (name, value) => attributes.set(name, value)};
+  const plot = {getBoundingClientRect: bounds, getAttribute: name => attributes.get(name),
+    setAttribute: (name, value) => attributes.set(name, value)};
   const marker = {style: {}};
   const cursor = {style: {}, firstElementChild: marker, getBoundingClientRect: bounds};
   const readout = {};
@@ -40,6 +41,28 @@ test("hover and keyboard expose every TP target, its average profit and particip
     plot.onkeydown({key, preventDefault() {}});
     assert.equal(attributes.get("aria-valuenow"), index);
     assert.equal(cursor.style.left, (100 * index / 300) + "%");
+  }
+});
+
+test("changing profit method updates the axis and accessible readout at the same target or stop", () => {
+  for (const trailing of [false, true]) {
+    const {renderSignalTakeProfitChart, renderSignalTrailingProfitChart, container, plot, readout, attributes} = plotFixture();
+    const points = Array.from({length: trailing ? 51 : 301}, () => ({profit: 0.02, tradeCount: 3}));
+    function render(method) {
+      if (trailing) renderSignalTrailingProfitChart(container, points, 4, method);
+      else renderSignalTakeProfitChart(container, points, method);
+    }
+    render();
+    plot.onkeydown({key: "ArrowRight", preventDefault() {}});
+    for (const [method, label, profit, value] of [["median", "Median", -0.01, "-1.00%"], ["average", "Average", 0.02, "+2.00%"]]) {
+      points[1].profit = profit;
+      render(method);
+      const text = trailing ? `Trailing stop 1% · ${label} profit ${value} · Priced trades 3/4` : `TP 1% · ${label} profit ${value} · Coins 3`;
+      assert.ok(container.innerHTML.includes(`<div class="profit-y-title">${label} profit (%)</div>`));
+      assert.equal(readout.textContent, text);
+      assert.equal(attributes.get("aria-valuetext"), text);
+      assert.equal(attributes.get("aria-valuenow"), 1);
+    }
   }
 });
 
