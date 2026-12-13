@@ -359,6 +359,52 @@ test("chart metrics show native labels, values, direction and supporting text on
   checkMedians(loaded);
 });
 
+test("only the Upbit RITUAL listing is excluded from summaries and profit charts", async () => {
+  const ritual = {...row, id: 44, ticker: "RITUAL", ticker_count: 1, text: "$RITUAL listed on Upbit spot"};
+  const rows = [ritual, {...ritual, id: 43, exchange: "Bithumb", text: "$RITUAL listed on Bithumb spot"}, row,
+    {...ritual, id: 41, action: "Delisting", text: "$RITUAL delisted from Upbit spot"}];
+  const reports = new Map();
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
+    reports.set(data.id, report);
+  });
+  const field = id => panel.document.getElementById(id);
+  panel.change("signal-action", "");
+  field("signal-count").value = String(rows.length);
+  await panel.submit();
+  panel.change("signal-action", "Listing");
+  for (const id of [43, 42]) {
+    reports.get(id)({peakTimes: {"10s": 2000}, profitAt: () => 0.1,
+      takeProfitWindow: () => ({peakProfit: 0.1, timeoutProfit: 0.1})});
+  }
+  assert.equal(field("signal-peak-profit").textContent, "+10.00% (2/2)", "no wait for Upbit RITUAL");
+  reports.get(44)({metrics: [{label: "Price at detection", value: "$0.123"}], peakTimes: {"10s": 9000, "1h": 60000},
+    profitAt: assert.fail, takeProfitWindow: assert.fail});
+  assert.match(field("signals-results").innerHTML, /\$RITUAL listed on Upbit spot/);
+  assert.match(field("signal-chart-0").previousElementSibling.querySelectorAll(".signal-metric")[0].innerHTML, /\$0\.123/);
+  assert.equal(field("signal-peak-count").textContent, "2 peak times");
+  assert.equal(field("signal-peak-10s-count").textContent, "2 peak times");
+  assert.equal(field("signal-peak-1h-median").textContent, "—");
+  assert.equal(field("signal-peak-profit").textContent, "+10.00% (2/2)");
+  assert.match(field("signal-profit-summary").textContent, /2 of 2 signals/);
+  assert.equal(panel.profitCharts.at(-1).points[1].tradeCount, 2);
+  assert.equal(panel.tpCharts.at(-1).points[10].tradeCount, 2);
+
+  panel.change("signal-exchange", "Bithumb");
+  assert.equal(field("signal-peak-profit").textContent, "+10.00% (1/1)");
+  panel.change("signal-exchange", "Upbit");
+  panel.change("signal-ticker-count", "single");
+  assert.match(field("signals-results").innerHTML, /\$RITUAL listed on Upbit spot/);
+  assert.equal(field("signal-peak-count").textContent, "0 peak times");
+  assert.equal(field("signal-peak-profit").textContent, "—");
+  assert.match(field("signal-profit-summary").textContent, /no displayed signal is eligible/i);
+  assert.equal(field("signal-profit-plot").textContent, "");
+  assert.equal(field("signal-tp-plot").textContent, "");
+
+  panel.change("signal-action", "Delisting");
+  reports.get(41)({peakTimes: {"10s": 3000}, profitAt: () => 0.05});
+  assert.equal(field("signal-peak-profit").textContent, "+5.00% (1/1)");
+});
+
 test("profit averages all priced signals at each median peak time", async () => {
   const rows = Array.from({length: 21}, (_, i) => ({...row, id: i + 1, exchange: i < 2 ? "Binance" : "Upbit"}));
   const reports = new Map(), last = deferred(), storage = new Map();
@@ -464,7 +510,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
   for (let id = 2; id <= 20; id++) reports.get(id)(null);
   assert.equal(panel.profitCharts.at(-1), delayed, "no displayed trade can enter at this delay");
   assert.equal(field("signal-profit-plot").textContent, "");
-  assert.match(field("signal-profit-summary").textContent, /no displayed signal/i);
+  assert.match(field("signal-profit-summary").textContent, /no eligible signal/i);
   editDelay(600);
   const filtered = panel.profitCharts.at(-1);
   assert.deepEqual(samples(filtered.points.slice(0, 3)), [[0, 1], [-0.005, 1], [-0.01, 1]]);

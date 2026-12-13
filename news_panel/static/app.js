@@ -392,7 +392,9 @@ function updateSignalProfitCharts(measurements, delayMs) {
     if (outcome) trades.push({chart, ...outcome});
   }
   if (!trades.length) {
-    summary.textContent = tpSummary.textContent = "No displayed signal has both an entry price and a later price within 20 minutes.";
+    summary.textContent = tpSummary.textContent = measurements.length
+      ? "No eligible signal has both an entry price and a later price within 20 minutes."
+      : "No displayed signal is eligible for calculations.";
     return;
   }
 
@@ -416,7 +418,9 @@ function updateSignalProfitCharts(measurements, delayMs) {
 
 function updateSignalSummaries() {
   const groups = new Map(Object.values(peakColumns).map(period => [period, []]));
-  const measurements = signals.visibleRows.map(row => signalCharts.measurementsById.get(signalPost(row)));
+  const measurements = signals.visibleRows
+    .filter(row => !(row.exchange === "Upbit" && row.action === "Listing" && row.ticker?.toUpperCase() === "RITUAL"))
+    .map(row => signalCharts.measurementsById.get(signalPost(row)));
   const allTimes = [];
   for (const measurement of measurements) {
     if (!measurement) continue;
@@ -482,12 +486,12 @@ function signalTable(rows) {
   function summary(prefix, label, title) {
     return `<p title="${title}">${label}<br>
       <strong id="${prefix}-median">—</strong> · <span id="${prefix}-count">0 peak times</span><br>
-      <span title="Average return from the delayed entry to this peak time, long for listings and short for delistings. The count shows priced signals out of displayed signals.">Average profit <strong id="${prefix}-profit">—</strong></span></p>`;
+      <span title="Average return from the delayed entry to this peak time, long for listings and short for delistings. The count shows priced signals out of eligible signals.">Average profit <strong id="${prefix}-profit">—</strong></span></p>`;
   }
   return `<div class="caption signal-peak-summaries">
     ${summary("signal-peak", "Total best peak time", "Median across all four Peak columns, counting each distinct peak time once per signal")}
     ${Object.entries(peakColumns).map(([header, period]) => summary(`signal-peak-${period}`,
-      `Total best peak time (${header.replace("Peak ", "")})`, `Median elapsed time in the ${header} column of the displayed rows`)).join("")}
+      `Total best peak time (${header.replace("Peak ", "")})`, `Median elapsed time in the ${header} column for eligible signals`)).join("")}
     </div>
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
