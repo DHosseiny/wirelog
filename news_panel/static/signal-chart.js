@@ -51,9 +51,11 @@ function renderSignalTakeProfitChart(container, points) {
 }
 
 function renderSignalTrailingProfitChart(container, points, displayedCount) {
+  // Keep the inspected stop selected while switching candle intervals.
+  const selectedStop = container.querySelector(".profit-plot-area")?.getAttribute("aria-valuenow");
   renderProfitPlot(container, points, {
     axisTitle: "Trailing stop (%)", sliderLabel: "Trailing stop in percent",
-    tickIntervals: 5, formatTick: stop => `${stop}%`,
+    initialIndex: Number(selectedStop ?? 0), tickIntervals: 5, formatTick: stop => `${stop}%`,
     describe: (stop, value, count) => `Trailing stop ${stop}% · Average profit ${value} · Priced trades ${count}/${displayedCount}`,
   });
 }
@@ -79,7 +81,7 @@ function profitPlotPath(profits, y, bucketSize) {
   return line.join("");
 }
 
-function renderProfitPlot(container, points, {axisTitle, sliderLabel, tickIntervals = 4, formatTick, describe}) {
+function renderProfitPlot(container, points, {axisTitle, sliderLabel, initialIndex = 0, tickIntervals = 4, formatTick, describe}) {
   const lastIndex = points.length - 1;
   const profits = points.map(point => point.tradeCount ? point.profit : null);
   let low = 0, high = 0;
@@ -157,7 +159,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, tickInterv
     if (x < left + 5) scroller.scrollLeft += x - left - 5;
     if (x > right - 5) scroller.scrollLeft += x - right + 5;
   };
-  select(0);
+  select(initialIndex);
 }
 
 (() => {

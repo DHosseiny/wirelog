@@ -628,6 +628,7 @@ test("trailing stops average first sampled stop and timed exits for each display
   reports.get(4)(measurements[3]);
   const table = field("signals-results").innerHTML;
   assert.ok(table.indexOf('id="signal-trailing-plot"') > table.indexOf("</table>"));
+  assert.match(table, /id="signal-trailing-heading"[^]*?id="signal-trailing-interval"[^]*?value="1" selected>1 second<[^]*?value="60">1 minute</);
   assert.equal(latest().points.length, 51);
   assert.equal(latest().displayedCount, 4);
   check(0, (0.10 + 0.11 + 0) / 3, 3);
@@ -639,6 +640,16 @@ test("trailing stops average first sampled stop and timed exits for each display
   check(50, 0.40, 2);
 
   const batches = panel.preloads.length;
+  const timed = panel.profitCharts.at(-1), tp = panel.tpCharts.at(-1);
+  panel.change("signal-trailing-interval", "60");
+  assert.match(field("signal-trailing-summary").textContent, /1-minute/);
+  // Both intraminute reversals recover. The third trade ends before the first minute close.
+  check(0, 0.40, 2);
+  check(10, 0.40, 2);
+  assert.equal(panel.profitCharts.at(-1), timed);
+  assert.equal(panel.tpCharts.at(-1), tp);
+  panel.change("signal-trailing-interval", "1");
+  check(10, (0.10 + 0.11 - 0.20) / 3, 3);
   edit("signal-duration", 1);
   check(50, 0.15, 2);
   edit("signal-delay", delayMs + 1000);
@@ -649,6 +660,35 @@ test("trailing stops average first sampled stop and timed exits for each display
   assert.equal(latest().displayedCount, 1);
   check(50, -0.0625, 1);
   assert.equal(requests, 1);
+});
+
+test("minute trailing stops use only delayed minute closes for both the peak and the exit", async () => {
+  // At +600 ms enter at 100. The first minute closes at 130, the second at 105,
+  // and the third at 150. The move to 160 between minute closes must not raise the stop.
+  const measurement = await preloadMeasurement({mk: {q: 1, tr: {
+    t: [600000, 1e6, 59e6, 60e6, 60e6], p: [100, 60, -30, -25, 45],
+  }}});
+  const storage = new Map();
+  const panel = await openPanel(false, storage, async () => ({rows: [row]}),
+    (_, data, signal, foreground, report) => report(measurement));
+  const field = id => panel.document.getElementById(id);
+  const duration = minutes => panel.input(Object.assign(field("signal-duration"), {
+    valueAsNumber: minutes, validity: {valid: true},
+  }));
+  const profit = stop => panel.trailingCharts.at(-1).points[stop].profit;
+  field("signal-count").value = "1";
+  duration(3);
+  await panel.submit();
+  assert.equal(profit(23), 0.05);
+  panel.change("signal-trailing-interval", "60");
+  assert.equal(profit(19), 0.05);
+  assert.equal(profit(23), 0.50);
+  duration(1);
+  assert.equal(profit(23), 0.30);
+  panel.change("signal-exchange", "Upbit");
+  const restored = await openPanel(false, storage, assert.fail, (_, data, signal, foreground, report) => report(measurement));
+  assert.match(restored.document.getElementById("signals-results").innerHTML, /value="60" selected>1 minute</);
+  assert.equal(restored.trailingCharts.at(-1).points[23].profit, 0.30);
 });
 
 test("trade duration controls TP hits and chart deadlines from delayed entry", async () => {
