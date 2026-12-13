@@ -428,11 +428,11 @@ test("profit averages all priced signals at each median peak time", async () => 
     panel.input(Object.assign(field("signal-delay"), {valueAsNumber: value, validity: {valid}, reportValidity: () => valid}));
   }
   assert.match(panel.main.innerHTML, /for="signal-delay">Trade delay \(ms\)<\/label>/);
-  assert.match(panel.main.innerHTML, /id="signal-delay"[^>]+min="0"[^>]+value="600"/);
+  assert.match(panel.main.innerHTML, /id="signal-delay"[^>]+min="0"[^>]+value="500"/);
   const peaks = times => Object.fromEntries(times.map((time, i) => [peakPeriods[i], time]));
   field("signal-count").value = "21";
   await panel.submit();
-  const firstReturns = new Map([[600, 0.80], [0, -0.20]]);
+  const firstReturns = new Map([[500, 0.80], [0, -0.20]]);
   reports.get(1)({peakTimes: peaks([1000, 16000, 60000, 100000]), profitAt: (exitMs, delayMs) => firstReturns.get(delayMs)});
   reports.get(2)({peakTimes: peaks([4000, 18000.25, 90000, 180000]), profitAt: () => -0.02});
   // This coin has prices but no peak times of its own.
@@ -461,7 +461,7 @@ test("profit averages all priced signals at each median peak time", async () => 
   panel.change("signal-delay", "0");
   const restored = await openPanel(false, storage);
   assert.match(restored.main.innerHTML, /id="signal-delay"[^>]+value="0"/);
-  editDelay(600);
+  editDelay(500);
   panel.change("signal-exchange", "Binance");
   assert.deepEqual(profits(), Array(5).fill("+39.00% (2/2)"));
   await panel.submit();
@@ -488,9 +488,9 @@ test("the 20-minute chart averages the priced trades at each second after all di
   for (let id = 3; id <= 20; id++) reports.get(id)(null);
   assert.equal(panel.profitCharts.length, 0);
 
-  // The final signal has a priced entry at +600 ms, and coverage ends at +2.6 s.
+  // The final signal has a priced entry at +500 ms, and coverage ends at +2.5 s.
   panel.background[0].report(0, {peakTimes: {}, profitAt: (exit, entry) =>
-    entry < 100 || exit > 2600 ? null : -(exit - entry) / 200000,
+    entry < 100 || exit > 2500 ? null : -(exit - entry) / 200000,
     takeProfitWindow: entry => entry < 100 ? null : {peakProfit: 0, timeoutProfit: null}});
   const chart = panel.profitCharts.at(-1);
   assert.equal(panel.tpCharts.at(-1).points[0].tradeCount, 2);
@@ -499,7 +499,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
   const table = field("signals-results").innerHTML;
   assert.ok(table.indexOf(`id="${chart.container.id}"`) > table.indexOf("</table>"));
   assert.equal(reports.has(21), false, "background data suffices without mounting the last chart");
-  assert.equal(chart.delayMs, 600);
+  assert.equal(chart.delayMs, 500);
   assert.equal(chart.points.length, 1201);
   assert.deepEqual(samples(chart.points.slice(0, 3)), [[0, 2], [0.0025, 2], [0.005, 2]]);
   assert.deepEqual(samples(chart.points.slice(3)), Array.from({length: 1198}, (_, i) => [(i + 3) / 100, 1]),
@@ -519,7 +519,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
   assert.equal(panel.profitCharts.at(-1), delayed, "no displayed trade can enter at this delay");
   assert.equal(field("signal-profit-plot").textContent, "");
   assert.match(field("signal-profit-summary").textContent, /no eligible signal/i);
-  editDelay(600);
+  editDelay(500);
   const filtered = panel.profitCharts.at(-1);
   assert.deepEqual(samples(filtered.points.slice(0, 3)), [[0, 1], [-0.005, 1], [-0.01, 1]]);
   assert.ok(filtered.points.slice(3).every(point => point.profit === null && point.tradeCount === 0),
@@ -536,7 +536,7 @@ test("the TP chart averages filled targets and timed exits across participating 
   function report(id, peakProfit, timeoutProfit) {
     reports.get(id)({peakTimes: {}, profitAt: () => 0, takeProfitWindow(entryMs, exitMs) {
       assert.equal(exitMs, entryMs + 1200000);
-      return {peakProfit: entryMs === 600 ? peakProfit : 0, timeoutProfit};
+      return {peakProfit: entryMs === 500 ? peakProfit : 0, timeoutProfit};
     }});
   }
   function check(percent, expectedProfit, count) {
@@ -591,7 +591,7 @@ async function preloadMeasurement(doc) {
 test("the profit selector switches TP and trailing stops together using only priced exits", async () => {
   // The fourth trade hits 20% and then drops to -10% before its data ends at two seconds.
   const measurements = await Promise.all([[100, 60, -20], [100, 5, -10], [100, 0, 0], [100, 20, -30]]
-    .map((p, i) => preloadMeasurement({mk: {q: 1, tr: {t: [600000, 1e6, i === 3 ? 1e6 : 59e6], p}}})));
+    .map((p, i) => preloadMeasurement({mk: {q: 1, tr: {t: [500000, 1e6, i === 3 ? 1e6 : 59e6], p}}})));
   const rows = measurements.map((_, i) => ({...row, id: i + 1}));
   const storage = new Map();
   const mount = (_, data, signal, foreground, report) => report(measurements[data.id - 1]);
@@ -712,10 +712,10 @@ test("trailing stops average first sampled stop and timed exits for each display
 });
 
 test("minute trailing stops use only delayed minute closes for both the peak and the exit", async () => {
-  // At +600 ms enter at 100. The first minute closes at 130, the second at 105,
+  // At +500 ms enter at 100. The first minute closes at 130, the second at 105,
   // and the third at 150. The move to 160 between minute closes must not raise the stop.
   const measurement = await preloadMeasurement({mk: {q: 1, tr: {
-    t: [600000, 1e6, 59e6, 60e6, 60e6], p: [100, 60, -30, -25, 45],
+    t: [500000, 1e6, 59e6, 60e6, 60e6], p: [100, 60, -30, -25, 45],
   }}});
   const storage = new Map();
   const panel = await openPanel(false, storage, async () => ({rows: [row]}),
@@ -748,7 +748,7 @@ test("trailing stop basis switches between a price move and a giveback of peak p
   const paths = [[100, 110, 108, 120, 117, 140], [100, 90, 92, 80, 85, 60], [100, 95, 90, 90, 92, 96]];
   const measurements = await Promise.all(paths.map((prices, i) => preloadMeasurement({
     short: rows[i].action === "Delisting", mk: {q: 1, tr: {
-      t: [600000, 1e6, 1e6, 58e6, 60e6, 60e6],
+      t: [500000, 1e6, 1e6, 58e6, 60e6, 60e6],
       p: prices.map((price, index) => index ? price - prices[index - 1] : price),
     }},
   })));
@@ -793,11 +793,11 @@ test("trailing stop basis switches between a price move and a giveback of peak p
 });
 
 test("trade duration controls TP hits and chart deadlines from delayed entry", async () => {
-  // Enter at 100 after 600 ms. Price reaches 150 at 40 min, drops to 90 at 100 min,
+  // Enter at 100 after 500 ms. Price reaches 150 at 40 min, drops to 90 at 100 min,
   // then jumps to 180 just 1 ms past that deadline. Trade offsets are in microseconds.
   const minute = 60e6;
   const measurement = await preloadMeasurement({mk: {q: 1, tr: {
-    t: [600000, minute, 39 * minute, 60 * minute, 1000, 1340 * minute - 1000],
+    t: [500000, minute, 39 * minute, 60 * minute, 1000, 1340 * minute - 1000],
     p: [100, 5, 45, -60, 90, -70],
   }}});
   const storage = new Map();

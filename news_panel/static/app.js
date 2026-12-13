@@ -203,7 +203,7 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", delayMs: 600, durationMinutes: 20,
+const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", delayMs: 500, durationMinutes: 20,
   trailingSeconds: 1, trailingBasis: "price", profitMethod: "average", result: null, visibleRows: [], pending: null, loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-action": "action", "signal-ticker-count": "tickerCount"};
 const signalChartBatchSize = 20;
