@@ -106,9 +106,9 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     container.textContent = "Rendered chart";
     tpCharts.push({container, points, method});
   };
-  context.renderSignalTrailingProfitChart = (container, points, displayedCount, method) => {
+  context.renderSignalTrailingProfitChart = (container, points, displayedCount, method, basis) => {
     container.textContent = "Rendered chart";
-    trailingCharts.push({container, points, displayedCount, method});
+    trailingCharts.push({container, points, displayedCount, method, basis});
   };
   await flush();
   return {main, document, location, copied, preloads, background, profitCharts, tpCharts, trailingCharts,
@@ -738,6 +738,58 @@ test("minute trailing stops use only delayed minute closes for both the peak and
   const restored = await openPanel(false, storage, assert.fail, (_, data, signal, foreground, report) => report(measurement));
   assert.match(restored.document.getElementById("signals-results").innerHTML, /value="60" selected>1 minute</);
   assert.equal(restored.trailingCharts.at(-1).points[23].profit, 0.30);
+});
+
+test("trailing stop basis switches between a price move and a giveback of peak profit", async () => {
+  const rows = [
+    {...row, id: 1}, {...row, id: 2, action: "Delisting"}, {...row, id: 3},
+  ];
+  // Sample offsets from the delayed entry are 0, 1, 2, 60, 120 and 180 seconds.
+  const paths = [[100, 110, 108, 120, 117, 140], [100, 90, 92, 80, 85, 60], [100, 95, 90, 90, 92, 96]];
+  const measurements = await Promise.all(paths.map((prices, i) => preloadMeasurement({
+    short: rows[i].action === "Delisting", mk: {q: 1, tr: {
+      t: [600000, 1e6, 1e6, 58e6, 60e6, 60e6],
+      p: prices.map((price, index) => index ? price - prices[index - 1] : price),
+    }},
+  })));
+  const storage = new Map();
+  let requests = 0;
+  const mount = (_, data, signal, foreground, report) => report(measurements[data.id - 1]);
+  const panel = await openPanel(false, storage, async () => { requests++; return {rows}; }, mount);
+  const field = id => panel.document.getElementById(id);
+  const point = stop => panel.trailingCharts.at(-1).points[stop];
+  const average = (a, b) => (a + b - 0.04) / 3; // The third coin has no gain and times out at 96.
+  panel.change("signal-action", "");
+  field("signal-count").value = String(rows.length);
+  panel.input(Object.assign(field("signal-duration"), {valueAsNumber: 3, validity: {valid: true}}));
+  await panel.submit();
+  assert.match(field("signals-results").innerHTML, /id="signal-trailing-basis"[^]*?value="price" selected/);
+  assert.equal(point(20).profit, average(0.40, 0.40));
+  const timed = panel.profitCharts.at(-1), tp = panel.tpCharts.at(-1), batches = panel.preloads.length;
+
+  panel.change("signal-trailing-basis", "profit");
+  assert.equal(point(20).tradeCount, 3);
+  assert.equal(point(20).profit, average(0.08, 0.08)); // Both sides give back exactly 20% of a 10% profit.
+  assert.equal(point(21).profit, average(0.40, 0.15)); // The first giveback is too small to hit 21%.
+  panel.change("signal-trailing-interval", "60");
+  assert.equal(point(20).profit, average(0.40, 0.15));
+  panel.change("signal-trailing-basis", "price");
+  assert.equal(point(20).profit, average(0.40, 0.40));
+  panel.change("signal-trailing-basis", "profit");
+  assert.equal(panel.profitCharts.at(-1), timed);
+  assert.equal(panel.tpCharts.at(-1), tp);
+  panel.change("signal-profit-method", "median");
+  assert.equal(panel.trailingCharts.at(-1).method, "median");
+  assert.equal(panel.trailingCharts.at(-1).basis, "profit");
+  assert.equal(point(20).profit, 0.15); // Middle of -4%, +15%, +40% at minute closes.
+  panel.change("signal-profit-method", "average");
+  assert.equal(point(20).profit, average(0.40, 0.15));
+  assert.equal(panel.preloads.length, batches);
+  assert.equal(requests, 1);
+
+  const restored = await openPanel(false, storage, assert.fail, mount);
+  assert.match(restored.document.getElementById("signals-results").innerHTML, /id="signal-trailing-basis"[^]*?value="profit" selected/);
+  assert.equal(restored.trailingCharts.at(-1).points[20].profit, average(0.40, 0.15));
 });
 
 test("trade duration controls TP hits and chart deadlines from delayed entry", async () => {

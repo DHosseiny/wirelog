@@ -204,7 +204,7 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
 const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", delayMs: 600, durationMinutes: 20,
-  trailingSeconds: 1, profitMethod: "average", result: null, visibleRows: [], pending: null, loading: false, error: ""};
+  trailingSeconds: 1, trailingBasis: "price", profitMethod: "average", result: null, visibleRows: [], pending: null, loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-action": "action", "signal-ticker-count": "tickerCount"};
 const signalChartBatchSize = 20;
 const maxDurationMinutes = 24 * 60;
@@ -261,7 +261,7 @@ function cacheSignals(freshLookup = false) {
   const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
     exchange: signals.exchange, action: signals.action, tickerCount: signals.tickerCount,
     delayMs: signals.delayMs, durationMinutes: signals.durationMinutes, trailingSeconds: signals.trailingSeconds,
-    profitMethod: signals.profitMethod});
+    trailingBasis: signals.trailingBasis, profitMethod: signals.profitMethod});
   try { sessionStorage.setItem(signalCacheKey, snapshot); } catch { /* Storage is optional. */ }
   if (freshLookup) {
     try { localStorage.setItem(signalCacheKey, snapshot); } catch { /* Keep the tab's copy. */ }
@@ -291,6 +291,7 @@ function restoreLocalSignals() {
   if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
   if (validSignalDuration(saved.durationMinutes)) signals.durationMinutes = saved.durationMinutes;
   signals.trailingSeconds = saved.trailingSeconds === 60 ? 60 : 1;
+  signals.trailingBasis = saved.trailingBasis === "profit" ? "profit" : "price";
   signals.profitMethod = saved.profitMethod === "median" ? "median" : "average";
   signals.error = "";
   signalCharts.measurementsById.clear();
@@ -390,30 +391,34 @@ function signalTakeProfitPoints(trades) {
   });
 }
 
+function closeTrailingStops(stops, nextStop, drawdownPercent, profit) {
+  // Smaller stops fire first. Allow for rounding at exact percentage boundaries.
+  const last = Math.min(stops.length - 1, Math.floor(drawdownPercent + 1e-10));
+  for (; nextStop <= last; nextStop++) stops[nextStop].push(profit);
+  return nextStop;
+}
+
 function recordTrailingExits(stops, trade, profit, atDeadline) {
-  if (trade.nextStop === stops.length) return;
-  let closeThrough = stops.length - 1;
-  if (!atDeadline) {
-    if (profit > trade.bestProfit) {
-      trade.bestProfit = profit;
-      return;
-    }
-    // Both profits are relative to entry. The stop distance is relative to
-    // the highest sampled price for a long or the lowest for a short.
-    const bestPriceRatio = 1 + (trade.short ? -trade.bestProfit : trade.bestProfit);
-    const drawdownPct = 100 * (trade.bestProfit - profit) / bestPriceRatio;
-    closeThrough = Math.min(closeThrough, Math.floor(drawdownPct + 1e-10));
+  if (trade.nextPriceStop === stops.price.length && trade.nextProfitStop === stops.profit.length) return;
+  if (!atDeadline && profit > trade.bestProfit) {
+    trade.bestProfit = profit;
+    return;
   }
-  // Smaller stops fire first. At the deadline, close every remaining stop.
-  for (; trade.nextStop <= closeThrough; trade.nextStop++) {
-    stops[trade.nextStop].push(profit);
+  // The same move can be measured against the best price or the gain since entry.
+  const giveback = 100 * (trade.bestProfit - profit);
+  const bestPriceRatio = 1 + (trade.short ? -trade.bestProfit : trade.bestProfit);
+  const priceDrawdown = atDeadline ? Infinity : giveback / bestPriceRatio;
+  trade.nextPriceStop = closeTrailingStops(stops.price, trade.nextPriceStop, priceDrawdown, profit);
+  if (atDeadline || trade.bestProfit > 0) {
+    const profitDrawdown = atDeadline ? Infinity : giveback / trade.bestProfit;
+    trade.nextProfitStop = closeTrailingStops(stops.profit, trade.nextProfitStop, profitDrawdown, profit);
   }
 }
 
 function showTrailingChart() {
   if (!signalCharts.exits) return;
   const {byInterval, duration, displayedCount} = signalCharts.exits;
-  const stops = byInterval[signals.trailingSeconds];
+  const stops = byInterval[signals.trailingSeconds][signals.trailingBasis];
   const plot = byId("signal-trailing-plot");
   const summary = byId("signal-trailing-summary");
   if (!stops.some(returns => returns.length)) {
@@ -422,9 +427,12 @@ function showTrailingChart() {
     return;
   }
   const interval = signals.trailingSeconds === 60 ? "1-minute" : "1-second";
-  summary.textContent = `Stops update at each ${interval} close after entry. Open trades close after ${duration}. ` +
+  const rule = signals.trailingBasis === "profit"
+    ? "Once a trade shows a profit, the stop allows it to give back the selected percentage of its peak profit."
+    : "The stop trails the best price since entry by the selected percentage.";
+  summary.textContent = `${rule} Stops update at each ${interval} close after entry. Open trades close after ${duration}. ` +
     `Each point shows the ${signals.profitMethod} return before fees for trades with a priced exit.`;
-  renderSignalTrailingProfitChart(plot, stops.map(signalProfitPoint), displayedCount, signals.profitMethod);
+  renderSignalTrailingProfitChart(plot, stops.map(signalProfitPoint), displayedCount, signals.profitMethod, signals.trailingBasis);
 }
 
 function showTargetAndStopCharts() {
@@ -463,7 +471,7 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
   for (const chart of measurements) {
     const outcome = chart?.takeProfitWindow?.(delayMs, deadlineMs);
     if (!outcome) continue;
-    const trail = () => ({short: chart.short, bestProfit: 0, nextStop: 0});
+    const trail = () => ({short: chart.short, bestProfit: 0, nextPriceStop: 0, nextProfitStop: 0});
     trades.push({chart, ...outcome, perSecond: trail(), perMinute: trail()});
   }
   if (!trades.length) {
@@ -475,7 +483,8 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
 
   // Share each price lookup, but track the best close and first hit independently.
   const stopReturns = () => Array.from({length: 51}, () => []);
-  const byInterval = {1: stopReturns(), 60: stopReturns()};
+  const byBasis = () => ({price: stopReturns(), profit: stopReturns()});
+  const byInterval = {1: byBasis(), 60: byBasis()};
   const points = Array.from({length: holdingSeconds + 1}, (_, second) => {
     const exitMs = delayMs + second * 1000;
     const atDeadline = second === holdingSeconds;
@@ -581,12 +590,19 @@ function signalTable(rows) {
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>
     <section class="panel signal-profit-chart" aria-labelledby="signal-trailing-heading">
     <div class="panel-head"><h2 id="signal-trailing-heading">Profit by trailing stop</h2>
-    <label class="trailing-interval" for="signal-trailing-interval">Candle close
+    <div class="trailing-controls">
+    <label for="signal-trailing-basis">Stop basis
+      <select id="signal-trailing-basis">
+        <option value="price"${signals.trailingBasis === "price" ? " selected" : ""}>Best price</option>
+        <option value="profit"${signals.trailingBasis === "profit" ? " selected" : ""}>Peak profit</option>
+      </select>
+    </label>
+    <label for="signal-trailing-interval">Candle close
       <select id="signal-trailing-interval">
         <option value="1"${signals.trailingSeconds === 1 ? " selected" : ""}>1 second</option>
         <option value="60"${signals.trailingSeconds === 60 ? " selected" : ""}>1 minute</option>
       </select>
-    </label></div>
+    </label></div></div>
     <p id="signal-trailing-summary" class="caption"></p><div id="signal-trailing-plot"></div></section>
     <section class="panel signal-profit-chart" aria-labelledby="signal-profit-heading">
     <div class="panel-head"><h2 id="signal-profit-heading">Portfolio profit by exit time</h2></div>
@@ -1221,8 +1237,9 @@ document.addEventListener("change", event => {
     signals.profitMethod = input.value === "median" ? "median" : "average";
     cacheSignals();
     showTargetAndStopCharts();
-  } else if (input.id === "signal-trailing-interval") {
-    signals.trailingSeconds = input.value === "60" ? 60 : 1;
+  } else if (input.id === "signal-trailing-interval" || input.id === "signal-trailing-basis") {
+    if (input.id === "signal-trailing-interval") signals.trailingSeconds = input.value === "60" ? 60 : 1;
+    else signals.trailingBasis = input.value === "profit" ? "profit" : "price";
     cacheSignals();
     showTrailingChart();
   } else if (input.id === "signal-delay" || input.id === "signal-duration") {

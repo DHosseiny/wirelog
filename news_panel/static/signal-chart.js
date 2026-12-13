@@ -50,11 +50,12 @@ function renderSignalTakeProfitChart(container, points, method) {
   });
 }
 
-function renderSignalTrailingProfitChart(container, points, displayedCount, method) {
+function renderSignalTrailingProfitChart(container, points, displayedCount, method = "average", basis = "price") {
+  const basisLabel = basis === "profit" ? "peak profit" : "best price";
   renderProfitPlot(container, points, {
-    method, axisTitle: "Trailing stop (%)", sliderLabel: "Trailing stop in percent",
+    method, axisTitle: `Trailing stop (% of ${basisLabel})`, sliderLabel: `Trailing stop as a percentage of ${basisLabel}`,
     tickIntervals: 5, formatTick: stop => `${stop}%`,
-    describe: (stop, value, count, label) => `Trailing stop ${stop}% · ${label} ${value} · Priced trades ${count}/${displayedCount}`,
+    describe: (stop, value, count, label) => `Trailing stop ${stop}% of ${basisLabel} · ${label} ${value} · Priced trades ${count}/${displayedCount}`,
   });
 }
 

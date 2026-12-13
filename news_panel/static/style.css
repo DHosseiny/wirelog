@@ -180,7 +180,7 @@ html:has(#messages-dialog[open]) { overflow: hidden; }
 #messages-dialog .results-scroll { flex: 1; min-height: 0; max-height: none; }
 .signal-controls, .signals-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 .signal-controls .number-box { width: 130px; margin-bottom: 0; }
-.signal-controls select, .trailing-interval select { min-height: 44px; padding: 7px 12px; border: 1px solid #aeb8a9; border-radius: 5px; background: var(--surface); color: var(--ink); font: inherit; }
+.signal-controls select, .trailing-controls select { min-height: 44px; padding: 7px 12px; border: 1px solid #aeb8a9; border-radius: 5px; background: var(--surface); color: var(--ink); font: inherit; }
 #signal-profit-method { width: 100%; }
 #signals-status:not(:empty) { margin: 18px 0 12px; }
 .signal-peak-summaries { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 8px 16px; margin-bottom: 12px; }
@@ -188,8 +188,9 @@ html:has(#messages-dialog[open]) { overflow: hidden; }
 .signal-scroll { container-type: inline-size; }
 .signal-profit-chart { margin-top: 20px; }
 .signal-profit-chart .panel-head { flex-wrap: wrap; }
-.trailing-interval { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted); }
-.trailing-interval select { min-height: 36px; cursor: pointer; }
+.trailing-controls { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.trailing-controls label { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted); }
+.trailing-controls select { min-height: 36px; cursor: pointer; }
 .signal-profit-chart > .caption { margin: 0; padding: 14px 20px; }
 :is(#signal-profit-plot, #signal-tp-plot, #signal-trailing-plot):not(:empty) { padding: 8px 20px 16px; }
 .profit-plot { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 9px; }

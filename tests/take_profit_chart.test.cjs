@@ -44,24 +44,32 @@ test("hover and keyboard expose every TP target, its average profit and particip
   }
 });
 
-test("changing profit method updates the axis and accessible readout at the same target or stop", () => {
+test("profit method and stop basis update axis labels and readouts at the selected target or stop", () => {
   for (const trailing of [false, true]) {
     const {renderSignalTakeProfitChart, renderSignalTrailingProfitChart, container, plot, readout, attributes} = plotFixture();
     const points = Array.from({length: trailing ? 51 : 301}, () => ({profit: 0.02, tradeCount: 3}));
-    function render(method) {
-      if (trailing) renderSignalTrailingProfitChart(container, points, 4, method);
+    function render(method, basis) {
+      if (trailing) renderSignalTrailingProfitChart(container, points, 4, method, basis);
       else renderSignalTakeProfitChart(container, points, method);
     }
     render();
     plot.onkeydown({key: "ArrowRight", preventDefault() {}});
     for (const [method, label, profit, value] of [["median", "Median", -0.01, "-1.00%"], ["average", "Average", 0.02, "+2.00%"]]) {
       points[1].profit = profit;
-      render(method);
-      const text = trailing ? `Trailing stop 1% · ${label} profit ${value} · Priced trades 3/4` : `TP 1% · ${label} profit ${value} · Coins 3`;
-      assert.ok(container.innerHTML.includes(`<div class="profit-y-title">${label} profit (%)</div>`));
-      assert.equal(readout.textContent, text);
-      assert.equal(attributes.get("aria-valuetext"), text);
-      assert.equal(attributes.get("aria-valuenow"), 1);
+      for (const basis of trailing ? ["price", "profit"] : [undefined]) {
+        render(method, basis);
+        const basisLabel = basis === "profit" ? "peak profit" : "best price";
+        const text = trailing ? `Trailing stop 1% of ${basisLabel} · ${label} profit ${value} · Priced trades 3/4` :
+          `TP 1% · ${label} profit ${value} · Coins 3`;
+        if (trailing) {
+          assert.ok(container.innerHTML.includes(`Trailing stop (% of ${basisLabel})`));
+          assert.ok(container.innerHTML.includes(`aria-label="Trailing stop as a percentage of ${basisLabel}"`));
+        }
+        assert.ok(container.innerHTML.includes(`<div class="profit-y-title">${label} profit (%)</div>`));
+        assert.equal(readout.textContent, text);
+        assert.equal(attributes.get("aria-valuetext"), text);
+        assert.equal(attributes.get("aria-valuenow"), 1);
+      }
     }
   }
 });
