@@ -97,13 +97,18 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     return preloadChart(rows, signal);
   }};
   vm.runInContext(script, context);
-  const profitCharts = [];
+  const profitCharts = [], trailingCharts = [];
   context.renderSignalProfitChart = (container, points, delayMs) => {
     container.textContent = "Rendered chart";
     profitCharts.push({container, points, delayMs});
   };
+  context.renderSignalTrailingProfitChart = (container, points, displayedCount) => {
+    container.textContent = "Rendered trailing stop chart";
+    trailingCharts.push({container, points, displayedCount});
+  };
   await flush();
-  return {main, document, location, copied, preloads, background, profitCharts, navigate: () => vm.runInContext("navigate()", context),
+  return {main, document, location, copied, preloads, background, profitCharts, trailingCharts,
+    navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
@@ -456,6 +461,88 @@ test("the 20-minute chart averages the priced trades at each second after all di
   assert.deepEqual(samples(filtered.points.slice(0, 3)), [[0, 1], [-0.005, 1], [-0.01, 1]]);
   assert.ok(filtered.points.slice(3).every(point => point.profit === null && point.tradeCount === 0),
     "a gap has zero priced trades");
+});
+
+test("trailing stops average each trade's first sampled stop or timed exit using the current settings", async () => {
+  const rows = [
+    {...row, id: 1, ticker: "A"}, {...row, id: 2, ticker: "B", exchange: "Binance", action: "Delisting"},
+    {...row, id: 3, ticker: "C", exchange: "Bithumb"},
+  ];
+  const storage = new Map(), reports = new Map();
+  let requests = 0;
+  const panel = await openPanel(false, storage, async () => { requests++; return {rows}; },
+    (_, data, signal, foreground, report) => reports.set(data.id, report));
+  const field = id => panel.document.getElementById(id);
+  const latest = () => panel.trailingCharts.at(-1);
+  function edit(id, value) {
+    const valid = Number.isFinite(value);
+    panel.input(Object.assign(field(id), {valueAsNumber: value, validity: {valid}, reportValidity: () => valid}));
+  }
+  const start = 600.25;
+  function measurement(prices, short = false) {
+    function price(ms) {
+      if (ms < start || ms > start + (prices.length - 1) * 1000) return null;
+      return prices[Math.floor((ms - start) / 1000)];
+    }
+    return {short, peakTimes: {}, profitAt(exit, entry) {
+      const open = price(entry), close = price(exit);
+      return open === null || close === null ? null : (short ? -1 : 1) * (close - open) / open;
+    }};
+  }
+  function checkPoint(stop, expected, count) {
+    const {profit, tradeCount} = latest().points[stop];
+    assert.equal(tradeCount, count, `trade count at ${stop}%`);
+    assert.ok(Math.abs(profit - expected) < 1e-12, `return at ${stop}%: ${profit} versus ${expected}`);
+  }
+
+  assert.match(panel.main.innerHTML, /id="signal-duration"[^>]+value="1200"/);
+  panel.change("signal-action", "");
+  field("signal-count").value = String(rows.length);
+  await panel.submit();
+  edit("signal-duration", 4);
+  edit("signal-delay", start);
+  reports.get(1)(measurement([100, 125, 110, 110, 140]));
+  reports.get(2)(measurement([100, 80, 89, 85, 60], true));
+  assert.equal(panel.trailingCharts.length, 0, "wait for every displayed signal");
+  reports.get(3)(measurement([100, 100, 80])); // Coverage ends two seconds before the deadline.
+
+  assert.equal(latest().points.length, 51);
+  assert.equal(latest().displayedCount, 3);
+  const table = field("signals-results").innerHTML;
+  assert.ok(table.indexOf('id="signal-trailing-plot"') > table.indexOf("</table>"));
+  checkPoint(0, (0.10 + 0.11 + 0) / 3, 3);      // The third signal stops at its first flat sample.
+  checkPoint(10, (0.10 + 0.11 - 0.20) / 3, 3);  // Both full trades gap through their stops.
+  checkPoint(12, (0.10 + 0.40 - 0.20) / 3, 3);  // 110 hits exactly 12% below 125.
+  checkPoint(13, (0.40 + 0.40 - 0.20) / 3, 3);
+  checkPoint(20, (0.40 + 0.40 - 0.20) / 3, 3);
+  checkPoint(21, 0.40, 2);                       // The third signal has neither a stop nor a timed exit.
+  checkPoint(50, 0.40, 2);
+
+  const batches = panel.preloads.length;
+  edit("signal-duration", 1);
+  for (let stop = 0; stop <= 50; stop++) checkPoint(stop, (0.25 + 0.20 + 0) / 3, 3);
+  const timed = panel.profitCharts.at(-1).points;
+  assert.equal(timed.length, 2, "time chart includes entry and the selected deadline");
+  assert.equal(timed[1].tradeCount, 3);
+  assert.equal(timed[1].profit, (0.25 + 0.20 + 0) / 3);
+  edit("signal-delay", start + 1000);
+  checkPoint(0, (-0.12 - 0.1125 - 0.20) / 3, 3);
+  checkPoint(50, (-0.12 - 0.1125 - 0.20) / 3, 3);
+  assert.equal(panel.preloads.length, batches, "input edits reuse cached prices");
+  panel.change("signal-exchange", "Upbit");
+  assert.equal(latest().displayedCount, 1);
+  checkPoint(12, -0.12, 1);
+  assert.equal(requests, 1);
+
+  const renders = panel.trailingCharts.length;
+  edit("signal-duration", NaN);
+  assert.equal(panel.trailingCharts.length, renders);
+  assert.equal(field("signal-trailing-plot").textContent, "");
+  assert.match(field("signal-trailing-summary").textContent, /duration/i);
+  edit("signal-duration", 2);
+  panel.change("signal-duration", "2");
+  const restored = await openPanel(false, storage);
+  assert.match(restored.main.innerHTML, /id="signal-duration"[^>]+value="2"/);
 });
 
 test("exchange changes immediately reuse measured rows while fresh lookups discard stale measurements", async () => {

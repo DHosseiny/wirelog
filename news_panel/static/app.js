@@ -203,7 +203,7 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", delayMs: 600,
+const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", delayMs: 600, durationSeconds: 20 * 60,
   result: null, visibleRows: [], loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-action": "action", "signal-ticker-count": "tickerCount"};
 const signalChartBatchSize = 20;
@@ -213,7 +213,8 @@ const signalCacheVersion = 2;
 function cacheSignals(freshLookup = false) {
   if (hosted || !signals.result) return;
   const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
-    exchange: signals.exchange, action: signals.action, tickerCount: signals.tickerCount, delayMs: signals.delayMs});
+    exchange: signals.exchange, action: signals.action, tickerCount: signals.tickerCount,
+    delayMs: signals.delayMs, durationSeconds: signals.durationSeconds});
   try { sessionStorage.setItem(signalCacheKey, snapshot); } catch { /* Storage is optional. */ }
   if (freshLookup) {
     try { localStorage.setItem(signalCacheKey, snapshot); } catch { /* Keep the tab's copy. */ }
@@ -234,6 +235,7 @@ function restoreLocalSignals() {
   signals.action = saved.action ?? signals.action;
   signals.tickerCount = saved.tickerCount || "";
   if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
+  if (Number.isSafeInteger(saved.durationSeconds) && saved.durationSeconds >= 1) signals.durationSeconds = saved.durationSeconds;
   signals.error = "";
   signalCharts.measurementsById.clear();
 }
@@ -311,34 +313,80 @@ function updatePeakMedian(idPrefix, times, measurements) {
   }
 }
 
-function updateSignalProfitChart(measurements, delayMs) {
+function signalProfitSeries(trades, delayMs, durationSeconds) {
+  const maxStop = 50;
+  const byStop = Array.from({length: maxStop + 1}, () => ({total: 0, tradeCount: 0}));
+  const bySecond = [{total: 0, tradeCount: trades.length}];
+  for (const trade of trades) {
+    let bestProfit = 0, nextStop = 0;
+    for (let second = 1; second <= durationSeconds; second++) {
+      const profit = trade.profitAt(delayMs + second * 1000, delayMs);
+      // The lookup carries prices forward within coverage. Once coverage ends,
+      // only stops already hit have a known exit for this trade.
+      if (!Number.isFinite(profit)) break;
+      const sample = bySecond[second] ??= {total: 0, tradeCount: 0};
+      sample.total += profit;
+      sample.tradeCount++;
+
+      let closeThrough = maxStop;
+      if (second < durationSeconds) {
+        if (profit > bestProfit) {
+          bestProfit = profit;
+          continue;
+        }
+        // The drawdown is relative to the best price, a peak for longs or a
+        // trough for shorts. Both profit values are relative to entry.
+        const bestPriceRatio = 1 + (trade.short ? -bestProfit : bestProfit);
+        const drawdownPct = 100 * (bestProfit - profit) / bestPriceRatio;
+        // Allow for rounding at exact percentage boundaries.
+        closeThrough = Math.min(maxStop, Math.floor(drawdownPct + 1e-10));
+      }
+      // Each stop exits once, at the observed price. At the deadline the
+      // remaining stops all receive the timed exit.
+      for (; nextStop <= closeThrough; nextStop++) {
+        byStop[nextStop].total += profit;
+        byStop[nextStop].tradeCount++;
+      }
+    }
+  }
+  const averages = series => series.map(({total, tradeCount}) => ({
+    profit: tradeCount ? total / tradeCount : null, tradeCount,
+  }));
+  return {bySecond: averages(bySecond), byStop: averages(byStop)};
+}
+
+function updateSignalProfitCharts(measurements, delayMs, durationSeconds) {
   const plot = byId("signal-profit-plot");
   const summary = byId("signal-profit-summary");
+  const trailingPlot = byId("signal-trailing-plot");
+  const trailingSummary = byId("signal-trailing-summary");
   plot.textContent = "";
-  if (!measurements || !Number.isFinite(delayMs)) {
-    summary.textContent = measurements ? "Enter a valid trade delay." : "Loading chart data…";
+  trailingPlot.textContent = "";
+  let status;
+  if (!measurements) status = "Loading chart data…";
+  else if (!Number.isFinite(delayMs)) status = "Enter a valid trade delay.";
+  else if (!Number.isSafeInteger(durationSeconds) || durationSeconds < 1) status = "Enter a trade duration in positive whole seconds.";
+  if (status) {
+    summary.textContent = trailingSummary.textContent = status;
     return;
   }
   const trades = measurements.filter(chart => Number.isFinite(chart?.profitAt?.(delayMs, delayMs)));
   if (!trades.length) {
-    summary.textContent = "No displayed signal has a price at the selected entry time.";
+    summary.textContent = trailingSummary.textContent = "No displayed signal has a price at the selected entry time.";
     return;
   }
 
-  const points = Array.from({length: 20 * 60 + 1}, (_, second) => {
-    const exitMs = delayMs + second * 1000;
-    let total = 0, tradeCount = 0;
-    for (const trade of trades) {
-      const profit = trade.profitAt(exitMs, delayMs);
-      if (!Number.isFinite(profit)) continue;
-      total += profit;
-      tradeCount++;
-    }
-    return {profit: tradeCount ? total / tradeCount : null, tradeCount};
-  });
+  const {bySecond, byStop} = signalProfitSeries(trades, delayMs, durationSeconds);
   summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} signals priced at entry. ` +
     "Each second averages trades with an exit price.";
-  renderSignalProfitChart(plot, points, delayMs);
+  renderSignalProfitChart(plot, bySecond, delayMs, durationSeconds);
+  if (!byStop.some(point => point.tradeCount)) {
+    trailingSummary.textContent = "No displayed trade has a priced stop or timed exit for this duration.";
+    return;
+  }
+  trailingSummary.textContent = `Stops are checked every second after entry. Open trades close after ${formatPeakTime(durationSeconds * 1000)}. ` +
+    "Each point averages the returns before fees for trades with a priced exit.";
+  renderSignalTrailingProfitChart(trailingPlot, byStop, measurements.length);
 }
 
 function updateSignalSummaries() {
@@ -353,7 +401,7 @@ function updateSignalSummaries() {
   const settled = measurements.includes(undefined) ? null : measurements;
   updatePeakMedian("signal-peak", allTimes, settled);
   for (const [period, times] of groups) updatePeakMedian(`signal-peak-${period}`, times, settled);
-  updateSignalProfitChart(settled, signals.delayMs);
+  updateSignalProfitCharts(settled, signals.delayMs, signals.durationSeconds);
 }
 
 function updateSignalMetrics(detail, metrics, state = "unavailable", reset = false) {
@@ -419,9 +467,12 @@ function signalTable(rows) {
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
     <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>
+    <section class="panel signal-profit-chart" aria-labelledby="signal-trailing-heading">
+    <div class="panel-head"><h2 id="signal-trailing-heading">Average profit by trailing stop</h2></div>
+    <p id="signal-trailing-summary" class="caption"></p><div id="signal-trailing-plot" class="signal-profit-plot"></div></section>
     <section class="panel signal-profit-chart" aria-labelledby="signal-profit-heading">
     <div class="panel-head"><h2 id="signal-profit-heading">Portfolio profit by exit time</h2></div>
-    <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot"></div></section>`;
+    <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot" class="signal-profit-plot"></div></section>`;
 }
 
 function matchesTickerCount(row, selection) {
@@ -663,7 +714,9 @@ async function signalsPage(version) {
     </select></div>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
     <div><label class="field-name" for="signal-delay">Trade delay (ms)</label>
-    <div class="number-box"><input type="number" id="signal-delay" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div></div>
+    <div class="number-box"><input type="number" id="signal-delay" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div>
+    <div><label class="field-name" for="signal-duration">Trade duration (s)</label>
+    <div class="number-box"><input type="number" id="signal-duration" min="1" step="1" required value="${esc(signals.durationSeconds)}"></div></div></div>
     <p id="signals-status" class="caption" role="status"></p><div id="signals-results"></div>`;
   const filter = byId("signal-exchange");
   filter.innerHTML = '<option value="">All exchanges</option>' + state.config.signal_exchanges
@@ -1006,7 +1059,7 @@ document.addEventListener("change", event => {
     signals.error = "";
     cacheSignals();
     updateSignalResults();
-  } else if (input.id === "signal-delay") {
+  } else if (input.id === "signal-delay" || input.id === "signal-duration") {
     if (input.reportValidity()) cacheSignals();
   } else if (input.dataset.choice) choose(input);
   else if (input.id === "client-file") upload(input.files[0]);
@@ -1015,8 +1068,9 @@ document.addEventListener("input", event => {
   const input = event.target;
   if (input.id === "target") state.target = input.value;
   if (input.id === "signal-count") signals.count = input.value;
-  if (input.id === "signal-delay") {
-    signals.delayMs = input.validity.valid ? input.valueAsNumber : null;
+  if (input.id === "signal-delay" || input.id === "signal-duration") {
+    const field = input.id === "signal-delay" ? "delayMs" : "durationSeconds";
+    signals[field] = input.validity.valid ? input.valueAsNumber : null;
     if (signals.visibleRows.length) updateSignalSummaries();
   }
   if (input.id === "start-date") {

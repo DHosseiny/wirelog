@@ -27,11 +27,35 @@ function signalChartSlug(row) {
 const profitPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay: "exceptZero",
   minimumFractionDigits: 2, maximumFractionDigits: 2});
 
-function renderSignalProfitChart(container, points, delayMs) {
-  const lastSecond = points.length - 1;
+function renderSignalProfitChart(container, points, delayMs, durationSeconds = points.length - 1) {
   const enteredTrades = points[0].tradeCount;
-  const priced = points.map(point => point.profit).filter(Number.isFinite);
-  let low = Math.min(0, ...priced), high = Math.max(0, ...priced);
+  const secondsFormat = new Intl.NumberFormat("en", {minimumIntegerDigits: 2, maximumFractionDigits: 9});
+  function duration(seconds) {
+    return `${Math.floor(seconds / 60)}:${secondsFormat.format(seconds % 60)}`;
+  }
+  renderSignalProfitSeries(container, points, {
+    xTitle: "Time after entry (min:sec)", sliderLabel: "Exit time after entry in seconds",
+    lastIndex: durationSeconds, intervals: 4, formatTick: duration,
+    describe: (second, value, count) => `Profit ${value} · Trades ${count}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since detection`,
+  });
+}
+
+function renderSignalTrailingProfitChart(container, points, displayedCount) {
+  renderSignalProfitSeries(container, points, {
+    xTitle: "Trailing stop (%)", sliderLabel: "Trailing stop in percent",
+    intervals: 5, formatTick: stop => `${stop}%`,
+    describe: (stop, value, count) => `Trailing stop ${stop}% · Average profit ${value} · Priced trades ${count}/${displayedCount}`,
+  });
+}
+
+function renderSignalProfitSeries(container, points, {xTitle, sliderLabel, intervals, formatTick, describe, lastIndex = points.length - 1}) {
+  const plotWidth = Math.max(lastIndex, 1);
+  let low = 0, high = 0;
+  for (const {profit} of points) {
+    if (!Number.isFinite(profit)) continue;
+    low = Math.min(low, profit);
+    high = Math.max(high, profit);
+  }
   if (low === high) { low = -0.01; high = 0.01; }
   const rawStep = Math.max((high - low) / 4, 0.0001);
   const magnitude = 10 ** Math.floor(Math.log10(rawStep));
@@ -40,65 +64,61 @@ function renderSignalProfitChart(container, points, delayMs) {
   const y = profit => 100 * (top - profit / step) / (top - bottom);
   const ticks = Array.from({length: top - bottom + 1}, (_, i) => (top - i) * step);
   const tickPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay: "exceptZero", maximumFractionDigits: 2});
-  const secondsFormat = new Intl.NumberFormat("en", {minimumIntegerDigits: 2, maximumFractionDigits: 9});
-  function duration(seconds) {
-    return `${Math.floor(seconds / 60)}:${secondsFormat.format(seconds % 60)}`;
-  }
-
   // Start a new line after each gap. A zero-length segment also draws an isolated price.
-  const line = points.map(({profit}, second) => {
+  const line = points.map(({profit}, index) => {
     if (!Number.isFinite(profit)) return "";
-    const point = `${second} ${y(profit).toFixed(3)}`;
-    return Number.isFinite(points[second - 1]?.profit) ? `L${point}` : `M${point}h0`;
+    const point = `${index} ${y(profit).toFixed(3)}`;
+    return Number.isFinite(points[index - 1]?.profit) ? `L${point}` : `M${point}h0`;
   }).join("");
   const labels = ticks.map(tick => `<span>${tickPercent.format(tick)}</span>`).join("");
-  const grid = ticks.map(tick => `<path class="profit-grid${tick === 0 ? " zero" : ""}" d="M0 ${y(tick)}H${lastSecond}"/>`).join("");
-  const times = [0, 25, 50, 75, 100].map(percent =>
-    `<span style="left:${percent}%">${duration(lastSecond * percent / 100)}</span>`).join("");
+  const grid = ticks.map(tick => `<path class="profit-grid${tick === 0 ? " zero" : ""}" d="M0 ${y(tick)}H${plotWidth}"/>`).join("");
+  const xLabels = Array.from({length: lastIndex ? intervals + 1 : 1}, (_, i) =>
+    `<span style="left:${100 * i / intervals}%">${formatTick(lastIndex * i / intervals)}</span>`).join("");
   container.innerHTML = `<div class="profit-plot">
+    <div class="profit-y-title">Average profit (%)</div>
     <div class="profit-y-axis" aria-hidden="true">${labels}</div>
-    <div class="profit-plot-scroll"><div class="profit-series" style="--profit-min-width:${points.length}px">
-      <div class="profit-plot-area" tabindex="0" role="slider" aria-label="Exit time after entry in seconds"
-        aria-valuemin="0" aria-valuemax="${lastSecond}">
-        <svg viewBox="0 0 ${lastSecond} 100" preserveAspectRatio="none" aria-hidden="true">
+    <div class="profit-plot-scroll"><div class="profit-series" style="--profit-min-width:${lastIndex + 1}px">
+      <div class="profit-plot-area" tabindex="0" role="slider" aria-label="${sliderLabel}"
+        aria-valuemin="0" aria-valuemax="${lastIndex}">
+        <svg viewBox="0 0 ${plotWidth} 100" preserveAspectRatio="none" aria-hidden="true">
           ${grid}<path class="profit-line" d="${line}"/>
         </svg><div class="profit-cursor"><i></i></div>
       </div>
-      <div class="profit-x-axis" aria-hidden="true">${times}</div>
+      <div class="profit-x-axis" aria-hidden="true">${xLabels}</div>
     </div></div>
-    <div class="profit-x-title">Time after entry (min:sec)</div>
+    <div class="profit-x-title">${xTitle}</div>
     </div><p class="profit-plot-readout"></p>`;
   const plot = container.querySelector(".profit-plot-area");
   const cursor = container.querySelector(".profit-cursor");
   const marker = cursor.firstElementChild;
   const readout = container.querySelector(".profit-plot-readout");
   let selected;
-  function select(second) {
-    second = Math.max(0, Math.min(lastSecond, second));
-    if (selected === second) return;
-    selected = second;
-    const {profit, tradeCount} = points[second];
-    cursor.style.left = `${100 * second / lastSecond}%`;
+  function select(index) {
+    index = Math.max(0, Math.min(lastIndex, index));
+    if (selected === index) return;
+    selected = index;
+    const {profit, tradeCount} = points[index] ?? {profit: null, tradeCount: 0};
+    cursor.style.left = `${100 * index / plotWidth}%`;
     marker.hidden = !Number.isFinite(profit);
     if (!marker.hidden) marker.style.top = `${y(profit)}%`;
     const value = marker.hidden ? "unavailable" : profitPercent.format(profit);
-    const text = `Profit ${value} · Trades ${tradeCount}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since detection`;
+    const text = describe(index, value, tradeCount);
     readout.textContent = text;
-    plot.setAttribute("aria-valuenow", second);
+    plot.setAttribute("aria-valuenow", index);
     plot.setAttribute("aria-valuetext", text);
   }
   function selectAtPointer(event) {
     const rect = plot.getBoundingClientRect();
     // Both endpoints must be selectable even when the box starts between pixels.
     const firstPixel = Math.ceil(rect.left), lastPixel = Math.ceil(rect.right) - 1;
-    if (lastPixel > firstPixel) select(Math.round((event.clientX - firstPixel) / (lastPixel - firstPixel) * lastSecond));
+    if (lastPixel > firstPixel) select(Math.round((event.clientX - firstPixel) / (lastPixel - firstPixel) * lastIndex));
   }
   plot.onpointerdown = plot.onpointermove = selectAtPointer;
   plot.onkeydown = event => {
     if (event.key === "ArrowLeft" || event.key === "ArrowDown") select(selected - 1);
     else if (event.key === "ArrowRight" || event.key === "ArrowUp") select(selected + 1);
     else if (event.key === "Home") select(0);
-    else if (event.key === "End") select(lastSecond);
+    else if (event.key === "End") select(lastIndex);
     else return;
     event.preventDefault();
     const scroller = container.querySelector(".profit-plot-scroll");
@@ -228,7 +248,7 @@ function renderSignalProfitChart(container, points, delayMs) {
       const coverage = Number.isFinite(stats.coverage_s) ? (stats.coverage_s / 3600).toFixed(1) + " h of data" : "";
       metrics.push(percentMetric("After " + label, percent, chartPrice(price) || coverage));
     }
-    return {metrics, peakTimes, profitAt: chartProfitLookup(doc)};
+    return {metrics, peakTimes, short: Boolean(doc.short), profitAt: chartProfitLookup(doc)};
   }
 
   function chartSession(signal) {
