@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import datetime
 
 from .sources.base import CHANNELS, DISPLAY_ZONE, FeedError, HTTP
+from .sources.post_links import post_key
 from .store import now
 
 
@@ -63,6 +64,7 @@ def collect(job, adapters, http, report, delay, check):
     progress = {"sources": {c: {"seen": 0, "selected": 0} for c in job["filters"]},
                 "retries": 0, "activity": "Opening publisher feeds"}
     readers, posts, top = [], {}, []
+    reposts = set()
     for channel, filters in job["filters"].items():
         def make(channel=channel, filters=filters):
             return dict(adapters[channel].streams(filters, cutoff, http))
@@ -89,12 +91,28 @@ def collect(job, adapters, http, report, delay, check):
             if p.timestamp > cutoff:
                 continue
             key = p.channel, str(p.native_id)
-            if key in posts:
-                if p.important is True and posts[key].important is not True:
+            if key in reposts:
+                continue
+            previous = posts.get(key)
+            if previous is None:
+                progress["sources"][p.channel]["seen"] += 1
+            source = post_key(p.source_link)
+            if source and source[0] in job["filters"] and source != key:
+                reposts.add(key)
+                # Another stream may have already shown this ID without its source link.
+                if previous is not None:
+                    del posts[key]
+                    if target is not None:
+                        top = heapq.nlargest(target, (post.timestamp for post in posts.values()))
+                        heapq.heapify(top)
+                    elif previous.timestamp >= start:
+                        progress["sources"][p.channel]["selected"] -= 1
+                continue
+            if previous is not None:
+                if p.important is True and previous.important is not True:
                     posts[key] = p
                 continue
             posts[key] = p
-            progress["sources"][p.channel]["seen"] += 1
             if target is None:
                 if p.timestamp >= start:
                     progress["sources"][p.channel]["selected"] += 1
