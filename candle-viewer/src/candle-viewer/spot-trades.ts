@@ -1,5 +1,5 @@
 import { AppError, SPOT_ORIGIN, type Candle } from "./candles.js";
-import { aggregateSecondCandles, type TimedTrade } from "./trade-candles.js";
+import { aggregateSecondCandles, type TimedTrade, type TradeCapture } from "./trade-candles.js";
 
 const PAGE_SIZE = 500;
 const MAX_PAGES = 8;
@@ -33,7 +33,8 @@ function parseTrade(value: unknown, native: boolean): TimedTrade {
   return { timeMs, price: row.price, quantity: quantity ?? null };
 }
 
-async function recent(symbol: string, from: number, to: number, nowMs: number, fetcher: typeof fetch, signal: AbortSignal, width: 1 | 10) {
+async function recent(symbol: string, from: number, to: number, nowMs: number, fetcher: typeof fetch, signal: AbortSignal,
+  width: 1 | 10, capture?: TradeCapture) {
   const url = new URL("/lbk-api/spot-market-center/trade/list", SPOT_ORIGIN);
   url.searchParams.set("symbol", symbol);
   const body = await read(url, fetcher, signal);
@@ -48,11 +49,12 @@ async function recent(symbol: string, from: number, to: number, nowMs: number, f
   const coveredFrom = Math.max(from, Math.floor(trades[0]!.timeMs / 1000) + 1);
   const newest = Math.floor(trades.at(-1)!.timeMs / 1000);
   const coveredTo = Math.min(to, newest < Math.floor(nowMs / 1000) ? newest - 1 : newest);
-  return aggregateSecondCandles(trades, from, to, nowMs, width, { from: coveredFrom, to: coveredTo });
+  return aggregateSecondCandles(trades, from, to, nowMs, width, { from: coveredFrom, to: coveredTo }, capture);
 }
 
 export async function getSpotTradeCandles(
   symbol: string, from: number, to: number, nowMs: number, fetcher: typeof fetch = fetch, width: 1 | 10 = 1,
+  capture?: TradeCapture,
 ): Promise<Candle[]> {
   const signal = AbortSignal.timeout(12_000);
   const end = Math.min((to + 1) * 1000 - 1, nowMs);
@@ -64,7 +66,7 @@ export async function getSpotTradeCandles(
     const url = new URL("https://api.lbank.info/v2/supplement/trades.do");
     url.search = new URLSearchParams({ symbol, size: String(PAGE_SIZE), time: String(cursor) }).toString();
     const body = await read(url, fetcher, signal);
-    if (body.error_code === 10008 && page === 0) return recent(symbol, from, to, nowMs, fetcher, signal, width);
+    if (body.error_code === 10008 && page === 0) return recent(symbol, from, to, nowMs, fetcher, signal, width, capture);
     if (body.result !== "true" || body.error_code !== 0 || !Array.isArray(body.data) || body.data.length > PAGE_SIZE
       || typeof body.ts !== "number" || !Number.isSafeInteger(body.ts) || body.ts <= 0) {
       throw new AppError("Invalid LBank spot trade history response.");
@@ -101,5 +103,5 @@ export async function getSpotTradeCandles(
     // Only seconds before the cut are known to be fully covered.
     coveredTo = Math.floor((cursor + 1) / 1000) - 1;
   }
-  return aggregateSecondCandles(trades, from, to, nowMs, width, { from, to: coveredTo, skipped: unpageable });
+  return aggregateSecondCandles(trades, from, to, nowMs, width, { from, to: coveredTo, skipped: unpageable }, capture);
 }

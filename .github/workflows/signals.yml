@@ -18,6 +18,8 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      WIRELOG_SIGNAL_CHART_DIR: ${{ github.workspace }}/.signal-cache/signal-charts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,15 +28,30 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
-      - name: Read the public Telegram channel
-        env:
-          WIRELOG_REQUEST: ${{ inputs.request }}
-        run: python -m news_panel.hosted_signals > "$RUNNER_TEMP/signals.json"
+      - name: Restore Coinbase charts
+        if: ${{ !fromJSON(inputs.request).exchange || fromJSON(inputs.request).exchange == 'Coinbase' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: archive
+          path: .signal-cache
+          sparse-checkout: signal-charts
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !fromJSON(inputs.request).exchange || fromJSON(inputs.request).exchange == 'Coinbase' }}
         with:
           node-version: '24'
           package-manager-cache: false
+      - name: Build Candle Viewer readers
+        if: ${{ !fromJSON(inputs.request).exchange || fromJSON(inputs.request).exchange == 'Coinbase' }}
+        working-directory: candle-viewer
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Collect Telegram signals and charts
+        env:
+          WIRELOG_REQUEST: ${{ inputs.request }}
+        run: python -m news_panel.hosted_signals > "$RUNNER_TEMP/signals.json"
       - name: Save the signals result
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node candle-viewer/publish-candles.mjs "$RUNNER_TEMP/signals.json" signals
+        run: python -m news_panel.archive_sync "$RUNNER_TEMP/signals.json"

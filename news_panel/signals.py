@@ -14,6 +14,7 @@ from .announcement_currency import (
 )
 from .listing_currency import listing_currency
 from .newlistings_detection import fill_newlistings_detection_times
+from .signal_charts import SignalCharts, SignalFeedError
 from .signal_detection import CHART_EVENTS, fill_chart_detection_times
 from .sources.base import HTTP
 
@@ -27,7 +28,12 @@ NOTICES = {
     "listed on Binance spot": ("Binance", "Listing", "Spot"),
     "listed on Bithumb spot": ("Bithumb", "Listing", "Spot"),
     "listed on Coinbase spot": ("Coinbase", "Listing", "Spot"),
-    "added to Coinbase roadmap": ("Coinbase", "Listing (roadmap)", None),
+    "added to Coinbase roadmap": ("Coinbase", "Listing", "Roadmap"),
+    "listed on Coinbase futures": ("Coinbase", "Listing", "Futures"),
+    "listed on Coinbase International futures": ("Coinbase", "Listing", "Futures"),
+    "delisted from Coinbase spot": ("Coinbase", "Delisting", "Spot"),
+    "delisted from Coinbase futures": ("Coinbase", "Delisting", "Futures"),
+    "delisted from Coinbase International futures": ("Coinbase", "Delisting", "Futures"),
     "delisted from Binance spot": ("Binance", "Delisting", "Spot"),
     "delisted from Binance futures": ("Binance", "Delisting", "Futures"),
     "delisted from Binance perps": ("Binance", "Delisting", "Futures"),
@@ -42,10 +48,6 @@ JS_WHITESPACE = (
     "\t\n\v\f\r \xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff"
     + "".join(chr(c) for c in range(0x2000, 0x200B))
 )
-
-
-class SignalFeedError(RuntimeError):
-    """An upstream source could not supply the data needed for a signal lookup."""
 
 
 def _published_charts(http, exchange, action):
@@ -188,13 +190,18 @@ def _fill_listing_details(row):
     return row
 
 
-def _feed_signals(http, exchange, action, charts, before=None, after=None):
+def _feed_signals(http, exchange, action, charts, before=None, after=None, market=None):
     url = f"https://t.me/s/{FEEDS[action]}"
-    first_chart_day = min(slug[-10:] for slug in charts)
+    first_chart_day = min((slug[-10:] for slug in charts), default=None) if exchange else None
     seen = set()
     while True:
+        params = {"before": before} if before else {}
+        # Telegram caps public text search at roughly 22 matches, even with
+        # before=. Use it for the first page, then walk regular channel history.
+        if not before and (exchange == "Coinbase" or not charts):
+            params["q"] = "Coinbase roadmap" if market else "Coinbase"
         try:
-            response = http.get(url, params={"before": before} if before else {})
+            response = http.get(url, params=params)
         except requests.Timeout as exc:
             raise SignalFeedError("Telegram timed out. Try again.") from exc
         except requests.RequestException as exc:
@@ -210,9 +217,12 @@ def _feed_signals(http, exchange, action, charts, before=None, after=None):
             if row["id"] in seen or (before is not None and row["id"] >= before):
                 continue
             seen.add(row["id"])
-            if row["timestamp"][:10] < first_chart_day:
+            if first_chart_day and row["timestamp"][:10] < first_chart_day:
                 return
-            if _chart_slug(row) in charts:
+            if row["exchange"] == "Coinbase":
+                if market is None or row["market"] == market:
+                    yield row
+            elif _chart_slug(row) in charts:
                 yield row
         if older is None or (after and older <= after + 1):
             return
@@ -220,7 +230,7 @@ def _feed_signals(http, exchange, action, charts, before=None, after=None):
 
 
 def collect_signals(count, exchange=None, action=None, ticker_count=None, before_listing=None, before_delisting=None,
-                    after_listing=None, after_delisting=None, cached_count=0, oldest=None):
+                    after_listing=None, after_delisting=None, cached_count=0, oldest=None, market=None, chart_dir=None):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
     if exchange is not None and exchange not in SIGNAL_EXCHANGES:
@@ -229,6 +239,8 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         raise ValueError("Choose a supported signal type.")
     if ticker_count not in (None, "single", "multi"):
         raise ValueError("Choose a supported ticker count.")
+    if market is not None and (market != "Roadmap" or exchange != "Coinbase"):
+        raise ValueError("Choose Roadmap only for Coinbase.")
     before = {"Listing": before_listing, "Delisting": before_delisting}
     after = {"Listing": after_listing, "Delisting": after_delisting}
     for cursor in (*before.values(), *after.values()):
@@ -249,13 +261,19 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
     def published(row):
         return datetime.fromisoformat(row["timestamp"])
 
-    with HTTP() as http:
-        charts = _published_charts(http, exchange, action)
-        rows, history = [], []
-        for kind, matches in charts.items():
-            older = _feed_signals(http, exchange, kind, matches, before[kind])
+    with HTTP() as http, SignalCharts(chart_dir) as viewer, ThreadPoolExecutor(max_workers=4) as pool:
+        charts = {} if exchange == "Coinbase" else _published_charts(http, exchange, action)
+        recent, history = [], []
+        for kind in FEEDS:
+            if (action and kind != action) or (market and kind != "Listing"):
+                continue
+            if kind not in charts and exchange not in (None, "Coinbase"):
+                continue
+            matches = charts.get(kind, set())
+            older = _feed_signals(http, exchange, kind, matches, before[kind], market=market)
             if after[kind]:
-                rows.extend(matching(_feed_signals(http, exchange, kind, matches, after=after[kind])))
+                fresh = _feed_signals(http, exchange, kind, matches, after=after[kind], market=market)
+                recent.extend(matching(fresh))
             elif cached_count and oldest:
                 # The combined cache may contain no posts yet from this channel.
                 boundary = datetime.fromisoformat(oldest)
@@ -263,16 +281,24 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                     if published(row) < boundary:
                         older = chain([row], older)
                         break
-                    rows.append(row)
+                    recent.append(row)
             history.append(matching(older))
-        rows.sort(key=published, reverse=True)
-        remaining = max(0, count - cached_count - len(rows))
-        if remaining:
-            rows.extend(islice(merge(*history, key=published, reverse=True), remaining))
-    if not rows:
-        return {"rows": []}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        rows = list(pool.map(_fill_listing_details, rows))
+        rows = []
+
+        def append_matches(candidates, limit=None):
+            # A failed chart probe leaves an open slot. Pull another candidate
+            # from the merged history and keep the original publication order.
+            while limit is None or len(rows) < limit:
+                size = 4 if limit is None else min(4, limit - len(rows))
+                batch = list(islice(candidates, size))
+                if not batch:
+                    break
+                batch = list(pool.map(_fill_listing_details, batch))
+                viewer.attach([row for row in batch if row["exchange"] == "Coinbase"])
+                rows.extend(row for row in batch if row["exchange"] != "Coinbase" or "chart_key" in row)
+
+        append_matches(iter(sorted(recent, key=published, reverse=True)))
+        append_matches(merge(*history, key=published, reverse=True), count - cached_count)
     fill_newlistings_detection_times(rows)
     fill_chart_detection_times(rows)
     return {"rows": rows}

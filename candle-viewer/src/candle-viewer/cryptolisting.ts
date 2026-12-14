@@ -48,14 +48,11 @@ export interface ListingReference {
   url: string;
 }
 
-export async function getListingReference(
-  coin: string, from: number, to: number, nowMs: number, fetcher: typeof fetch = fetch,
-  width: 1 | 10 = 1,
-): Promise<ListingReference | undefined> {
+export async function getListingDocuments(coin: string, from: number, to: number, fetcher: typeof fetch = fetch) {
   const signal = AbortSignal.timeout(5_000);
   try {
     const index = object(await readAsset(INDEX, 256 * 1024, fetcher, signal));
-    if (!index) return;
+    if (!index) return [];
     // The official listingSlug function hex-encodes the UTF-8 bytes of non-ASCII tickers.
     const ticker = coin.toLowerCase();
     const slugTicker = /^[a-z0-9]+$/.test(ticker) ? ticker : "u-" + Buffer.from(ticker).toString("hex");
@@ -65,7 +62,6 @@ export async function getListingReference(
       const day = slug.slice(-10);
       return day >= earliest && day <= latest && /^[a-z0-9-]{1,150}$/.test(slug) && slug.endsWith(`-${slugTicker}-${day}`);
     }).slice(0, 4);
-    const center = (from + to) / 2;
     const matches = await Promise.all(slugs.map(async slug => {
       try {
         const raw = object(await readAsset(`${ASSETS}/charts/${slug}.json`, 2 * 1024 * 1024, fetcher, signal));
@@ -73,17 +69,28 @@ export async function getListingReference(
           || typeof raw.cex !== "string" || typeof raw.type !== "string") return;
         const day = new Date(Math.floor(raw.us / 1000)).toISOString().slice(0, 10);
         if (slug !== `${raw.cex.toLowerCase()}-${raw.type.replaceAll("_", "-")}-${slugTicker}-${day}`) return;
-        const detected = raw.us / 1_000_000;
-        const tier = object(object(raw.mk)?.a);
-        const hourly = (width === 10 || raw.us % 1_000_000 === 0) && tier && ["s", "o", "h", "l", "c"].every(k => Array.isArray(tier[k]));
-        // Fractional relative OHLC buckets can fit a UTC ten-second candle; individual UTC seconds require trade prints.
-        if (detected - (hourly ? 180 : 1) >= to + 1 || detected + (hourly ? 3600 : 10) < from) return;
-        const chart = decodeListingChart(raw, coin, from, to, nowMs, width);
-        if (chart && typeof raw.venue === "string") return { distance: Math.abs(detected - center),
-          chart: { ...chart, venueId: raw.venue, url: `https://cryptolisting.ws/listings/${slug}/` } };
+        return { raw, detected: raw.us / 1_000_000, slug };
       } catch { /* A missing or malformed optional chart does not affect other matching listings. */ }
     }));
-    return matches.filter(match => match !== undefined).sort((a, b) =>
-      Number(b.chart.candles.length > 0) - Number(a.chart.candles.length > 0) || a.distance - b.distance)[0]?.chart;
-  } catch { return; } // Optional chart data must not prevent displaying an LBank window.
+    return matches.filter(match => match !== undefined);
+  } catch { return []; } // Optional chart data must not prevent displaying an LBank window.
+}
+
+export async function getListingReference(
+  coin: string, from: number, to: number, nowMs: number, fetcher: typeof fetch = fetch,
+  width: 1 | 10 = 1,
+): Promise<ListingReference | undefined> {
+  const center = (from + to) / 2;
+  const matches = [];
+  for (const { raw, detected, slug } of await getListingDocuments(coin, from, to, fetcher)) {
+    const tier = object(object(raw.mk)?.a);
+    const hourly = (width === 10 || Number.isInteger(detected)) && tier && ["s", "o", "h", "l", "c"].every(k => Array.isArray(tier[k]));
+    // Fractional relative OHLC buckets can fit a UTC ten-second candle; individual UTC seconds require trade prints.
+    if (detected - (hourly ? 180 : 1) >= to + 1 || detected + (hourly ? 3600 : 10) < from) continue;
+    const chart = decodeListingChart(raw, coin, from, to, nowMs, width);
+    if (chart && typeof raw.venue === "string") matches.push({ distance: Math.abs(detected - center),
+      chart: { ...chart, venueId: raw.venue, url: `https://cryptolisting.ws/listings/${slug}/` } });
+  }
+  return matches.sort((a, b) =>
+    Number(b.chart.candles.length > 0) - Number(a.chart.candles.length > 0) || a.distance - b.distance)[0]?.chart;
 }

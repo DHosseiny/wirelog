@@ -1,0 +1,148 @@
+"""Generate and cache Coinbase chart documents with Candle Viewer's Node readers."""
+
+import hashlib
+import json
+import os
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock, Timer
+
+from fastapi import HTTPException
+from platformdirs import user_data_path
+
+from .candle_viewer import CHILD_FLAGS, PACKAGE, SETUP, node_executable
+
+
+class SignalFeedError(RuntimeError):
+    """An upstream source could not supply the data needed for a signal lookup."""
+
+
+def _chart_key(row):
+    # Separate posts can name the same ticker on the same day. A corrected
+    # detection time or headline must not reuse a chart with the old anchor.
+    fields = [row["ticker"], row["market"], row["detected_at"], row["timestamp"]]
+    digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:24]
+    return f"cb1-{row['action'].lower()}-{row['id']}-{digest}"
+
+
+def _valid_chart(chart, row):
+    anchor = datetime.fromisoformat(row["detected_at"] or row["timestamp"])
+    micros = (anchor - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+    return (isinstance(chart, dict) and chart.get("tk") == row["ticker"] and chart.get("us") == micros
+            and isinstance(chart.get("mk"), dict) and bool(chart["mk"]))
+
+
+def _pending(chart):
+    return chart.get("encours") or chart.get("incomplete")
+
+
+def _completed(path, row):
+    try:
+        chart = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return False
+    return _valid_chart(chart, row) and not _pending(chart)
+
+
+_write_lock = Lock()
+
+
+def _save(path, chart, row):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(chart, separators=(",", ":"), allow_nan=False).encode()
+    out = NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(out.name)
+    try:
+        with out:
+            out.write(data)
+        with _write_lock:
+            if not _completed(path, row):
+                tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class SignalCharts:
+    """Share one lazily started Node worker and its contract cache per lookup."""
+
+    def __init__(self, directory):
+        if directory is None:
+            directory = os.environ.get("WIRELOG_SIGNAL_CHART_DIR") or (
+                user_data_path("Wirelog", appauthor=False) / "signal-charts"
+            )
+        self.directory = Path(directory)
+        self.process = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.process is None:
+            return
+        with self.process as process:
+            if exc[0]:
+                process.kill()
+            else:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+    def _generate(self, rows):
+        if self.process is None:
+            try:
+                node = node_executable()
+            except HTTPException as exc:
+                raise SignalFeedError(exc.detail) from exc
+            self.process = subprocess.Popen(
+                [node, str(PACKAGE / "signal-chart.mjs")], cwd=PACKAGE, creationflags=CHILD_FLAGS,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
+            )
+        process = self.process
+        for row in rows:
+            query = {key: row[key] for key in ("ticker", "timestamp", "detected_at", "action", "market")}
+            process.stdin.write(json.dumps(query, ensure_ascii=False) + "\n")
+        process.stdin.flush()
+        for _ in rows:
+            timer = Timer(240, process.kill)
+            timer.start()
+            try:
+                line = process.stdout.readline()
+            finally:
+                timer.cancel()
+            if not line:
+                raise SignalFeedError(f"Candle Viewer stopped before returning a chart. {SETUP}")
+            result = json.loads(line)
+            if isinstance(result, dict) and isinstance(result.get("error"), str):
+                raise SignalFeedError(result["error"])
+            if not isinstance(result, dict) or "chart" not in result:
+                raise SignalFeedError("Candle Viewer returned an invalid response.")
+            yield result["chart"]
+
+    def attach(self, rows):
+        """Only rows with a saved, usable chart receive a key and count as matches."""
+        try:
+            pending = []
+            for row in rows:
+                key = _chart_key(row)
+                if _completed(self.directory / f"{key}.json", row):
+                    row["chart_key"] = key
+                else:
+                    pending.append(row)
+            if not pending:
+                return
+            for row, chart in zip(pending, self._generate(pending), strict=True):
+                if chart is None:
+                    continue
+                if not _valid_chart(chart, row):
+                    raise SignalFeedError("Candle Viewer returned an invalid chart.")
+                key = _chart_key(row)
+                _save(self.directory / f"{key}.json", chart, row)
+                row["chart_key"] = key
+                if _pending(chart):
+                    row["chart_pending"] = True
+        except (OSError, ValueError) as exc:
+            raise SignalFeedError(f"Could not generate or save Candle Viewer charts. {SETUP}") from exc

@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createSignalHistory } from "../src/candle-viewer/signal-history.js";
+
+const anchor = Date.parse("2026-11-06T16:57:42Z");
+const target = anchor / 1000;
+const minute = Math.floor(target / 60) * 60;
+const later = anchor + 3 * 86_400_000;
+
+interface Fixture {
+  spot?: number[];
+  futures?: number[];
+  binance?: number[];
+  binanceFutures?: number[];
+  spotSeconds?: boolean;
+  minutes?: boolean;
+  reference?: "trades" | "tens";
+  failure?: "once" | "persistent";
+  failFirstProbe?: boolean;
+  recent?: boolean;
+}
+
+function fixture(options: Fixture) {
+  const now = options.recent ? anchor + 180_000 : later;
+  const requests: string[] = [];
+  let minuteAttempts = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input)), params = url.searchParams;
+    const path = url.pathname;
+    requests.push(path);
+    const rows = (offsets: number[], start: number, end: number) => offsets.map(ms => anchor + ms)
+      .filter(ms => start <= ms && ms <= end);
+    if (path.endsWith("trades.do")) {
+      if (options.failFirstProbe && requests.filter(p => p === path).length === 1) return new Response(null, { status: 503 });
+      const data = rows(options.spot ?? [], Number(params.get("time")) + 1, now).slice(0, 500)
+        .map((time, i) => ({ id: String(i), time, price: "2.375", qty: "5" }));
+      return Response.json({ result: "true", error_code: 0, ts: now, data });
+    }
+    if (path.endsWith("/instrument")) {
+      return Response.json({ code: 200, data: [{ instrument: {
+        baseCurrency: "1000CARDS", instrumentID: "1000CARDSUSDT", exchangeID: "Exchange",
+      }, futuresInstrumentExtend: { multiple: 1000 } }] });
+    }
+    if (path.endsWith("/market/trades")) {
+      const { symbol } = JSON.parse(String(init?.body));
+      const list = symbol === "1000CARDSUSDT" ? (options.futures ?? []).map(ms => ({
+        ts: String(anchor + ms), size: "1.25", execId: String(ms), price: "2100",
+      })).reverse() : [];
+      return Response.json({ code: 200, data: { list } });
+    }
+    if (path === "/peaks.json") {
+      return Response.json(options.reference ? { "upbit-spot-listing-cards-2026-11-06": true } : {});
+    }
+    if (path.startsWith("/charts/")) {
+      const mk = { v: "other_perp", y: "CARDSUSDT", q: 0.1,
+        tr: options.reference === "trades" ? { t: [-100100, 495300], p: [25, 2], v: [3, 1], ve: 1 } : undefined,
+        b: { s: [-10, 10], o: [24, 1], h: [25, 2], l: [23, 1], c: [25, 2], v: [5, 1], ve: 0 } };
+      return Response.json({ mk, venue: mk.v, venueLabel: "Other Futures", symbol: mk.y, type: "spot_listing",
+        cex: "upbit", tk: "CARDS", us: anchor * 1000, t0: anchor });
+    }
+    if (path.endsWith("/aggTrades")) {
+      const offsets = path.startsWith("/fapi") ? options.binanceFutures : options.binance;
+      return Response.json(rows(offsets ?? [], Number(params.get("startTime")), Number(params.get("endTime")))
+        .map((time, i) => ({ a: i, T: time, p: "7", q: "11" })));
+    }
+    if (path.endsWith("/klines") && !path.includes("lbk-api")) {
+      const start = Number(params.get("startTime")), end = Number(params.get("endTime"));
+      const width = params.get("interval") === "1s" ? 1000 : 60_000;
+      const available = width === 1000 ? options.spotSeconds : options.minutes;
+      return Response.json(available ? [start, end - width + 1].map(time =>
+        [time, "7", "7", "7", "7", "11", time + width - 1, null, 2]) : []);
+    }
+    const spot = path.includes("lbk-api");
+    const end = spot ? Number(params.get("to")) / 1000 - 60 : Number(params.get("startDatetime"));
+    const from = end - 60 * (Number(params.get(spot ? "size" : "count")) - 1);
+    if (options.failure && spot && end > minute + 45_000 && (options.failure === "persistent" || minuteAttempts++ === 0)) {
+      return new Response(null, { status: 503 });
+    }
+    const times = options.minutes ? [from, minute - 60, minute, minute + 60, end].filter(t => t >= from && t <= end) : [];
+    if (spot) {
+      const klines = times.map(time => ({ t: time * 1000, o: "2", h: "3", l: "1", c: "2.5", v: "5" }));
+      return Response.json({ code: 200, data: { symbol: params.get("symbol"), interval: "1m", klines } });
+    }
+    const data = times.map(time => ({ InstrumentID: params.get("instrumentID"), PeriodID: "1m", BeginTime: time,
+      OpenPrice: "2000", HighestPrice: "2500", LowestPrice: "1800", ClosePrice: "2100", Volume: "1.25" }));
+    return Response.json({ code: 200, data });
+  };
+  const read = createSignalHistory(fetcher, () => now, async () => []);
+  return { requests, lookup: () => read("CARDS", anchor) };
+}
+
+test("LBank spot prints win, retain offsets and use only the selected instrument for all later windows", async () => {
+  const { lookup, requests } = fixture({ spot: [-125_100, -29, 206, 576, 779, 94_003], minutes: true, failure: "once" });
+  const result = await lookup();
+  assert.equal(result?.venue, "lbank_spot");
+  assert.equal(result.resolutionSeconds, 0);
+  assert.equal(result.incomplete, undefined);
+  assert.equal(result.symbol, "cards_usdt");
+  assert.deepEqual(result.trades.map(t => t.timeMs - anchor), [-125_100, -29, 206, 576, 779, 94_003]);
+  assert.equal(result.seconds.find(bar => bar.time === target)?.volume, "15");
+  assert.equal(result.minutes.at(-1)?.time, minute + 86_400);
+  assert.ok(result.minutes.every(bar => bar.volume === "5"));
+  assert.equal(requests.filter(path => path.includes("klines")).length, 3);
+  assert.ok(!requests.some(path => path.includes("aggTrades") || path.includes("peaks")));
+});
+
+test("the first minute resumes after a dense probe and a failed extension remains eligible for refresh", async () => {
+  const spot = Array.from({ length: 4000 }, (_, i) => -59_940 + i * 16);
+  spot.push(42_003);
+  const result = await fixture({ spot, minutes: true, failure: "persistent" }).lookup();
+  assert.deepEqual(result?.trades.map(t => t.timeMs - anchor), spot);
+  assert.equal(result.incomplete, true);
+});
+
+test("a failed opening probe retries near time zero before falling back to a coarser market", async () => {
+  const spot = [-28_000, -29, 206, 33_000];
+  const result = await fixture({ spot, failFirstProbe: true, minutes: true }).lookup();
+  assert.equal(result?.venue, "lbank_spot");
+  assert.deepEqual(result.trades.map(t => t.timeMs - anchor), spot);
+  assert.equal(result.incomplete, undefined);
+});
+
+test("futures wins equal timestamp precision including bundled markets, whole-second fills cannot displace finer spot prints", async () => {
+  for (const fine of [true, false]) {
+    const { lookup } = fixture({ recent: true, spot: [-29, 206], minutes: true,
+      futures: fine ? [-5000, -89, 46, 5000] : [-5000, -1000, 1000, 5000] });
+    const result = await lookup();
+    assert.equal(result?.symbol, fine ? "1000CARDSUSDT" : "cards_usdt");
+    assert.ok(result?.minutes.every(bar => bar.volume === (fine ? "1.25" : "5")));
+  }
+});
+
+test("archive prints beat Binance prints, and Binance seconds beat an archive of only ten-second bars", async () => {
+  const printed = await fixture({ binance: [-101, 202], reference: "trades" }).lookup();
+  assert.equal(printed?.venue, "other_perp");
+  assert.equal(printed.trades[1]?.quantity, "0.4");
+  assert.equal(printed.trades[1]?.timeMs, anchor + 395.2);
+  assert.equal(printed.seconds.find(bar => bar.time === target)?.close, "2.7");
+  const seconds = await fixture({ reference: "tens", spotSeconds: true, minutes: true }).lookup();
+  assert.equal(seconds?.venue, "binance_spot");
+  assert.equal(seconds.resolutionSeconds, 1);
+  assert.equal(seconds.trades.length, 0);
+  assert.ok(seconds.minutes.every(b => b.volume === "11"));
+  const tens = await fixture({ reference: "tens", minutes: true }).lookup();
+  assert.equal(tens?.venue, "other_perp");
+  assert.equal(tens.resolutionSeconds, 10);
+});
+
+test("Binance trades beat minute history and preserve exchange order for a futures tie", async () => {
+  const result = await fixture({ recent: true, minutes: true, binance: [-33, 215], binanceFutures: [-28, 302] }).lookup();
+  assert.equal(result?.venue, "binance_perp");
+  assert.deepEqual(result.trades.map(t => t.timeMs - anchor), [-28, 302]);
+  assert.ok(result.minutes.every(b => b.volume === "11"));
+});
+
+test("minute-only selection uses LBank futures and never creates trades or finer bars", async () => {
+  const result = await fixture({ minutes: true }).lookup();
+  assert.equal(result?.venue, "lbank_perp");
+  assert.equal(result.resolutionSeconds, 60);
+  assert.equal(result.symbol, "1000CARDSUSDT");
+  assert.equal(result.trades.length + result.seconds.length + result.tens.length, 0);
+  assert.ok(result.minutes.some(bar => bar.close === "2100"));
+});
+
+test("missing and late histories return null while a complete service outage is an error", async () => {
+  assert.equal(await fixture({ spot: [15 * 3_600_000] }).lookup(), null);
+  assert.equal(await fixture({ spot: [-89, -12], binance: [10, 20] }).lookup(), null);
+  const read = createSignalHistory(async () => { throw new Error("offline"); }, () => later);
+  for (const ticker of ["USDT", "SUSDT", "A".repeat(41)]) {
+    assert.equal(await read(ticker, anchor), null);
+  }
+  await assert.rejects(read("CARDS", anchor), /Could not retrieve signal market history/);
+});

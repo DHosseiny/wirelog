@@ -1,9 +1,11 @@
-"""Publish each Wirelog job and its history entry in one commit on the archive branch."""
+"""Publish each Wirelog result and its associated files together on the archive branch."""
 
 import base64
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -137,7 +139,7 @@ class ArchivePublisher:
             for name in self._result_files(job):
                 entries.append(self._blob(prefix + name, _local_file(root, prefix + name).read_bytes()))
 
-        for attempt in range(4):
+        def job_files(head):
             old_index = self._read("index.json", head, optional=True)
             index = [] if old_index is None else json.loads(old_index)
             if not isinstance(index, list):
@@ -149,14 +151,79 @@ class ArchivePublisher:
             index.append(job)
             index.sort(key=lambda item: (item["created"], item["id"]), reverse=True)
             index_content = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            tree_entries = [*entries, self._blob("index.json", index_content)]
+            return [*entries, self._blob("index.json", index_content)]
+
+        self._commit(head, f"Save Wirelog job {job_id}", job_files)
+
+    def publish_signals(self, content, run_id, directory):
+        """Publish only changed charts from the sparse archive checkout, alongside their lookup."""
+        head = self._head()
+        result = json.loads(content)
+        path = f"signals/{_job_id(run_id)}.json"
+        entries = []
+        keys = {row["chart_key"]: row for row in result.get("rows", []) if row.get("chart_key")}
+        pending = {}
+        if keys:
+            root = Path(directory).resolve()
+            changed = subprocess.check_output(
+                ["git", "ls-files", "--modified", "--others", "--", "*.json"], cwd=root, text=True,
+            ).splitlines()
+            for key in sorted(keys):
+                if not re.fullmatch(r"[a-z0-9-]{1,120}", key):
+                    raise ValueError("Invalid signal chart key.")
+                name = key + ".json"
+                chart = _local_file(root, name)
+                if not chart.is_file():
+                    raise ArchiveError("Missing signal chart " + name)
+                if name in changed:
+                    data = chart.read_text(encoding="utf-8")
+                    blob = {"path": "signal-charts/" + name, "mode": "100644", "type": "blob", "content": data}
+                    if keys[key].get("chart_pending"):
+                        pending[key] = (blob, json.loads(data))
+                    else:
+                        entries.append(blob)
+
+        def signal_files(revision):
+            # A concurrent lookup can finish a chart while this run is still collecting.
+            files = entries.copy()
+            revised = False
+            for key, (blob, chart) in pending.items():
+                existing = self._read(blob["path"], revision, optional=True)
+                try:
+                    saved = json.loads(existing) if existing else None
+                except ValueError:
+                    saved = None
+                if (not isinstance(saved, dict) or not saved.get("mk")
+                        or saved.get("us") != chart["us"] or saved.get("tk") != chart["tk"]):
+                    saved = None
+                if saved and not (saved.get("encours") or saved.get("incomplete")):
+                    keys[key].pop("chart_pending", None)
+                    revised = True
+                elif not saved or saved.get("stats", {}).get("coverage_s", 0) <= chart["stats"]["coverage_s"]:
+                    files.append(blob)
+            files.append({"path": path, "mode": "100644", "type": "blob",
+                          "content": json.dumps(result) if revised else content.decode("utf-8")})
+            return files
+
+        self._commit(head, f"Save Wirelog signals {run_id}", signal_files)
+
+    def _commit(self, head, message, files):
+        for attempt in range(4):
+            tree_entries = files(head)
             current = self._request("GET", "/git/commits/" + head).json()["tree"]["sha"]
-            tree = self._request("POST", "/git/trees",
-                                 json={"base_tree": current, "tree": tree_entries}).json()["sha"]
+            # Inline chart files in bounded requests so a large lookup needs only a few writes.
+            tree, batch, size = current, [], 0
+            for index, entry in enumerate(tree_entries, 1):
+                batch.append(entry)
+                size += len(entry.get("content", ""))
+                if size >= 4 * 1024 * 1024 or index == len(tree_entries):
+                    tree = self._request("POST", "/git/trees",
+                                         json={"base_tree": tree, "tree": batch}).json()["sha"]
+                    batch, size = [], 0
             if tree == current:
                 return
             commit = self._request("POST", "/git/commits", json={
-                "message": f"Save Wirelog job {job_id}", "tree": tree, "parents": [head],
+                "message": message, "tree": tree, "parents": [head],
             }).json()["sha"]
             update = self._request("PATCH", "/git/refs/heads/archive", json={"sha": commit, "force": False},
                                    allowed=(409, 422))
@@ -169,4 +236,9 @@ class ArchivePublisher:
             head = new_head
             if attempt < 3:
                 time.sleep(2 ** attempt)
-        raise ArchiveError("The archive changed during all four attempts to save this job.")
+        raise ArchiveError("The archive changed during all four attempts to save this result.")
+
+
+if __name__ == "__main__":
+    ArchivePublisher().publish_signals(Path(sys.argv[1]).read_bytes(), os.environ["GITHUB_RUN_ID"],
+                                       os.environ["WIRELOG_SIGNAL_CHART_DIR"])

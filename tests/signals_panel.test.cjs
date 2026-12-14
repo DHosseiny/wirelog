@@ -17,6 +17,8 @@ const row = {id: 42, ticker_count: 2, text: "$甲, $B listed on Upbit spot・\n<
   newlistings_url: "https://newlistings.pro/listings/upbit/one-F7Qr29"};
 
 const peakPeriods = ["10s", "1m", "1h", "24h"];
+const roadmap = {...row, id: 3599, ticker: "CARDS", ticker_count: 1, exchange: "Coinbase", market: "Roadmap",
+  detected_at: null, trade_times: null, text: "$CARDS added to Coinbase roadmap", chart_key: "listing-3599"};
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
   let resolve, reject;
@@ -158,6 +160,16 @@ test("an archive read that finishes after navigation leaves the current page ope
   await flush();
   assert.match(panel.main.innerHTML, /class="candle-viewer"/);
   assert.equal(panel.preloads.length, 0);
+});
+
+test("hosted signals restore the Coinbase roadmap selection and generated chart", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const saved = {runId: "15", query: {schema, count: 1, exchange: "Coinbase", action: "Listing", market: "Roadmap"}, rows: [roadmap]};
+  const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: async () => saved});
+  const market = panel.document.getElementById("signal-market");
+  assert.equal(market.parentElement.hidden, false);
+  assert.equal(market.value, "Roadmap");
+  assert.equal(panel.preloads[0].rows[0].chart_key, roadmap.chart_key);
 });
 
 test("a fresh local tab restores the last query even if the original tab changed its view", async () => {
@@ -1008,6 +1020,88 @@ test("settling an obsolete batch cannot release queued work after a filter chang
 });
 
 for (const isHosted of [false, true]) {
+  test(`${isHosted ? "hosted" : "local"} scopes the Market filter and its saved lookups to Coinbase`, async () => {
+    const storage = new Map(), localStore = new Map(), requests = [];
+    const spot = {...roadmap, id: 3603, text: "$CARDS listed on Coinbase spot", market: "Spot", chart_key: "listing-3603"};
+    const request = async path => {
+      const params = new URL(path, "https://wirelog.test").searchParams;
+      requests.push(Object.fromEntries(params));
+      if (params.has("cached_count")) return {rows: []};
+      if (params.has("market")) return {rows: [roadmap]};
+      return {rows: params.get("exchange") === "Coinbase" ? [spot, roadmap] : [row]};
+    };
+    const open = () => openPanel(isHosted, storage, request, undefined, undefined, {localStore});
+    let panel = await open();
+    const field = id => panel.document.getElementById(id);
+    const table = () => field("signals-results").innerHTML;
+    const picker = panel.main.innerHTML.match(/<select id="signal-market">([\s\S]*?)<\/select>/);
+    assert.deepEqual([...picker[1].matchAll(/<option\b[^>]*>(.*?)<\/option>/g)].map(m => m[1]), ["All", "Roadmap"]);
+    assert.equal(field("signal-market").parentElement.hidden, true);
+    panel.change("signal-exchange", "Coinbase");
+    assert.equal(field("signal-market").parentElement.hidden, false);
+    assert.equal(field("signal-market").value, "");
+    panel.change("signal-ticker-count", "single");
+    field("signal-count").value = "2";
+    await panel.submit();
+    assert.match(table(), /NewListingsFeed\/3603/);
+    assert.match(table(), /NewListingsFeed\/3599/);
+    assert.match(table(), /Candle Viewer chart for CARDS/);
+    assert.match(table(), /Chart uses Telegram post time/);
+    assert.doesNotMatch(table(), /Open chart on CryptoListing/);
+    panel.change("signal-market", "Roadmap");
+    assert.doesNotMatch(table(), /NewListingsFeed\/3603/);
+    assert.match(table(), /NewListingsFeed\/3599/);
+    panel.change("signal-action", "Delisting");
+    assert.equal(table(), "");
+    panel.change("signal-action", "Listing");
+    await panel.submit();
+    assert.deepEqual(requests[1], {count: "2", exchange: "Coinbase", action: "Listing", market: "Roadmap", ticker_count: "single"});
+    assert.match(field("signals-status").textContent, /Coinbase Roadmap single-ticker listing signals with charts/);
+    if (!isHosted) {
+      panel = await open();
+      assert.equal(field("signal-market").value, "Roadmap");
+      assert.equal(field("signal-market").parentElement.hidden, false);
+      field("signal-count").value = "2";
+    }
+    panel.change("signal-market", "");
+    await panel.submit();
+    assert.equal(requests[2].cached_count, "2");
+    assert.equal(requests[2].market, undefined);
+    panel.change("signal-market", "Roadmap");
+    await panel.submit();
+    assert.equal(requests[3].cached_count, "1");
+    assert.equal(requests[3].after_listing, "3599");
+    panel.change("signal-exchange", "Upbit");
+    assert.equal(field("signal-market").parentElement.hidden, true);
+    assert.equal(field("signal-market").value, "");
+    await panel.submit();
+    assert.equal(requests[4].market, undefined);
+  });
+
+  test(`${isHosted ? "hosted" : "local"} refreshes unfinished Coinbase charts before resuming incremental lookups`, async () => {
+    const requests = [], refresh = deferred();
+    const replies = [{rows: [{...roadmap, chart_pending: true}], runId: "40"}, refresh.promise, {rows: []}];
+    const panel = await openPanel(isHosted, new Map(), path => {
+      requests.push(new URL(path, "https://wirelog.test").searchParams);
+      return replies.shift();
+    });
+    const field = id => panel.document.getElementById(id);
+    panel.change("signal-exchange", "Coinbase");
+    field("signal-count").value = "1";
+    await panel.submit();
+    const pending = panel.submit();
+    assert.match(field("signals-status").textContent, /Updating charts/);
+    assert.match(field("signals-results").innerHTML, /NewListingsFeed\/3599/);
+    assert.equal(requests[1].toString(), requests[0].toString());
+    refresh.resolve({rows: [roadmap], runId: "41"});
+    await pending;
+    assert.equal(panel.preloads.length, 2);
+    assert.equal(panel.preloads.at(-1).rows[0].chart_pending, undefined);
+    await panel.submit();
+    assert.equal(requests[2].get("cached_count"), "1");
+    if (isHosted) assert.equal(requests[2].get("base_run"), "41");
+  });
+
   test(`${isHosted ? "hosted" : "local"} initially preloads 20 displayed rows and expands later rows on demand`, async () => {
     const rows = Array.from({length: 24}, (_, i) => ({...row, id: 100 - i, exchange: i === 0 ? "Coinbase" : "Upbit"}));
     const mounts = [];
@@ -1236,7 +1330,7 @@ for (const isHosted of [false, true]) {
     await panel.submit();
     assert.equal(field("load-signals").textContent, "Retry");
     await panel.submit();
-    assert.match(field("signals-status").textContent, /Found 1 of 3 requested listing signals with CryptoListing\.ws charts in the available history/);
+    assert.match(field("signals-status").textContent, /Found 1 of 3 requested listing signals with charts in the available history/);
     const table = field("signals-results").innerHTML;
     const cells = [...table.matchAll(/<td>(.*?)<\/td>/gs)].map(match => match[1]);
     const links = cells.map(cell => cell.match(/<a\b[^>]*\bhref="([^"]+)"[^>]*><\/a>/));

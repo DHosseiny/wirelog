@@ -30,9 +30,21 @@ def test_hosted_signals_returns_collector_result(monkeypatch, raw, expected_exch
 @pytest.mark.parametrize("raw", [None, "invalid", "[]", "{}", '{"count":1,"other":"x"}', '{"count":true}', '{"count":0}',
                                  '{"count":1,"exchange":"unknown"}', '{"count":1,"exchange":[]}',
                                  '{"count":1,"action":"unknown"}', '{"count":1,"action":[]}',
+                                 '{"count":1,"market":"Roadmap"}', '{"count":1,"exchange":"Coinbase","market":"Spot"}',
                                  '{"count":1,"ticker_count":"unknown"}', '{"count":1,"ticker_count":[]}'])
 def test_invalid_signals_spec(raw):
     assert hosted_signals.lookup(raw)["error"]
+
+
+def test_hosted_coinbase_roadmap_query_preserves_filter(monkeypatch):
+    query = {"count": 3, "exchange": "Coinbase", "market": "Roadmap", "action": "Listing", "ticker_count": "single"}
+
+    def collect(**params):
+        assert params == query
+        return {"rows": []}
+
+    monkeypatch.setattr(hosted_signals, "collect_signals", collect)
+    assert hosted_signals.lookup(json.dumps(query)) == {"rows": [], "query": query}
 
 
 def test_incremental_lookup_archives_prefix_reference_and_forwards_only_feed_parameters(monkeypatch):

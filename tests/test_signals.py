@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from html import escape
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from news_panel import signals
 from news_panel.announcement_currency import ListingDetails
 from news_panel.app import create_app
+from news_panel.signal_charts import SignalCharts
 
 
 @pytest.mark.parametrize("headline,ticker,exchange,action,market,currency", [
@@ -23,7 +25,10 @@ from news_panel.app import create_app
     ("$MANTRA delisted from Upbit spot", "MANTRA", "Upbit", "Delisting", "Spot", None),
     ("$GLMR, $GNS delisted from Binance spot", "GLMR", "Binance", "Delisting", "Spot", None),
     ("$PTB, $MITO delisted from Binance perps", "PTB", "Binance", "Delisting", "Futures", None),
-    ("$AXIS, $PEARL added to Coinbase roadmap・", "AXIS", "Coinbase", "Listing (roadmap)", None, None),
+    ("$AXIS, $PEARL added to Coinbase roadmap・", "AXIS", "Coinbase", "Listing", "Roadmap", None),
+    ("$INX listed on Coinbase International futures", "INX", "Coinbase", "Listing", "Futures", None),
+    ("$TIME delisted from Coinbase spot", "TIME", "Coinbase", "Delisting", "Spot", None),
+    ("$TRIA, $NEO, $IMX delisted from Coinbase futures", "TRIA", "Coinbase", "Delisting", "Futures", None),
     ("$REZ listed on Upbit spot", "REZ", "Upbit", "Listing", "Spot", None),
     ("$PYUSD listed on Upbit spot (KRW)・", "PYUSD", "Upbit", "Listing", "Spot", "KRW"),
     ("\ufeff$REZ listed on Upbit spot\r\nLater update", "REZ", "Upbit", "Listing", "Spot", None),
@@ -39,7 +44,7 @@ def test_signal_headlines_and_first_ticker(headline, ticker, exchange, action, m
 
 
 @pytest.mark.parametrize("headline", [
-    "$SANC listed on Upbit spot (USD)", "$CLEAR live on Binance alpha", "$INX listed on Coinbase International futures",
+    "$SANC listed on Upbit spot (USD)", "$CLEAR live on Binance alpha", "$INX listed on Coinbase International pre-market",
     "$SANC listed on Upbit spot (BTC, EUR)", "$SANC listed on Upbit spot KRW", "$PREDICT listed on Binance pre-market・",
     "$XDC live on Robinhood spot・", "$ONE listed on Bybit perps", "$ONE delisted on Binance spot",
     "$ONE listed on Bithumb futures", "$ONE delisted on Bithumb spot",
@@ -69,9 +74,11 @@ def chart_index(*listings, day="2026-11-13"):
 
 
 def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None):
-    calls = SimpleNamespace(chart_index=0, cursors=[], delisting_cursors=[])
+    calls = SimpleNamespace(chart_index=0, cursors=[], delisting_cursors=[], listing_searches=[])
     if index is None:
         index = chart_index("upbit-spot-listing-one")
+    if delistings is None:
+        delistings = {None: page('<div class="tme_no_messages_found">No posts found</div>')}
 
     def get(self, url, params=None):
         if url == "https://newlistings.pro/upbit-websocket-listings":
@@ -93,6 +100,7 @@ def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None)
         else:
             assert url == "https://t.me/s/NewListingsFeed"
             calls.cursors.append(cursor)
+            calls.listing_searches.append((params or {}).get("q"))
             result = pages[cursor]
         if isinstance(result, Exception):
             raise result
@@ -363,12 +371,120 @@ def test_chart_matches_exchange_market_first_ticker_and_utc_day(monkeypatch):
     assert (row["id"], row["ticker"], row["timestamp"]) == (2, "A\u0301", "2026-11-12T20:45:00Z")
 
 
-@pytest.mark.parametrize("exchange", ["Coinbase", "Bithumb"])
-def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch, exchange):
+def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch):
     index = chart_index("upbit-spot-listing-sapien", "bithumb-spot-delisting-pyr")
     calls = mock_feeds(monkeypatch, {}, index)
-    assert signals.collect_signals(100, exchange, "Listing") == {"rows": []}
+    assert signals.collect_signals(100, "Bithumb", "Listing") == {"rows": []}
     assert calls.cursors == calls.delisting_cursors == []
+
+
+def viewer_chart(row, **extra):
+    anchor = datetime.fromisoformat(row["detected_at"] or row["timestamp"])
+    return {"tk": row["ticker"], "us": round(anchor.timestamp() * 1_000_000), "mk": {"q": 0.001}, **extra}
+
+
+def test_coinbase_market_and_ticker_filters_backfill_and_serve_cached_chart(tmp_path, monkeypatch):
+    detail = "https://newlistings.pro/listings/coinbase/axis-123"
+    detected = "2026-11-13T04:46:41.876543Z"
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(10, "$A, $B listed on Coinbase spot"), message(9, "$PEARL added to Coinbase roadmap"),
+                   message(8, "$MISS, $ON added to Coinbase roadmap"), before=8),
+        8: page(message(7, f'<a href="{detail}">$AXIS, $PEARL added to Coinbase roadmap・</a>'), before=7),
+    }, index=requests.Timeout())
+    generated = []
+
+    def generate(self, rows):
+        for row in rows:
+            generated.append((row["ticker"], row["detected_at"]))
+            yield None if row["ticker"] == "MISS" else viewer_chart(row)
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    monkeypatch.setattr(signals, "listing_details", lambda *args: ListingDetails(detected))
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        query = {"count": 1, "exchange": "Coinbase", "ticker_count": "multi", "market": "Roadmap"}
+        assert client.get("/api/signals", params={**query, "market": "Spot"}).status_code == 422
+        assert client.get("/api/signals", params={**query, "exchange": "Upbit"}).status_code == 422
+        assert client.get("/api/signals", params={**query, "action": "Delisting"}).json() == {"rows": []}
+        row, = client.get("/api/signals", params=query).json()["rows"]
+        assert (row["ticker"], row["action"], row["market"]) == ("AXIS", "Listing", "Roadmap")
+        key = row["chart_key"]
+        assert "mk" not in row and "chart_pending" not in row
+        assert client.get(f"/api/signal-charts/{key}.json").json()["tk"] == "AXIS"
+        assert client.get("/api/signal-charts/unknown.json").status_code == 404
+        assert calls.chart_index == 0 and calls.cursors == [None, 8] and not calls.delisting_cursors
+        assert calls.listing_searches == ["Coinbase roadmap", None]
+        assert generated == [("MISS", None), ("AXIS", detected)]
+        repeat = client.get("/api/signals", params={**query, "before_listing": 8})
+        assert repeat.json()["rows"] == [row] and len(generated) == 2
+
+
+def test_coinbase_rows_merge_with_published_charts_beyond_chart_history(tmp_path, monkeypatch):
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(12, "$ONE listed on Upbit spot"), message(11, "$CARDS listed on Coinbase spot",
+                   "2026-11-12T10:00:00Z"), before=11),
+        11: page(message(9, "$A listed on Coinbase International futures", "2026-11-11T10:00:00Z")),
+    }, delistings={
+        None: page(message(11, "$TIME delisted from Coinbase spot", "2026-11-12T05:00:00Z", "DelistingsFeed"),
+                   message(8, "$TRIA delisted from Coinbase futures", "2026-11-10T05:00:00Z", "DelistingsFeed"))
+    })
+
+    def generate(self, rows):
+        for row in rows:
+            yield viewer_chart(row)
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    rows = signals.collect_signals(6, chart_dir=tmp_path)["rows"]
+    assert [row["ticker"] for row in rows] == ["ONE", "CARDS", "TIME", "A", "TRIA"]
+    assert "chart_key" not in rows[0]
+    assert len({row["chart_key"] for row in rows[1:]}) == 4
+    assert calls.cursors == [None, 11] and calls.delisting_cursors == [None]
+
+
+@pytest.mark.parametrize("flag", ["encours", "incomplete"])
+def test_coinbase_cached_refresh_backfills_only_the_gap_and_rebuilds_pending_charts(tmp_path, monkeypatch, flag):
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(6, "$CARDS listed on Coinbase spot"), message(5, "$ONE listed on Coinbase spot")),
+        5: page(message(4, "$MISS listed on Coinbase spot"), message(3, "$TWO listed on Coinbase spot")),
+    })
+    generated = []
+
+    def generate(self, rows):
+        for row in rows:
+            generated.append(row["ticker"])
+            yield None if row["ticker"] == "MISS" else viewer_chart(row, **{flag: len(generated) == 1})
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    params = dict(exchange="Coinbase", action="Listing", chart_dir=tmp_path)
+    fresh, older = signals.collect_signals(3, **params, after_listing=5, before_listing=5, cached_count=1)["rows"]
+    assert fresh["chart_pending"] and older["ticker"] == "TWO"
+    assert calls.cursors == [None, 5]
+    updated, = signals.collect_signals(1, **params)["rows"]
+    assert updated["chart_key"] == fresh["chart_key"] and "chart_pending" not in updated
+    assert generated == ["CARDS", "MISS", "TWO", "CARDS"]
+
+
+def test_coinbase_chart_cache_separates_anchors_and_recovers_invalid_files(tmp_path, monkeypatch):
+    generated = []
+
+    def generate(self, rows):
+        for row in rows:
+            generated.append(row["detected_at"])
+            yield viewer_chart(row)
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    monkeypatch.setenv("WIRELOG_SIGNAL_CHART_DIR", str(tmp_path))
+    sample = {"id": 3599, "timestamp": "2026-11-03T22:08:52Z", "ticker": "CARDS", "action": "Listing",
+              "market": "Roadmap", "detected_at": None}
+    confirmed = {**sample, "detected_at": "2026-11-03T22:08:51.567891Z"}
+    with SignalCharts(None) as viewer:
+        viewer.attach([sample, confirmed])
+        assert sample["chart_key"] != confirmed["chart_key"]
+        path = tmp_path / f"{sample['chart_key']}.json"
+        for invalid in ("{", json.dumps(viewer_chart({**sample, "ticker": "OTHER"})), json.dumps(viewer_chart(confirmed))):
+            path.write_text(invalid)
+            viewer.attach([sample, confirmed])
+            assert json.loads(path.read_bytes())["tk"] == "CARDS"
+    assert generated == [None, confirmed["detected_at"], None, None, None]
 
 
 def test_keeps_the_whole_oldest_indexed_utc_day_without_requesting_earlier_pages(monkeypatch):

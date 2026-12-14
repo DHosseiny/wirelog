@@ -1,5 +1,6 @@
 import Big from "big.js";
 import { AppError, candleBucketStart, INTERVAL_SECONDS, type CandleInterval } from "./candles.js";
+import { aggregateSecondCandles, type TradeCapture } from "./trade-candles.js";
 
 type Market = "spot" | "futures";
 
@@ -31,15 +32,11 @@ function isQuantity(qty: unknown): qty is string {
     && Number.isFinite(Number(qty));
 }
 
-function recentVolumes(rows: Record<string, unknown>[], width: number, from: number, to: number, now: number) {
-  const volumes = new Map<number, string>();
-  if (!rows.length) return volumes;
-  // The snapshot is newest first. Only the buckets strictly between its edge trades have proven coverage.
-  const oldest = timestamp(rows.at(-1)?.ts);
-  const newest = Math.min(now, timestamp(rows[0]?.ts));
+async function recentTrades(symbol: string, market: Market, fetcher: typeof fetch) {
+  const rows = await readRows("trades", symbol, market, 100, {}, fetcher);
   let previous = Infinity;
   const ids = new Set<string>();
-  for (const row of rows) {
+  return rows.map(row => {
     const time = timestamp(row?.ts);
     if (!Number.isFinite(time) || time > previous || !isQuantity(row.size) || Number(row.size) <= 0) {
       throw new AppError("Invalid LBank volume trade.");
@@ -50,11 +47,22 @@ function recentVolumes(rows: Record<string, unknown>[], width: number, from: num
       if (ids.has(row.execId)) throw new AppError("LBank returned duplicate volume trades.");
       ids.add(row.execId);
     }
-    const start = candleBucketStart(Math.floor(time / 1000), width, from);
-    if (start < from || start > to || start * 1000 <= oldest || (start + width) * 1000 > newest) continue;
-    volumes.set(start, new Big(volumes.get(start) ?? 0).plus(row.size).toString());
-  }
-  return volumes;
+    return { timeMs: time, quantity: row.size, price: row.price };
+  });
+}
+
+export async function readLbankFuturesPrints(
+  symbol: string, from: number, to: number, now: number, fetcher: typeof fetch, capture: TradeCapture,
+) {
+  const trades = (await recentTrades(symbol, "futures", fetcher)).reverse().map(({ price, quantity, timeMs }) => {
+    if (!isQuantity(price) || Number(price) <= 0) throw new AppError("Invalid LBank trade price.");
+    return { timeMs, quantity, price };
+  });
+  if (!trades.length) return [];
+  return aggregateSecondCandles(trades, from, to, now, 1, {
+    from: Math.floor(trades[0]!.timeMs / 1000) + 1,
+    to: Math.floor(trades.at(-1)!.timeMs / 1000) - 1,
+  }, capture);
 }
 
 // LBank's public V3 kline qty is the base quantity (in contract bundle units for bundled futures).
@@ -65,8 +73,17 @@ export async function readLbankVolume(
   const volumes = new Map<number, string>();
   const width = INTERVAL_SECONDS[interval];
   if (interval === "1s" || interval === "10s") {
-    const trades = await readRows("trades", symbol, market, 100, {}, fetcher);
-    return recentVolumes(trades, width, from, to, now);
+    const trades = await recentTrades(symbol, market, fetcher);
+    if (!trades.length) return volumes;
+    // The snapshot is newest first. Only the buckets strictly between its edge trades have proven coverage.
+    const oldest = trades.at(-1)!.timeMs;
+    const newest = Math.min(now, trades[0]!.timeMs);
+    for (const { timeMs, quantity } of trades) {
+      const start = candleBucketStart(Math.floor(timeMs / 1000), width, from);
+      if (start < from || start > to || start * 1000 <= oldest || (start + width) * 1000 > newest) continue;
+      volumes.set(start, new Big(volumes.get(start) ?? 0).plus(quantity).toString());
+    }
+    return volumes;
   }
   const first = Math.max(0, from);
   const last = Math.min(to, Math.floor(now / (width * 1000)) * width);

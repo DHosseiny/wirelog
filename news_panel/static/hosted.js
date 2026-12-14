@@ -184,6 +184,10 @@ window.wirelogHosted = (() => {
     return lookup("candles", {coin: query.get("coin"), at: query.get("at"),
       interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"}, callerSignal);
   }
+  async function signalChart(key, signal) {
+    if (typeof key !== "string" || !/^[a-z0-9-]{1,120}$/.test(key)) throw new Error("Invalid signal chart key.");
+    return (await archive(`signal-charts/${key}.json`, false, signal)).json();
+  }
   async function latestSignals(currentRunId) {
     let response;
     try {
@@ -214,7 +218,7 @@ window.wirelogHosted = (() => {
         const previous = await archive(`signals/${base}.json`, true);
         const page = previous && await previous.json();
         if (!Array.isArray(page?.rows) || !page.query ||
-            ["schema", "exchange", "action", "ticker_count"].some(key => page.query[key] !== query[key])) break;
+            ["schema", "exchange", "market", "action", "ticker_count"].some(key => page.query[key] !== query[key])) break;
         pages.push(page.rows);
         if (!result.query.cached_count) count += page.rows.length;
         query = page.query;
@@ -231,12 +235,15 @@ window.wirelogHosted = (() => {
       if (!Number.isSafeInteger(count) || count < 1) throw new Error("Enter a positive whole number of signals.");
       const exchange = url.searchParams.get("exchange");
       if (exchange && !config.signal_exchanges.includes(exchange)) throw new Error("Choose a supported exchange.");
+      const market = url.searchParams.get("market");
+      if (market && (exchange !== "Coinbase" || market !== "Roadmap")) throw new Error("Choose a supported Coinbase market.");
       const action = url.searchParams.get("action");
       if (action && !["Listing", "Delisting"].includes(action)) throw new Error("Choose a supported signal type.");
       const tickerCount = url.searchParams.get("ticker_count");
       if (tickerCount && !["single", "multi"].includes(tickerCount)) throw new Error("Choose a supported ticker count.");
       const spec = {count};
       if (exchange) spec.exchange = exchange;
+      if (market) spec.market = market;
       if (action) spec.action = action;
       if (tickerCount) spec.ticker_count = tickerCount;
       if (schema) spec.schema = schema;
@@ -285,5 +292,5 @@ window.wirelogHosted = (() => {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(href), 10_000);
   }
-  return {initialize, request, disconnect, download, candles, cancelCandles, latestSignals};
+  return {initialize, request, disconnect, download, candles, cancelCandles, latestSignals, signalChart};
 })();

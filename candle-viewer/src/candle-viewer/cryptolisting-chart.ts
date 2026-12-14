@@ -1,5 +1,6 @@
 import Big from "big.js";
 import { aggregateTenSecondCandles, candleBucketStart, type Candle } from "./candles.js";
+import { aggregateSecondCandles, type TimedTrade } from "./trade-candles.js";
 
 type RecordData = Record<string, unknown>;
 const record = (value: unknown): RecordData | undefined =>
@@ -82,8 +83,7 @@ function tickGroups(ticks: RecordData | undefined, detectionUs: number): Map<num
   return groups;
 }
 
-export function decodeListingChart(raw: unknown, coin: string, from: number, to: number, nowMs: number, width: 1 | 10 = 1):
-  { venue: string; symbol: string; candles: Candle[] } | undefined {
+function listingMarket(raw: unknown, coin: string) {
   const doc = record(raw), market = record(doc?.mk);
   if (!doc || !market || doc.tk !== coin || typeof doc.symbol !== "string" || market.y !== doc.symbol
     || ![`${coin}USDT`, `${coin}_USDT`, `${coin}-USDT`].includes(doc.symbol)
@@ -91,10 +91,55 @@ export function decodeListingChart(raw: unknown, coin: string, from: number, to:
     || typeof doc.venueLabel !== "string" || !doc.venueLabel.trim()
     || typeof doc.us !== "number" || !Number.isSafeInteger(doc.us) || doc.us <= 0 || doc.t0 !== Math.floor(doc.us / 1000)
     || typeof market.q !== "number" || !Number.isFinite(market.q) || market.q <= 0) return undefined;
-  const venue = doc.venueLabel, symbol = doc.symbol, detectionUs = doc.us;
+  return { market, venue: doc.venue, venueLabel: doc.venueLabel, symbol: doc.symbol, detectionUs: doc.us, scale: market.q };
+}
+
+/** Re-anchor a single archive's native observations without moving their time boundaries. */
+export function decodeListingHistory(raw: unknown, coin: string, nowMs: number) {
+  const source = listingMarket(raw, coin);
+  if (!source) return;
+  const { market, venue, venueLabel, symbol, detectionUs, scale } = source;
+  try {
+    const priceUnit = new Big(scale);
+    const trades: TimedTrade[] = [];
+    const ticks = record(market.tr);
+    if (ticks && !market.trcut) {
+      const quantityUnit = volumeUnit(ticks);
+      for (const group of tickGroups(ticks, detectionUs).values()) {
+        for (const tick of group) {
+          if (tick.volume === 0 || tick.us > nowMs * 1000) continue;
+          trades.push({ timeMs: tick.us / 1000, price: priceUnit.times(tick.price).toString(),
+            quantity: quantityUnit && tick.volume !== null ? quantityUnit.times(tick.volume).toString() : null });
+        }
+      }
+    }
+    function bars(key: string, step: number) {
+      const result: Candle[] = [];
+      for (const [offset, bar] of checkedBars(record(market[key]), priceUnit).bars) {
+        const time = detectionUs / 1_000_000 + offset;
+        if ((time + step) * 1000 <= nowMs) result.push({ ...bar, time, complete: true });
+      }
+      return result;
+    }
+    let seconds = bars("a", 1);
+    if (!seconds.length && trades.length) {
+      // Some archives contain only prints. Keep their original microseconds for
+      // the trade views and group by second for the renderer's candle views.
+      const prints = trades.map(t => ({ ...t, timeMs: Math.floor(t.timeMs) }));
+      seconds = aggregateSecondCandles(prints, 0, Math.floor(nowMs / 1000), nowMs).filter(bar => bar.complete);
+    }
+    return { venue, venueLabel, symbol, trades, seconds, tens: bars("b", 10), minutes: bars("d", 60) };
+  } catch { return; }
+}
+
+export function decodeListingChart(raw: unknown, coin: string, from: number, to: number, nowMs: number, width: 1 | 10 = 1):
+  { venue: string; symbol: string; candles: Candle[] } | undefined {
+  const source = listingMarket(raw, coin);
+  if (!source) return;
+  const { market, venueLabel: venue, symbol, detectionUs, scale } = source;
   const candles: Candle[] = [];
   try {
-    const priceUnit = new Big(market.q);
+    const priceUnit = new Big(scale);
     const { bars, offsets } = checkedBars(record(market.a), priceUnit);
     const ticks = record(market.tr);
     const groups = tickGroups(ticks, detectionUs), seconds = [...groups.keys()];

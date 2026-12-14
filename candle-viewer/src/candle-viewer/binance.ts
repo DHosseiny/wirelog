@@ -1,6 +1,6 @@
 import Big from "big.js";
 import { aggregateTenSecondCandles, AppError, INTERVAL_SECONDS, type Candle, type CandleInterval } from "./candles.js";
-import { aggregateSecondCandles, type TimedTrade } from "./trade-candles.js";
+import { aggregateSecondCandles, type TimedTrade, type TradeCapture } from "./trade-candles.js";
 
 const SPOT_API = "https://data-api.binance.vision/api/v3";
 const FUTURES_API = "https://fapi.binance.com/fapi/v1";
@@ -60,11 +60,15 @@ async function readKlines(
   return bars;
 }
 
-async function readFuturesTrades(
-  url: URL, width: 1 | 10, startMs: number, endMs: number, nowMs: number, fetcher: typeof fetch, signal: AbortSignal,
+export async function readBinanceTradeCandles(
+  coin: string, market: "spot" | "futures", width: 1 | 10, startMs: number, endMs: number, nowMs: number,
+  fetcher: typeof fetch = fetch, capture?: TradeCapture,
 ): Promise<Candle[]> {
-  const availableStart = Math.max(startMs, nowMs - FUTURES_HISTORY_MS);
+  const availableStart = market === "spot" ? startMs : Math.max(startMs, nowMs - FUTURES_HISTORY_MS);
   if (availableStart > endMs) return [];
+  const signal = AbortSignal.timeout(capture ? 12_000 : 5_000);
+  const url = new URL((market === "spot" ? SPOT_API : FUTURES_API) + "/aggTrades");
+  url.searchParams.set("symbol", coin.toUpperCase() + "USDT");
   url.searchParams.set("startTime", String(availableStart));
   url.searchParams.set("endTime", String(endMs));
   url.searchParams.set("limit", String(PAGE_SIZE));
@@ -102,23 +106,23 @@ async function readFuturesTrades(
   }
   return aggregateSecondCandles(trades, startMs / 1000, Math.floor(endMs / 1000), nowMs, width, {
     from: Math.ceil(availableStart / 1000), to: coveredTo,
-  });
+  }, capture);
 }
 
 export async function readBinanceCandles(
   coin: string, market: "spot" | "futures", interval: CandleInterval, from: number, to: number,
-  nowMs: number, fetcher: typeof fetch = fetch,
+  nowMs: number, fetcher: typeof fetch = fetch, timeoutMs = 5_000,
 ): Promise<Candle[]> {
   const startMs = Math.max(0, from * 1000);
   const endMs = Math.min(nowMs, (to + INTERVAL_SECONDS[interval]) * 1000 - 1);
   if (startMs > endMs) return [];
   const trades = market === "futures" && (interval === "1s" || interval === "10s");
   const api = market === "spot" ? SPOT_API : FUTURES_API;
-  const url = new URL(api + (trades ? "/aggTrades" : "/klines"));
+  const url = new URL(api + "/klines");
   url.searchParams.set("symbol", coin.toUpperCase() + "USDT");
-  const signal = AbortSignal.timeout(5_000);
+  const signal = AbortSignal.timeout(timeoutMs);
   const bars = trades
-    ? await readFuturesTrades(url, interval === "1s" ? 1 : 10, startMs, endMs, nowMs, fetcher, signal)
+    ? await readBinanceTradeCandles(coin, market, interval === "1s" ? 1 : 10, startMs, endMs, nowMs, fetcher)
     : await readKlines(url, interval === "10s" ? "1s" : interval, startMs, endMs, nowMs, fetcher, signal);
   return interval === "10s" ? aggregateTenSecondCandles(bars, nowMs, from) : bars;
 }

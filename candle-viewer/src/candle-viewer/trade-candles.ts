@@ -7,6 +7,11 @@ export interface TimedTrade {
   quantity: string | null;
 }
 
+export interface TradeCapture {
+  trades: TimedTrade[];
+  coveredTo?: number;
+}
+
 interface TradeCoverage {
   from: number;
   to: number;
@@ -22,10 +27,13 @@ function positiveDecimal(value: string): boolean {
 export function aggregateSecondCandles(
   trades: readonly TimedTrade[], from: number, to: number, nowMs: number,
   width: 1 | 10 = 1, coverage: TradeCoverage = { from, to },
+  capture?: TradeCapture,
 ): Candle[] {
   const bars = new Map<number, Candle>();
+  if (capture) capture.coveredTo = coverage.to;
   const skippedBuckets = new Set(Array.from(coverage.skipped ?? [], second => candleBucketStart(second, width, from)));
-  for (const { timeMs, price, quantity } of trades.toSorted((a, b) => a.timeMs - b.timeMs)) {
+  for (const trade of trades.toSorted((a, b) => a.timeMs - b.timeMs)) {
+    const { timeMs, price, quantity } = trade;
     if (!Number.isSafeInteger(timeMs) || timeMs < 0) throw new AppError("Invalid LBank trade timestamp.");
     const time = Math.floor(timeMs / 1000);
     if (time < from || time > to || timeMs > nowMs) continue;
@@ -33,6 +41,8 @@ export function aggregateSecondCandles(
     if (!positiveDecimal(price) || (quantity !== null && !positiveDecimal(quantity))) {
       throw new AppError("Invalid LBank trade price or quantity.");
     }
+    // Signal charts also need the verified prints inside the selected window.
+    if (width === 1) capture?.trades.push(trade);
     const bar = bars.get(time);
     if (!bar) {
       const start = candleBucketStart(time, width, from);

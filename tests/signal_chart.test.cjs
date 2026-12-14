@@ -46,7 +46,7 @@ test("ignores unsupported events and malformed saved rows", () => {
 const template = readFileSync(join(__dirname, "../news_panel/static/signal-chart.html.txt"), "utf8");
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
-function renderer(readPublic) {
+function renderer(readPublic, readLocal) {
   const window = new EventTarget();
   const controller = new AbortController();
   const frame = {contentWindow: {}, setAttribute(name, value) { this[name] = value; }};
@@ -62,6 +62,7 @@ function renderer(readPublic) {
       const request = new URL(url);
       calls.push(request.pathname);
       if (request.origin === "https://example.test") {
+        if (request.pathname.startsWith("/api/signal-charts/")) return readLocal(request.pathname);
         assert.equal(request.pathname, "/project/static/signal-chart.html.txt");
         return new Response(template);
       }
@@ -72,6 +73,76 @@ function renderer(readPublic) {
   });
   return {api: window.wirelogSignalChart, controller, frame, container, window, calls};
 }
+
+const coinbase = {...row, exchange: "Coinbase", ticker: "CARDS", chart_key: "cb1-listing-3603-test"};
+const history = {venue: "lbank_spot", venueLabel: "LBank Spot", symbol: "cards_usdt",
+  trades: [], seconds: [], tens: [], minutes: []};
+function candle(time, price, high = price, low = price) {
+  return {time, open: String(price), close: String(price), high: String(high), low: String(low),
+    volume: "10.5", complete: true};
+}
+
+test("local Coinbase charts use measured trade times and hide candle-only peak times", async () => {
+  const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
+  const anchor = Date.parse(coinbase.timestamp);
+  const trades = [[-29, 0.23145], [206, 0.23142], [600, 0.24], [600, 0.25], [8200, 0.26]]
+    .map(([offset, price]) => ({timeMs: anchor + offset, price: String(price), quantity: "1.5"}));
+  const chart = makeChart(coinbase, {...history, trades, seconds: [
+    candle(anchor / 1000 - 1, 0.23145), candle(anchor / 1000, 0.25), candle(anchor / 1000 + 8, 0.26),
+  ], minutes: [candle(anchor / 1000 + 240, 0.27, 0.29), candle(anchor / 1000 + 3540, 0.28),
+    candle(anchor / 1000 + 86340, 0.22)]}, anchor + 86_400_000);
+  assert.equal(chart.anchor, "telegram");
+  assert.equal(chart.stats.last_before_ms, -29);
+  assert.equal(chart.stats.p0, 0.23145);
+  assert.equal(chart.stats.peak_10s.at_ms, 8200);
+  assert.equal(chart.stats.peak_1h.price, 0.29);
+  assert.equal(chart.stats.peak_1h.at_ms, undefined);
+  assert.equal(chart.stats.p_5m, 0.27);
+  assert.equal(chart.stats.p_24h, 0.22);
+  assert.ok(Math.abs(chart.stats.dd_from_peak_1h_pct - (0.28 / 0.29 - 1) * 100) < 1e-8);
+  const {api, controller, calls, container, frame} = renderer(assert.fail, () => Response.json(chart));
+  let result;
+  await api.preload([coinbase], controller.signal, (_, data) => { result = data; });
+  await api.mount(container, coinbase, controller.signal);
+  assert.deepEqual(calls, ["/api/signal-charts/cb1-listing-3603-test.json", "/project/static/signal-chart.html.txt"]);
+  assert.equal(result.peakTimes["1h"], undefined);
+  assert.equal(result.metrics[0].label, "Price at Telegram post");
+  assert.ok(Math.abs(result.profitAt(8200, 600) - 0.04) < 1e-8);
+  assert.match(frame.title, /Candle Viewer/);
+  assert.match(frame.srcdoc, /LBank Spot/);
+  controller.abort();
+});
+
+test("hosted Coinbase chart preserves precise detection and only prices eligible candle intervals", async () => {
+  const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
+  const signal = {...coinbase, action: "Delisting", detected_at: "2026-12-07T07:30:03.123456Z"};
+  const minute = Date.parse("2026-12-07T07:30:00Z") / 1000;
+  const bars = [candle(minute - 60, 100), candle(minute, 99, 150, 5), candle(minute + 60, 90, 99, 85),
+    candle(minute + 120, 80), candle(minute + 3540, 88), candle(minute + 86340, 95)];
+  const doc = makeChart(signal, {...history, minutes: bars}, (minute + 87000) * 1000);
+  assert.equal(doc.us, minute * 1_000_000 + 3123456);
+  assert.equal(doc.stats.p0, 100);
+  assert.equal(doc.stats.last_close_ms, -3123.456);
+  assert.equal(doc.stats.peak_10s, undefined);
+  assert.equal(doc.stats.peak_1h.price, 80);
+  assert.equal(doc.stats.peak_1h.at_ms, undefined);
+  assert.equal(doc.anchor, "detection");
+  const {api, controller, window, calls} = renderer(assert.fail);
+  window.wirelogHosted = {signalChart: async key => {
+    assert.equal(key, signal.chart_key);
+    return doc;
+  }};
+  let result;
+  await api.preload([signal], controller.signal, (_, data) => { result = data; });
+  assert.deepEqual(calls, []);
+  assert.equal(result.profitAt(180000, 600), null);
+  assert.equal(result.takeProfitWindow(600, 180000), null);
+  assert.equal(result.profitAt(116876.543, 60000), null);
+  assert.ok(Math.abs(result.profitAt(116876.544, 60000) - 9 / 99) < 1e-8);
+  assert.deepEqual({...result.peakTimes}, {});
+  assert.equal(makeChart(signal, {...history, minutes: bars.slice(2)}), null);
+  controller.abort();
+});
 
 test("mounts the matching chart in an isolated frame under a hosted project path", async () => {
   const slug = chartSlug(row), data = {tk: row.ticker, title: "</script><script>1</script> $& $' {{slug}}"};

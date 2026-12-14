@@ -5,14 +5,14 @@ const {join} = require("node:path");
 const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "../news_panel/static/hosted.js"), "utf8");
-const config = {repository: "owner/panel", sources: [{id: "tree"}]};
+const config = {repository: "owner/panel", sources: [{id: "tree"}], signal_exchanges: ["Coinbase", "Upbit"]};
 const json = (body, status = 200) => Response.json(body, {status});
 
 function panel(mock, signedIn = true) {
   let token = signedIn ? "test-value" : "";
   const context = {
     window: {wirelogAccess: {credential: () => token, disconnect: () => { token = ""; }}},
-    URL, location: {origin: "https://owner.github.io"},
+    URL, AbortController, setTimeout, clearTimeout, location: {origin: "https://owner.github.io"},
     fetch: async (url, options) => {
       assert.equal(token, "test-value", "A locked adapter must not fetch public or authenticated resources");
       if (url === "./wirelog.json") return json(config);
@@ -37,6 +37,44 @@ test("the locked adapter rejects both reads and writes before a fetch", async ()
   await assert.rejects(app.request("/api/jobs", {target: 10}), /Sign in with GitHub/);
   await assert.rejects(app.request("/api/signals?count=1"), /Sign in with GitHub/);
   await assert.rejects(app.latestSignals(), /Sign in with GitHub/);
+  await assert.rejects(app.signalChart("listing-3599"), /Sign in with GitHub/);
+});
+
+test("dispatches the Coinbase market filter and reads its separate chart from the archive", async () => {
+  const {signal} = new AbortController();
+  const spec = {count: 1, exchange: "Coinbase", market: "Roadmap", action: "Listing", ticker_count: "single", schema: "v4"};
+  const app = panel((url, options) => {
+    if (url.endsWith("signals.yml/dispatches")) {
+      assert.deepEqual(JSON.parse(JSON.parse(options.body).inputs.request), spec);
+      return json({workflow_run_id: 123});
+    }
+    if (url.endsWith("actions/runs/123")) return json({status: "completed", conclusion: "success"});
+    if (url.includes("contents/signals/123.json")) return json({rows: [{chart_key: "listing-3599"}]});
+    assert.ok(url.includes("contents/signal-charts/listing-3599.json"));
+    assert.equal(options.signal, signal);
+    assert.equal(options.headers.Accept, "application/vnd.github.raw+json");
+    return json({venueLabel: "LBank Spot"});
+  });
+  await app.initialize();
+  await assert.rejects(app.request("/api/signals?exchange=Upbit&market=Roadmap"), /supported Coinbase market/);
+  await assert.rejects(app.request("/api/signals?exchange=Coinbase&market=Spot"), /supported Coinbase market/);
+  const result = await app.request("/api/signals?count=1&exchange=Coinbase&market=Roadmap&action=Listing&ticker_count=single",
+    undefined, "v4");
+  assert.deepEqual(await app.signalChart(result.rows[0].chart_key, signal), {venueLabel: "LBank Spot"});
+  for (const key of ["", "../index", "abc?ref=main", "a".repeat(121), null]) {
+    await assert.rejects(app.signalChart(key, signal), /Invalid signal chart key/);
+  }
+});
+
+test("keeps Coinbase roadmap history separate when restoring a cached run", async () => {
+  const app = panel(url => {
+    const query = {count: 2, exchange: "Coinbase", schema: "v4"};
+    if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "11.json"}]});
+    if (url.includes("11.json")) return json({rows: [3], query: {...query, market: "Roadmap", base_run: "10"}});
+    return json({rows: [4], query});
+  });
+  await app.initialize();
+  assert.equal(await app.latestSignals(), null);
 });
 
 test("reads the newest archived signals table by run ID and skips saved failures", async () => {

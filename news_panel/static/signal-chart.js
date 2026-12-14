@@ -167,6 +167,21 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
 (() => {
   const templateUrl = new URL("signal-chart.html.txt", document.currentScript.src);
   const assets = "https://static.cryptolisting.ws";
+  function chartId(row) {
+    if (row?.exchange === "Coinbase" && typeof row.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key)) {
+      return "viewer-" + row.chart_key;
+    }
+    return signalChartSlug(row);
+  }
+
+  async function viewerChart(key, signal) {
+    if (window.wirelogHosted) return window.wirelogHosted.signalChart(key, signal);
+    const response = await fetch(new URL("/api/signal-charts/" + key + ".json", templateUrl), {
+      signal, cache: "no-store",
+    });
+    if (!response.ok) throw new Error("Could not load the saved Candle Viewer chart.");
+    return response.json();
+  }
   const peakPeriods = {"10s": "10 s", "1m": "1 min", "1h": "1 h", "24h": "24 h"};
   const periodMs = {"10s": 10000, "1m": 60000, "5m": 300000, "1h": 3600000, "24h": 86400000};
   let templateRequest, current;
@@ -175,7 +190,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     // Load through the parent so the protected Pages build can read its own asset.
     return templateRequest ??= fetch(templateUrl, {signal: AbortSignal.timeout(20000)})
       .then(response => {
-        if (!response.ok) throw new Error("Could not load the CryptoListing.ws chart.");
+        if (!response.ok) throw new Error("Could not load the chart template.");
         return response.text();
       }).catch(error => { templateRequest = null; throw error; });
   }
@@ -191,12 +206,15 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       let offset = 0, price = 0;
       let volume = Array.isArray(volumes) ? 0 : null;
       for (let i = 0; i < offsets.length; i++) {
-        if (!Number.isSafeInteger(offsets[i]) || !Number.isSafeInteger(deltas[i]) || (i && offsets[i] < 0)) break;
-        offset += offsets[i];
+        const delta = stepSeconds && doc.src === "candle-viewer"
+          ? Math.round(offsets[i] * 1_000_000) : offsets[i];
+        if (!Number.isSafeInteger(delta) || !Number.isSafeInteger(deltas[i]) || (i && delta < 0)) break;
+        offset += delta;
         price += deltas[i];
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(price)) break;
         // Bars are stamped at their start. Their close becomes known at the end.
-        const ms = stepSeconds ? (offset + stepSeconds) * 1000 : offset / 1000;
+        const ms = stepSeconds && doc.src !== "candle-viewer"
+          ? (offset + stepSeconds) * 1000 : (offset + stepSeconds * 1_000_000) / 1000;
         if (ms > throughMs) break;
         // Empty candles can repeat a previous close. Volume uses its own delta column.
         if (volume !== null) {
@@ -212,9 +230,10 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     for (const [tier, step] of [["d", 60], ["c", 30], ["b", 10], ["a", 1]]) {
       const bars = market[tier];
       if (!bars) continue;
-      readPrices(bars.s, bars.c, bars.v, step, (ms, price) => quotes.set(ms, price));
+      const volumes = bars.missingVolume ? null : bars.v;
+      readPrices(bars.s, bars.c, volumes, step, (ms, price) => quotes.set(ms, price));
       const extremes = doc.short ? bars.l : bars.h;
-      if (Array.isArray(extremes)) barExtremes.push({offsets: bars.s, extremes, volumes: bars.v, step});
+      if (Array.isArray(extremes)) barExtremes.push({offsets: bars.s, extremes, volumes, step});
     }
     let lastTradeMs;
     readPrices(market.tr?.t, market.tr?.p, null, 0, (ms, price) => {
@@ -228,7 +247,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const times = Float64Array.from(quotes.keys()).sort();
     const prices = times.map(time => quotes.get(time));
     quotes.clear();
-    const start = Math.max(0, times[0]);
+    const start = Math.max(0, times[0], doc.min_entry_ms || 0);
     const coverage = doc.stats?.coverage_s;
     const end = Math.min(times.at(-1), Number.isFinite(coverage) ? coverage * 1000 : Infinity,
       doc.encours && Number.isFinite(doc.jusqua_ms) ? doc.jusqua_ms : Infinity);
@@ -304,12 +323,13 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
   function chartMeasurement(doc) {
     const stats = doc.stats || {};
     const p0 = stats.p0 ?? doc.mk?.pre?.[1] * doc.mk?.q;
-    const before = stats.last_before_ms;
+    const before = stats.last_before_ms ?? stats.last_close_ms;
     let lastTrade = "";
     if (Number.isFinite(before)) {
       const ms = Math.abs(before);
       const offset = ms < 1000 ? `${ms.toFixed(ms < 10 ? 3 : 0)} ms` : `${(ms / 1000).toFixed(3)} s`;
-      lastTrade = `last trade ${before < 0 ? "−" : "+"}${offset}`;
+      const kind = Number.isFinite(stats.last_before_ms) ? "last trade" : "last close";
+      lastTrade = `${kind} ${before < 0 ? "−" : "+"}${offset}`;
     }
     function percentMetric(label, percent, detail) {
       if (!Number.isFinite(percent)) return {label, value: "n/a", detail, direction: ""};
@@ -320,7 +340,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const pending = doc.encours ? "collecting" : "";
     const retrace = stats.peak_1h && stats.p_1h != null ? stats.dd_from_peak_1h_pct : null;
     const metrics = [
-      {label: "Price at detection", value: chartPrice(p0) || "n/a", detail: lastTrade, direction: ""},
+      {label: doc.anchor === "telegram" ? "Price at Telegram post" : "Price at detection",
+        value: chartPrice(p0) || "n/a", detail: lastTrade, direction: ""},
       percentMetric("Retrace from 1 h " + extreme.toLowerCase(), retrace, Number.isFinite(retrace) ? "" : pending),
     ];
     const peakTimes = {};
@@ -362,11 +383,15 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
   function chartSession(signal) {
     let running = 0;
     const charts = new Map(), queue = [];
-    async function json(path) {
+    async function json(slug) {
+      const path = "/charts/" + slug + ".json";
       for (let attempt = 0; ; attempt++) {
         let response;
         try {
           signal.throwIfAborted();
+          if (slug.startsWith("viewer-")) {
+            return await viewerChart(slug.slice(7), AbortSignal.any([signal, AbortSignal.timeout(20000)]));
+          }
           response = await fetch(assets + path, {
             signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
             credentials: "omit", referrerPolicy: "no-referrer", cache: attempt ? "reload" : "no-cache",
@@ -388,10 +413,10 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       while (!signal.aborted && running < 3 && queue.length) {
         const job = queue.shift();
         running++;
-        json("/charts/" + job.slug + ".json").then(doc => {
+        json(job.slug).then(doc => {
           // Keep the published JSON as inert text until the frame needs it.
           const result = doc && prepareChart(doc);
-          if (doc && !doc.encours && !signal.aborted) {
+          if (doc && !doc.encours && !doc.incomplete && !signal.aborted) {
             completed.set(job.slug, result);
             if (completed.size > 200) completed.delete(completed.keys().next().value);
           }
@@ -437,7 +462,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     if (current?.signal !== signal) current = chartSession(signal);
     const session = current;
     return Promise.allSettled(rows.map(async (row, index) => {
-      const slug = signalChartSlug(row);
+      const slug = chartId(row);
       const data = slug && await session.data(slug).catch(() => null);
       if (!signal.aborted) onMeasurement?.(index, data?.measurement ?? null);
     }));
@@ -445,7 +470,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
 
   async function mount(container, row, signal, foreground = true, onMeasurement) {
     signal.throwIfAborted();
-    const slug = signalChartSlug(row);
+    const slug = chartId(row);
     delete container.dataset.chartRetry;
     if (!slug) {
       container.textContent = "CryptoListing.ws has no chart for this signal.";
@@ -453,7 +478,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       return;
     }
 
-    container.textContent = "Loading CryptoListing.ws chart…";
+    const provider = slug.startsWith("viewer-") ? "Candle Viewer" : "CryptoListing.ws";
+    container.textContent = `Loading ${provider} chart…`;
     const session = current ?? chartSession(signal);
     const data = await session.data(slug, foreground);
     signal.throwIfAborted();
@@ -468,7 +494,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     signal.throwIfAborted();
     session.signal.throwIfAborted();
     const frame = document.createElement("iframe");
-    frame.title = `CryptoListing.ws chart for ${row.ticker} on ${row.exchange}`;
+    frame.title = `${provider} chart for ${row.ticker} on ${row.exchange}`;
     frame.height = "96";
     // Keep the provider's scripts in an opaque origin, isolated from the panel session.
     frame.setAttribute("sandbox", "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads");

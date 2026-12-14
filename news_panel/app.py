@@ -1,4 +1,5 @@
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -120,14 +121,23 @@ def create_app(root=None, sheets=None, adapters=None):
     def signals(count: int = Query(20, ge=1), exchange: str | None = None, action: str | None = None,
                 ticker_count: str | None = None, before_listing: int | None = None, before_delisting: int | None = None,
                 after_listing: int | None = None, after_delisting: int | None = None,
-                cached_count: int = 0, oldest: str | None = None):
+                cached_count: int = 0, oldest: str | None = None, market: str | None = None):
         try:
             return collect_signals(count, exchange, action, ticker_count, before_listing, before_delisting,
-                                   after_listing, after_delisting, cached_count, oldest)
+                                   after_listing, after_delisting, cached_count, oldest, market, root / "signal-charts")
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except SignalFeedError as exc:
             raise HTTPException(502, str(exc)) from exc
+
+    @app.get("/api/signal-charts/{key}.json")
+    def signal_chart(key: str):
+        if not re.fullmatch(r"cb1-(?:listing|delisting)-[1-9][0-9]*-[a-f0-9]{24}", key) or len(key) > 120:
+            raise HTTPException(404, "Chart not found.")
+        path = root / "signal-charts" / f"{key}.json"
+        if not path.is_file():
+            raise HTTPException(404, "Chart not found.")
+        return FileResponse(path, media_type="application/json")
 
     @app.post("/api/jobs", status_code=202)
     def start(spec: JobInput):

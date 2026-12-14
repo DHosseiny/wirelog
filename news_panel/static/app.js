@@ -203,9 +203,10 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const signals = {count: "20", exchange: "", action: "Listing", tickerCount: "", delayMs: 500, durationMinutes: 20,
+const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", delayMs: 500, durationMinutes: 20,
   trailingSeconds: 1, trailingBasis: "price", profitMethod: "average", result: null, visibleRows: [], pending: null, loading: false, error: ""};
-const signalFilterFields = {"signal-exchange": "exchange", "signal-action": "action", "signal-ticker-count": "tickerCount"};
+const signalFilterFields = {"signal-exchange": "exchange", "signal-market": "market",
+  "signal-action": "action", "signal-ticker-count": "tickerCount"};
 const signalChartBatchSize = 20;
 const maxDurationMinutes = 24 * 60;
 const maxTakeProfitPercent = 300;
@@ -214,21 +215,23 @@ const signalCacheKey = "wirelog.listingSignals";
 // A table change invalidates every saved lookup, including the last-view snapshot.
 const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker", "ticker_count", "market",
   "currency", "announcement_url", "newlistings_url", "detected_at", "trade_times"];
-const signalCacheVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields]);
+// Older combined lookups could omit Coinbase signals between their saved cursors.
+const signalCacheVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields, "chart_key"]);
 const signalLookups = new Map();
 
 function validSignalRows(rows) {
   return Array.isArray(rows) && rows.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
-    ["Listing", "Delisting"].includes(row.action) && signalFields.every(field => Object.hasOwn(row, field)));
+    ["Listing", "Delisting"].includes(row.action) && signalFields.every(field => Object.hasOwn(row, field)) &&
+    (row.exchange !== "Coinbase" || (typeof row.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key))));
 }
 
 function validSignalDuration(minutes) {
   return Number.isInteger(minutes) && minutes >= 1 && minutes <= maxDurationMinutes;
 }
 
-function signalLookupKey({exchange, action, tickerCount} = signals) {
+function signalLookupKey({exchange, action, tickerCount, market = ""} = signals) {
   return signalCacheKey + "." + JSON.stringify([hosted ? state.config.repository : "local",
-    exchange, action, tickerCount]);
+    exchange, action, tickerCount, market]);
 }
 
 function mergeSignalRows(rows) {
@@ -259,7 +262,7 @@ function rememberLookup(key, rows, runId) {
 function cacheSignals(freshLookup = false) {
   if (hosted || !signals.result) return;
   const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
-    exchange: signals.exchange, action: signals.action, tickerCount: signals.tickerCount,
+    exchange: signals.exchange, market: signals.market, action: signals.action, tickerCount: signals.tickerCount,
     delayMs: signals.delayMs, durationMinutes: signals.durationMinutes, trailingSeconds: signals.trailingSeconds,
     trailingBasis: signals.trailingBasis, profitMethod: signals.profitMethod});
   try { sessionStorage.setItem(signalCacheKey, snapshot); } catch { /* Storage is optional. */ }
@@ -278,7 +281,8 @@ function restoreLocalSignals() {
   if (signals.result && (!saved.savedAt || signals.result.savedAt >= saved.savedAt)) return;
   if (saved.version === signalCacheVersion && validSignalRows(saved.rows)) {
     signals.result = saved;
-    const key = signalLookupKey({exchange: saved.loadedExchange, action: saved.loadedAction, tickerCount: saved.loadedTickerCount});
+    const key = signalLookupKey({exchange: saved.loadedExchange, market: saved.loadedMarket,
+      action: saved.loadedAction, tickerCount: saved.loadedTickerCount});
     if (!savedLookup(key)) rememberLookup(key, saved.rows);
   } else {
     try { sessionStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
@@ -286,6 +290,7 @@ function restoreLocalSignals() {
   }
   signals.count = String(saved.requested);
   signals.exchange = saved.exchange || "";
+  signals.market = saved.market || "";
   signals.action = saved.action ?? signals.action;
   signals.tickerCount = saved.tickerCount || "";
   if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
@@ -560,15 +565,20 @@ function signalRow(row, index) {
   const metrics = metricHeaders.map(() =>
     `<td class="signal-metric-cell"><a class="signal-chart-link" href="${href}" tabindex="-1" aria-hidden="true"></a><span class="signal-metric" data-state="loading">${metricPlaceholder("loading")}</span></td>`
   ).join("");
+  const provider = row.chart_key ? "Candle Viewer" : "CryptoListing.ws";
   const toggle = `<button class="signal-action signal-toggle" type="button" data-signal-chart="${index}" aria-controls="${chartId}" aria-expanded="false"
-    aria-label="CryptoListing.ws chart for ${esc(row.ticker)}" title="Show or hide CryptoListing.ws chart">
+    aria-label="${provider} chart for ${esc(row.ticker)}" title="Show or hide ${provider} chart">
     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>`;
   return "<tr>" + cells.map((value, i) => {
     const access = i === 4 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
     const content = i === 0 ? `<div class="signal-summary">${toggle}<div>${signalMessage(row)}</div></div>`
       : `<span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span>`;
-    const source = i === 1 && row.detected_source === "CryptoListing.ws" && value !== "—"
-      ? '<small class="signal-detection-source">CryptoListing.ws</small>' : "";
+    let source = "";
+    if (i === 1 && row.detected_source === "CryptoListing.ws" && value !== "—") {
+      source = '<small class="signal-detection-source">CryptoListing.ws</small>';
+    } else if (i === 1 && row.chart_key && !row.detected_at) {
+      source = '<small class="signal-detection-source">Chart uses Telegram post time</small>';
+    }
     return `<td><a class="signal-chart-link" href="${href}" ${access}></a>${content}${source}</td>`;
   }).join("") + metrics + `</tr><tr class="signal-chart-row" id="${chartId}" hidden><td colspan="${cells.length + metricHeaders.length}"><div class="signal-chart-mount"></div></td></tr>`;
 }
@@ -626,6 +636,7 @@ function matchesTickerCount(row, selection) {
 function updateSignalResults(refresh = false) {
   const rows = signals.result?.rows || [];
   const visible = rows.filter(row => (!signals.exchange || row.exchange === signals.exchange) &&
+    (!signals.market || row.market === signals.market) &&
     (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount));
   const sameRows = signalCharts.session && visible.length === signals.visibleRows.length &&
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
@@ -718,7 +729,8 @@ function closeSignalCharts(keepExpanded = false) {
   signalCharts.preloaded = 0;
   for (const [detail, mount] of signalCharts.mounted) {
     if (keepExpanded && !detail.hidden) {
-      if (mount.ready && !detail.querySelector(".signal-chart-mount").dataset.chartRetry) continue;
+      if (mount.ready && !signals.visibleRows[mount.index].chart_pending &&
+          !detail.querySelector(".signal-chart-mount").dataset.chartRetry) continue;
       reopen.push({index: mount.index, detail});
     }
     removeSignalChart(detail);
@@ -796,25 +808,37 @@ function updateSignalStatus(visibleCount) {
   if (signals.error) status.textContent = signals.error;
   else if (signals.loading) status.textContent = hosted ? "Collecting signals through GitHub Actions…" : "Collecting signals from Telegram…";
   else if (signals.result) {
-    const {rows, requested, loadedExchange, loadedAction, loadedTickerCount} = signals.result;
-    const {exchange, action, tickerCount} = signals;
+    const {rows, requested, loadedExchange, loadedMarket, loadedAction, loadedTickerCount} = signals.result;
+    const {exchange, market, action, tickerCount} = signals;
     const filters = [];
     if (exchange && exchange !== loadedExchange) filters.push(exchange);
+    if (market && market !== loadedMarket) filters.push(market);
     if (action && action !== loadedAction) filters.push(action + "s");
     if (tickerCount && tickerCount !== loadedTickerCount) filters.push(tickerCount + "-ticker");
     if (filters.length && !visibleCount) {
       status.textContent = "No matching signals in the loaded results. Use Load signals to fetch them.";
       return;
     }
-    const scope = (loadedExchange ? loadedExchange + " " : "") + (loadedTickerCount ? loadedTickerCount + "-ticker " : "") +
+    const scope = (loadedExchange ? loadedExchange + " " : "") + (loadedMarket ? loadedMarket + " " : "") +
+      (loadedTickerCount ? loadedTickerCount + "-ticker " : "") +
       (loadedAction ? loadedAction.toLowerCase() + " " : "");
     const total = `${number(rows.length)} ${scope}${rows.length === 1 ? "signal" : "signals"}`;
     const summary = filters.length ? `Showing ${number(visibleCount)} of ${total} · ${filters.join(" · ")}` : total;
     if (rows.length < requested) {
       status.textContent = (filters.length ? summary + ". " : "") +
-        `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals with CryptoListing.ws charts in the available history.`;
-    } else status.textContent = `${summary} · Newest first` + (signals.pending ? " · Checking for new posts…" : "");
+        `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals with charts in the available history.`;
+    } else {
+      status.textContent = `${summary} · Newest first`;
+      if (signals.pending) status.textContent += signals.pending.refreshCharts ? " · Updating charts…" : " · Checking for new posts…";
+    }
   } else status.textContent = "";
+}
+
+function syncSignalMarket() {
+  const market = byId("signal-market");
+  market.parentElement.hidden = signals.exchange !== "Coinbase";
+  if (market.parentElement.hidden) signals.market = "";
+  market.value = signals.market;
 }
 
 async function signalsPage(version) {
@@ -828,12 +852,13 @@ async function signalsPage(version) {
         const rows = mergeSignalRows(saved.rows);
         signals.count = String(query?.count || rows.length || 20);
         signals.exchange = query?.exchange || "";
+        signals.market = query?.market || "";
         signals.action = query?.action || "";
         signals.tickerCount = query?.ticker_count || "";
         const key = signalLookupKey();
         if (savedLookup(key)?.runId !== runId) rememberLookup(key, rows, runId);
         signals.result = {rows: rows.slice(0, query.count), runId, requested: query.count, loadedExchange: signals.exchange,
-          loadedAction: signals.action, loadedTickerCount: signals.tickerCount};
+          loadedMarket: signals.market, loadedAction: signals.action, loadedTickerCount: signals.tickerCount};
         signals.error = "";
         signalCharts.measurementsById.clear();
       }
@@ -842,10 +867,13 @@ async function signalsPage(version) {
       announce(`Could not open the saved signals. ${message(error)}`);
     }
   } else if (!hosted && !signals.pending) restoreLocalSignals();
-  main.innerHTML = title("Listing Signals", "Expand a row for its CryptoListing.ws chart. Click a message to open Telegram, another field to copy it, or empty space to open the 10-second candle viewer.") +
+  main.innerHTML = title("Listing Signals", "Expand a row for its chart. Click a message to open Telegram, another field to copy it, or empty space to open the 10-second candle viewer.") +
     `<div class="signal-controls"><form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
     <div><label class="field-name" for="signal-exchange">Exchange</label><select id="signal-exchange"></select></div>
+    <div hidden><label class="field-name" for="signal-market">Market</label><select id="signal-market">
+      <option value="">All</option><option value="Roadmap">Roadmap</option>
+    </select></div>
     <div><label class="field-name" for="signal-action">Signal type</label><select id="signal-action">
       <option value="">All</option><option value="Listing">Listings</option><option value="Delisting">Delistings</option>
     </select></div>
@@ -867,6 +895,7 @@ async function signalsPage(version) {
     .map(exchange => `<option value="${esc(exchange)}">${esc(exchange)}</option>`).join("");
   for (const [id, field] of Object.entries(signalFilterFields)) byId(id).value = signals[field];
   byId("signal-profit-method").value = signals.profitMethod;
+  syncSignalMarket();
   updateSignalResults();
 }
 
@@ -884,21 +913,26 @@ async function loadSignals() {
   const key = signalLookupKey();
   const cached = savedLookup(key);
   const rows = cached?.rows || [];
-  const pending = {key, count};
+  // Revisit recent Coinbase posts until their chart has finished collecting.
+  const refreshCharts = rows.some(row => row.chart_pending);
+  const pending = {key, count, refreshCharts};
   signals.pending = pending;
   signals.loading = rows.length < count;
   if (!rows.length) updateSignalStatus();
   try {
-    const {exchange, action, tickerCount} = signals;
-    const scope = {requested: count, loadedExchange: exchange, loadedAction: action, loadedTickerCount: tickerCount};
+    const {exchange, market, action, tickerCount} = signals;
+    const scope = {requested: count, loadedExchange: exchange, loadedMarket: market, loadedAction: action, loadedTickerCount: tickerCount};
     const params = new URLSearchParams({count});
     if (exchange) params.set("exchange", exchange);
+    if (market) params.set("market", market);
     if (action) params.set("action", action);
     if (tickerCount) params.set("ticker_count", tickerCount);
     if (rows.length) {
       // Show the saved slice immediately while checking both ends of each channel.
       signals.result = {...scope, rows: rows.slice(0, count), runId: cached.runId, savedAt: Date.now()};
       updateSignalResults();
+    }
+    if (rows.length && !refreshCharts) {
       params.set("cached_count", rows.length);
       for (const row of rows) {
         const channel = row.action.toLowerCase();
@@ -913,9 +947,9 @@ async function loadSignals() {
     const path = `/api/signals?${params}`;
     const next = hosted ? await hosted.request(path, undefined, signalCacheVersion) : await request(path);
     if (signals.pending !== pending) return;
-    const merged = rows.length ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
-    if (!rows.length || next.rows.length) rememberLookup(key, merged, next.runId);
-    fresh = !cached;
+    const merged = rows.length && !refreshCharts ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
+    if (!rows.length || refreshCharts || next.rows.length) rememberLookup(key, merged, next.runId);
+    fresh = !cached || refreshCharts;
     if (fresh) signalCharts.measurementsById.clear();
     signals.result = {...scope, rows: merged.slice(0, count), runId: next.runId, savedAt: Date.now()};
     cacheSignals(true);
@@ -1230,6 +1264,7 @@ document.addEventListener("change", event => {
     document.querySelector(`[data-source="${CSS.escape(input.dataset.source)}"]`)?.focus();
   } else if (Object.hasOwn(signalFilterFields, input.id)) {
     signals[signalFilterFields[input.id]] = input.value;
+    if (input.id === "signal-exchange") syncSignalMarket();
     signals.error = "";
     cacheSignals();
     updateSignalResults();

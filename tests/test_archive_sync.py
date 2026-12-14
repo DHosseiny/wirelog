@@ -54,7 +54,7 @@ class GithubArchive:
         if path == "/git/trees":
             new = self.trees[body["base_tree"]].copy()
             for entry in body["tree"]:
-                new[entry["path"]] = self.blobs[entry["sha"]]
+                new[entry["path"]] = entry["content"].encode() if "content" in entry else self.blobs[entry["sha"]]
             key = next((name for name, old in self.trees.items() if old == new), f"tree{len(self.trees)}")
             self.trees[key] = new
             return Reply({"sha": key}, 201)
@@ -154,6 +154,34 @@ def test_missing_archive_branch_never_falls_back_to_main(archive, tmp_path):
     with pytest.raises(ArchiveError, match="archive branch is missing"):
         archive.publish(tmp_path, "123", results=True)
     assert not archive.session.blobs
+
+
+def test_signal_lookup_publishes_new_charts_atomically_and_reuses_saved_ones(archive, tmp_path, monkeypatch):
+    chart = b'{"mk":{"q":0.001}}'
+    (tmp_path / "cb1-new.json").write_bytes(chart)
+    (tmp_path / "cb1-old.json").write_bytes(chart)
+    archive.session.files["signal-charts/cb1-old.json"] = chart
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output", lambda *args, **kwargs: "cb1-new.json\n")
+    data = b'{"rows":[{"chart_key":"cb1-new"},{"chart_key":"cb1-old"},{"exchange":"Upbit"}]}'
+    archive.session.race = True
+    archive.publish_signals(data, "654", tmp_path)
+    assert archive.session.files["signals/654.json"] == data
+    assert archive.session.files["signal-charts/cb1-new.json"] == chart
+    assert archive.session.files["signal-charts/cb1-old.json"] == chart
+    assert "jobs/456/job.json" in archive.session.files
+    with pytest.raises(ArchiveError, match="Missing signal chart"):
+        archive.publish_signals(b'{"rows":[{"chart_key":"missing"}]}', "655", tmp_path)
+    assert "signals/655.json" not in archive.session.files
+
+
+def test_slow_signal_lookup_keeps_a_completed_chart_from_another_run(archive, tmp_path, monkeypatch):
+    complete = b'{"tk":"CARDS","us":123,"mk":{"q":0.001},"stats":{"coverage_s":86400}}'
+    archive.session.files["signal-charts/cb1-old.json"] = complete
+    (tmp_path / "cb1-old.json").write_text('{"tk":"CARDS","us":123,"encours":true,"stats":{"coverage_s":2}}')
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output", lambda *args, **kwargs: "cb1-old.json\n")
+    archive.publish_signals(b'{"rows":[{"chart_key":"cb1-old","chart_pending":true}]}', "656", tmp_path)
+    assert archive.session.files["signal-charts/cb1-old.json"] == complete
+    assert json.loads(archive.session.files["signals/656.json"])["rows"] == [{"chart_key": "cb1-old"}]
 
 
 def test_rejects_invalid_paths(archive, tmp_path):

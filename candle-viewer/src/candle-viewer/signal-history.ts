@@ -1,0 +1,235 @@
+import { readBinanceCandles, readBinanceTradeCandles } from "./binance.js";
+import { aggregateTenSecondCandles, AppError, candleBucketStart, createCandleService, normalizeCoin, type Candle } from "./candles.js";
+import { decodeListingHistory } from "./cryptolisting-chart.js";
+import { getListingDocuments } from "./cryptolisting.js";
+import { readFuturesSecondCandles } from "./futures-trades.js";
+import { readLbankFuturesPrints } from "./lbank-volume.js";
+import { getSpotTradeCandles } from "./spot-trades.js";
+import type { TimedTrade, TradeCapture } from "./trade-candles.js";
+
+export interface SignalHistory {
+  venue: string;
+  venueLabel: string;
+  symbol: string;
+  trades: TimedTrade[];
+  seconds: Candle[];
+  tens: Candle[];
+  minutes: Candle[];
+  incomplete?: true;
+  resolutionSeconds?: number;
+}
+
+type Market = "spot" | "futures";
+type Exchange = "LBank" | "Binance";
+
+function usable(bar: Candle) {
+  return bar.complete && !bar.partial && (bar.volume === null || Number(bar.volume) > 0);
+}
+
+// Require observations either side of the announcement. A candle crossing it cannot
+// establish whether any trades occurred after time zero.
+function spans(bars: Candle[], width: number, anchor: number) {
+  return bars.some(bar => bar.time + width <= anchor && bar.time + width >= anchor - 60)
+    && bars.some(bar => bar.time >= anchor && bar.time <= anchor + 60);
+}
+
+function resolution(history: SignalHistory, anchorMs: number) {
+  const { trades, seconds, tens, minutes } = history;
+  if (trades.some(t => t.timeMs % 1000 !== 0 && Math.abs(t.timeMs - anchorMs) <= 60_000)
+    && trades.some(t => t.timeMs <= anchorMs && t.timeMs >= anchorMs - 60_000)
+    && trades.some(t => t.timeMs > anchorMs && t.timeMs <= anchorMs + 60_000)) return 0;
+  if (spans(seconds, 1, anchorMs / 1000)) return 1;
+  if (spans(tens, 10, anchorMs / 1000)) return 10;
+  if (spans(minutes, 60, anchorMs / 1000)) return 60;
+  return Infinity;
+}
+
+function emptyHistory(exchange: Exchange, market: Market, symbol: string): SignalHistory {
+  const spot = market === "spot";
+  return {
+    venue: exchange.toLowerCase() + (spot ? "_spot" : "_perp"),
+    venueLabel: exchange + (spot ? " Spot" : " Futures"), symbol,
+    trades: [], seconds: [], tens: [], minutes: [],
+  };
+}
+
+export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSnapshot = readFuturesSecondCandles) {
+  const lbank = createCandleService(fetcher, clock, undefined, { allowSpotOpenOutsideRange: true });
+
+  return async function readHistory(input: string, anchorMs: number): Promise<SignalHistory | null> {
+    // Telegram supplies a bare asset. The viewer also accepts a USDT pair, whose
+    // suffix would silently turn a ticker such as SUSDT into a different asset.
+    if (/USDT$/i.test(input)) return null;
+    let coin: string;
+    try { coin = normalizeCoin(input); }
+    catch (error) {
+      if (error instanceof AppError && error.status === 400) return null;
+      throw error;
+    }
+    const now = clock();
+    if (!Number.isFinite(anchorMs) || anchorMs <= 0 || anchorMs >= now) return null;
+    const target = Math.floor(anchorMs / 1000);
+    const minute = candleBucketStart(target, 60);
+    const lastMinute = Math.min(minute + 86_400, candleBucketStart(Math.floor(now / 1000), 60) - 60);
+    const firstMinute = minute - 72 * 60;
+    const splitMinute = firstMinute + 760 * 60;
+    const lbankSpot = emptyHistory("LBank", "spot", coin.toLowerCase() + "_usdt");
+    const lbankFutures = emptyHistory("LBank", "futures", coin + "USDT");
+    const binanceSpot = emptyHistory("Binance", "spot", coin + "USDT");
+    const binanceFutures = emptyHistory("Binance", "futures", coin + "USDT");
+    const direct = [lbankFutures, lbankSpot, binanceFutures, binanceSpot];
+    const probed = new Map<SignalHistory, { from: number; to: number }>();
+    let failedProbe = false;
+
+    async function readMinutes(source: SignalHistory, from: number, to: number) {
+      if (from > to) return [];
+      const market = source.venue.endsWith("_perp") ? "futures" : "spot";
+      if (source.venue.startsWith("binance_")) {
+        return (await readBinanceCandles(coin, market, "1m", from, to, now, fetcher, 12_000)).filter(usable);
+      }
+      const window = await lbank(coin, { endTime: to, count: (to - from) / 60 + 1 }, "1m", market);
+      if (source === lbankFutures && from === firstMinute) source.symbol = window.symbol;
+      if (window.symbol !== source.symbol) return [];
+      return window.candles.filter(usable);
+    }
+
+    async function prints(source: SignalHistory, from: number, to: number) {
+      const capture: TradeCapture = { trades: [] };
+      let bars: Candle[];
+      if (source === lbankSpot) {
+        bars = await getSpotTradeCandles(source.symbol, from, to, now, fetcher, 1, capture);
+      } else if (source === lbankFutures) {
+        bars = await readLbankFuturesPrints(source.symbol, from, to, now, fetcher, capture);
+      } else {
+        const market = source === binanceFutures ? "futures" : "spot";
+        bars = await readBinanceTradeCandles(coin, market, 1, from * 1000,
+          Math.min(now, (to + 1) * 1000 - 1), now, fetcher, capture);
+      }
+      return { ...capture, seconds: bars.filter(usable) };
+    }
+
+    // Probe the announcement first so a busy pre-roll cannot exhaust the readers' page budgets.
+    async function probe(source: SignalHistory) {
+      let from = target - 60;
+      let window = await prints(source, from, target + 60).catch(() => undefined);
+      if (!window || (window.coveredTo !== undefined && window.coveredTo <= target && window.seconds.length)) {
+        from = target - (window ? 2 : 10);
+        window = await prints(source, from, target + 10).catch(error => {
+          failedProbe = true;
+          throw error;
+        });
+      }
+      probed.set(source, { from, to: window.coveredTo ?? target + 60 });
+      source.seconds = window.seconds;
+      if (window.trades.some(t => t.timeMs % 1000 !== 0)) source.trades = window.trades;
+    }
+
+    const checkedMinutes = new Set<SignalHistory>();
+    async function startMinutes(source: SignalHistory) {
+      if (checkedMinutes.has(source)) return;
+      source.minutes = await readMinutes(source, firstMinute, Math.min(lastMinute, splitMinute - 60));
+      checkedMinutes.add(source);
+    }
+
+    async function recentFutures() {
+      await startMinutes(lbankFutures);
+      // The public futures snapshots contain only the latest 100 and 50 executions.
+      // Active minutes prove the snapshot has rolled past an older announcement.
+      if (!lbankFutures.minutes.length && lastMinute >= minute + 60) return;
+      const later = lbankFutures.minutes.filter(bar => bar.time > target + 60 && Number(bar.volume) > 0).length;
+      if (later >= 100) return;
+      await probe(lbankFutures).catch(() => undefined);
+      if (later >= 50 || resolution(lbankFutures, anchorMs) <= 1) return;
+      lbankFutures.seconds = (await futuresSnapshot(lbankFutures.symbol, target - 60, target + 60, now)).filter(usable);
+    }
+
+    await Promise.allSettled([probe(lbankSpot), recentFutures()]);
+    const candidates: SignalHistory[] = [lbankFutures, lbankSpot];
+    const best = () => candidates.reduce((a, b) => resolution(b, anchorMs) < resolution(a, anchorMs) ? b : a);
+    if (resolution(best(), anchorMs) > 0) {
+      // The archive's minute bars can span an earlier announcement and its 24-hour follow-up.
+      const documents = await getListingDocuments(coin, target - 86_400, target + 72 * 60, fetcher);
+      const references = documents.map(({ raw }) => decodeListingHistory(raw, coin, now))
+        .filter(row => row !== undefined)
+        .sort((a, b) => Number(b.venue.endsWith("_perp")) - Number(a.venue.endsWith("_perp")));
+      candidates.push(...references);
+    }
+    if (resolution(best(), anchorMs) > 0) {
+      await Promise.allSettled([probe(binanceFutures), probe(binanceSpot)]);
+      candidates.push(binanceFutures, binanceSpot);
+    }
+    if (resolution(best(), anchorMs) > 1) {
+      const bars = await readBinanceCandles(coin, "spot", "1s", target - 60, target + 60, now, fetcher, 12_000).catch(() => []);
+      if (bars.length) {
+        binanceSpot.seconds = bars.filter(usable);
+        probed.set(binanceSpot, { from: target - 60, to: target + 60 });
+      }
+    }
+    if (resolution(best(), anchorMs) > 10) {
+      const results = await Promise.allSettled(direct.map(startMinutes));
+      if (results.every(r => r.status === "rejected")) throw new AppError("Could not retrieve signal market history.");
+    }
+    const selected = best();
+    selected.resolutionSeconds = resolution(selected, anchorMs);
+    if (!Number.isFinite(selected.resolutionSeconds)) return null;
+    if (failedProbe && selected.resolutionSeconds > 0) selected.incomplete = true;
+    if (selected.resolutionSeconds > 0) selected.trades = [];
+    if (!direct.includes(selected)) return selected;
+
+    // Lock every subsequent range to the winning venue and instrument, including volume.
+    async function extend<T>(load: () => Promise<T>, empty: (result: T) => boolean) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const result = await load();
+          if (!empty(result) || attempt === 1) return result;
+        } catch { /* Retry a transient failure once before keeping the available ranges. */ }
+      }
+      selected.incomplete = true;
+      return null;
+    }
+
+    async function extendSeconds(from: number, to: number) {
+      to = Math.min(to, Math.floor(now / 1000) - 1);
+      if (from > to) return;
+      if (selected === binanceSpot) {
+        const bars = await extend(() => readBinanceCandles(coin, "spot", "1s", from, to, now, fetcher, 12_000),
+          rows => !rows.length);
+        if (bars) selected.seconds.push(...bars.filter(usable));
+        return;
+      }
+      // Dense trade windows can run out of pages. Resume after the last verified second.
+      for (let window = 0; window < 3; window++) {
+        const data = await extend(() => prints(selected, from, to), result => !result.seconds.length);
+        if (!data) return;
+        selected.seconds.push(...data.seconds);
+        if (selected.trades.length) selected.trades.push(...data.trades);
+        if (data.coveredTo === undefined || data.coveredTo >= to || data.coveredTo < from) return;
+        from = data.coveredTo + 1;
+      }
+      selected.incomplete = true;
+    }
+    async function fillSeconds() {
+      const covered = probed.get(selected);
+      if (!covered || selected === lbankFutures || !selected.seconds.length) return;
+      const windows = [extendSeconds(target - 180, covered.from - 1)];
+      for (let from = covered.to + 1; from < target + 3600; from += 900) {
+        windows.push(extendSeconds(from, Math.min(from + 899, target + 3599)));
+      }
+      await Promise.all(windows);
+      selected.trades.sort((a, b) => a.timeMs - b.timeMs);
+      selected.seconds.sort((a, b) => a.time - b.time);
+    }
+    const minuteWindow = (from: number, to: number) => from > to ? [] :
+      extend(() => readMinutes(selected, from, to), bars => !bars.length);
+    const [older, newer] = await Promise.all([
+      selected.minutes.length ? selected.minutes : minuteWindow(firstMinute, Math.min(lastMinute, splitMinute - 60)),
+      minuteWindow(splitMinute, lastMinute),
+      fillSeconds(),
+    ]);
+    selected.minutes = [...older ?? [], ...newer ?? []];
+    selected.tens = aggregateTenSecondCandles(selected.seconds, now, target).filter(usable);
+    return selected;
+  };
+}
+
+export const readSignalHistory = createSignalHistory();
