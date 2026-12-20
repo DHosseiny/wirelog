@@ -1,8 +1,5 @@
 import re
-from datetime import datetime
 from urllib.parse import quote
-
-from bs4 import BeautifulSoup
 
 from .base import FeedError, Post
 
@@ -99,43 +96,6 @@ def _post(row):
         source_link=row.get("url") or "", important=_important(row),
         publisher=_publisher(row), tickers=_tickers(row), raw=row,
     )
-
-
-def fetch_post(native_id, http):
-    """Use Tree's story timestamp to retrieve the exact native history record."""
-    if not isinstance(native_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,512}", native_id):
-        raise FeedError("Invalid Tree News story ID.")
-    options = {"allow_redirects": False, "timeout": (4, 9)}
-    response = http.get(f"https://tree.news/news/story-{native_id}", **options)
-    if response.status_code in {301, 302, 307, 308}:
-        # Tree redirects story IDs to descriptive slugs on the same host.
-        path = response.headers.get("Location", "")
-        if not re.fullmatch(r"/news/[a-zA-Z0-9_-]+", path):
-            raise FeedError("Unexpected Tree News story redirect.")
-        response = http.get("https://tree.news" + path, **options)
-    if response.status_code != 200:
-        raise FeedError("Tree News story unavailable.")
-    soup = BeautifulSoup(response.content, "html.parser")
-    meta = soup.select_one('meta[property="article:published_time"][content]')
-    try:
-        published = datetime.fromisoformat(meta["content"] if meta else "")
-        if published.tzinfo is None:
-            raise ValueError("Missing timezone")
-        timestamp = round(published.timestamp() * 1000)
-    except (ValueError, OverflowError, OSError) as exc:
-        raise FeedError("Invalid Tree News story time.") from exc
-
-    # The static story is only a preview. History carries the source URL,
-    # complete text and original publisher along with the exact native ID.
-    params = {"before": timestamp + 1, "limit": 20, "sort": "-time"}
-    response = http.get(HISTORY, params=params, **options)
-    if response.status_code == 200:
-        rows = response.json()
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, dict) and str(row.get("_id")) == native_id and row.get("time") == timestamp:
-                    return _post(row)
-    raise FeedError("Tree News history did not confirm the linked story.")
 
 
 def _read(url, params, http):

@@ -1,5 +1,4 @@
 import json
-import re
 from pathlib import Path
 from urllib.parse import quote
 
@@ -10,7 +9,6 @@ from .base import FeedError, Post
 
 ARCHIVE = "https://api.odaily.news/api/v1/newsflash"
 GROUP_FEED = "https://web-api.odaily.news/newsflash/page"
-NEWSFLASH = "https://www.odaily.news/en/newsflash/"
 # Odaily's English menu mixes up groups 1, 3 and 7. Use their actual feed topics.
 _config = json.loads((Path(__file__).resolve().parents[1] / "static" / "odaily-filters.json").read_text(encoding="utf-8"))
 FILTERS = [(item["id"], item["label"]) for item in _config["filters"]]
@@ -45,45 +43,10 @@ def _post(row, group):
         raise FeedError(f"Odaily post {native_id} has an invalid importance value.")
     return Post(
         channel="odaily", native_id=str(native_id), timestamp=timestamp, text=text,
-        link=NEWSFLASH + quote(str(native_id), safe=""),
+        link="https://www.odaily.news/en/newsflash/" + quote(str(native_id), safe=""),
         source_link=row.get("sourceUrl" if group == "all" else "newsUrl") or "",
         important=important, raw=row,
     )
-
-
-def fetch_post(native_id, http):
-    """Fetch one English newsflash by ID, independently of the selected categories."""
-    if not isinstance(native_id, str) or not re.fullmatch(r"[1-9][0-9]*", native_id):
-        raise FeedError("Invalid Odaily newsflash ID.")
-    response = http.get(NEWSFLASH + native_id, allow_redirects=False, timeout=(4, 9))
-    if response.status_code != 200:
-        raise FeedError(f"Odaily newsflash {native_id} is unavailable.")
-    soup = BeautifulSoup(response.content, "lxml", from_encoding="utf-8")
-    # Read only the page's own detail object. The sidebar contains unrelated posts.
-    prefix = "self.__next_f.push("
-    for script in soup.find_all("script"):
-        text = (script.string or "").strip()
-        if not text.startswith(prefix) or "initData" not in text:
-            continue
-        try:
-            chunk = json.loads(text[len(prefix):].removesuffix(";").removesuffix(")"))
-            data, _ = json.JSONDecoder().raw_decode(chunk[1].split('"initData":', 1)[1].lstrip())
-            row = data["detail"]
-        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-            continue
-        if not isinstance(row, dict) or str(row.get("id")) != native_id:
-            continue
-        timestamp = row.get("publishTimestamp")
-        if type(timestamp) is not int or not 1_000_000_000_000 <= timestamp < 10_000_000_000_000:
-            raise FeedError(f"Odaily newsflash {native_id} has an invalid publication time.")
-        # Next.js splits long descriptions into separate chunks referenced by $<hex>.
-        if re.fullmatch(r"\$[0-9a-f]+", str(row.get("description"))):
-            body = soup.select_one("#newsflash-content")
-            if not body or not body.get_text(strip=True):
-                raise FeedError(f"Odaily newsflash {native_id} has no article body.")
-            row["description"] = body.decode_contents()
-        return _post(row, "detail")
-    raise FeedError(f"Odaily did not return newsflash {native_id}.")
 
 
 def _pages(group, cutoff, http):

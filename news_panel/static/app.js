@@ -1190,10 +1190,7 @@ async function loadRows(version, job) {
     }
     const columns = state.config.headers.map((label, i) => ({
       label: i === 1 ? `Post timestamp (${displayZone})` : label,
-      render: row => {
-        const note = i === 0 && row[11] ? `<div class="repost-note">${esc(row[11])}</div>` : "";
-        return note + tableCell(row[i], i);
-      },
+      render: row => tableCell(row[i], i),
     }));
     columns.splice(2, 0, {label: "Time interval", render: intervalCell});
     const headers = columns.map(column => `<th>${esc(column.label)}</th>`).join("");
@@ -1223,10 +1220,6 @@ function detailBody(job) {
     failed: job.ready ? "The collection is saved. Google Sheets export failed." : "Collection failed.",
   };
   const activity = activities[job.status] || progress.activity || statusNames[job.status] || job.status;
-  const originals = progress.originals;
-  const recovery = originals
-    ? `<p class="activity">Originals retrieved <strong>${number(originals.recovered)}</strong> · Reposts kept with a note <strong>${number(originals.kept)}</strong></p>`
-    : "";
   const retryable = job.ready && ["failed", "interrupted", "waiting_google"].includes(job.status);
   const retry = retryable && (hosted ? /^\d+$/.test(job.id) : state.google.connected) ? `<button type="button" class="secondary" data-action="export">Retry export</button>` : "";
   const rerun = !active.has(job.status) && sources.length ? `<button class="secondary" type="button" data-action="rerun">Run again</button>` : "";
@@ -1244,7 +1237,7 @@ function detailBody(job) {
     title(`Job ${jobLabel(job.id)}`, `Created ${created} ${displayZone}`, `<div class="actions">${runLink}${stamp(job.status)}${rerun}</div>`) + banner +
     `<div class="layout"><section class="panel"><div class="panel-head"><h2>Collection progress</h2><span class="counter">${number(progress.retries || 0)} ${(progress.retries || 0) === 1 ? "retry" : "retries"}</span></div>
     <dl class="job-facts"><div>${job.start_date ? `<dt>Date range (${displayZone})</dt><dd class="range-value">${esc(rangeLabel(job))}</dd>` : `<dt>Requested</dt><dd>${job.target == null ? "—" : number(job.target)}</dd>`}</div><div><dt>Examined</dt><dd>${number(scanned)}</dd></div><div><dt>Selected</dt><dd>${showSelected ? number(job.result_count ?? selected) : "—"}</dd></div></dl>
-    <p class="activity">${esc(activity)}</p>${recovery}<table class="channel-progress"><thead><tr><th>Source / filters</th><th>Examined</th><th>Selected</th></tr></thead><tbody>${sourceRows}</tbody></table></section>
+    <p class="activity">${esc(activity)}</p><table class="channel-progress"><thead><tr><th>Source / filters</th><th>Examined</th><th>Selected</th></tr></thead><tbody>${sourceRows}</tbody></table></section>
     <aside class="panel output-card"><h2>Job output</h2><p class="caption">${esc(description)}</p><div class="actions">${sheet}${google}${retry}</div>${outputs}<div id="action-error"></div></aside></div>`;
 }
 async function detail(version) {

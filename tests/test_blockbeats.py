@@ -53,41 +53,6 @@ class ArchiveHTTP:
         return self.responses[key]
 
 
-def detail_http(raw):
-    state = ('window.__NUXT__=(function(a,b){b[0]=a;return {data:[{id:"9",info:' + json.dumps(raw)
-             + ',languages:b}],error:null}}("en",Array(1)));')
-
-    def get(url, **kwargs):
-        assert url == "https://en.theblockbeats.news/flash/9"
-        assert kwargs == {"allow_redirects": False, "timeout": (4, 9)}
-        return SimpleNamespace(status_code=200, content=f"<script>{state}</script>".encode())
-
-    return SimpleNamespace(get=get)
-
-
-def test_fetch_post_reads_exact_english_flash_and_preserves_native_fields():
-    raw = record(9, ios=1, url="/inclusionid/?target=https%3A%2F%2Fexample.org%2Fnews")
-    post = blockbeats.fetch_post("9", detail_http(raw))
-    assert post.native_id == "9" and post.link == "https://en.theblockbeats.news/flash/9"
-    assert post.text == "Headline 9\n\nPublic text."
-    assert post.timestamp == raw["add_time"] * 1000 and post.important is True
-    assert post.source_link == "https://example.org/news" and post.raw == raw
-
-
-@pytest.mark.parametrize("raw", [
-    record(8), record(9, add_time="invalid"), record(9, add_time=0),
-    record(9, add_time=1700000000000), record(9, lang="cn"),
-])
-def test_fetch_post_rejects_mismatched_or_invalid_detail(raw):
-    with pytest.raises(FeedError):
-        blockbeats.fetch_post("9", detail_http(raw))
-
-
-def test_fetch_post_rejects_non_numeric_id_before_request():
-    with pytest.raises(FeedError):
-        blockbeats.fetch_post("9?other=10", None)
-
-
 def test_native_fields_cutoff_overlap_and_exhaustion():
     source_url = "https://x.com/publisher/status/123"
     original = record(9, ios=1, title="Token update", content='<p>One <b>two</b>.</p><p>Three.</p>'

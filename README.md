@@ -2,13 +2,9 @@
 
 Wirelog collects the latest N posts or every post in a date range across the sources and publisher filters you choose. Both dates are included, using fixed UTC+03:30. When the end date is today, collection stops at the time you start the job. Each run keeps its history entry, web table, raw UTF-8 text file per source, and native Google Sheet. Results are ordered newest first. An empty date range produces a Google Sheet with the column headers.
 
-When **Post source link** points to another post from a selected publisher, Wirelog keeps the original and skips the repost. If the original is missing, Wirelog uses the linked post ID to retrieve it directly, even from a category outside the selected filters. A verified original replaces the repost with its own text, links, publisher and publication time. Wirelog sorts the results again and fills any gaps left by duplicates.
-
-If Wirelog cannot verify the original or its publication time, or if it falls outside the requested dates, Wirelog keeps the repost and its timestamp. **Job history** shows the reason next to the message and a summary of how many originals were retrieved. In Google Sheets, hover over the **Post text** cell to see the reason. The message text and raw publisher data stay unchanged.
-
 Open a job in **Job history** to see the **Time interval** between each post and its original source in the Messages table. Intervals under a minute appear in seconds (`0.494s` or `45s`). Longer intervals include minutes and seconds (`1m 0s` or `2m 5s`). Hover over the interval to see the source time. A dash means the publication time is unavailable.
 
-Wirelog can read timestamps from X/Twitter posts, Discord messages, Truth Social posts and Tree News preview links, including in older jobs. New jobs also save source times supplied by Bitget. The Google Sheet keeps its original nine columns.
+Wirelog can read timestamps from X/Twitter posts, Discord messages, Truth Social posts and Tree News preview links, including in older jobs. New jobs also save source times supplied by Bitget or found by matching the source link to another post in the same job. The Google Sheet keeps its original nine columns.
 
 ## Listing signals
 

@@ -39,15 +39,6 @@ const row = (post, link) => ["Story", post, "Tree News", "https://tree.news/news
 const intervals = cells => cells.map(c => c[2].replace(/<[^>]+>/g, ""));
 
 for (const hosted of [false, true]) {
-  test(`${hosted ? "hosted" : "local"} shows why a repost was kept without altering the message`, async () => {
-    const story = row("2026-12-03T10:28:13.180Z", "https://www.odaily.news/en/newsflash/123");
-    const cells = await jobTable([story, [...story, null, null, "Repost kept because <original> is missing."]], hosted);
-    assert.doesNotMatch(cells[0][0], /repost-note/);
-    assert.match(cells[1][0], /repost-note.*Repost kept because &lt;original&gt; is missing\./);
-    assert.ok(cells[1][0].endsWith(cells[0][0]));
-    assert.deepEqual(cells[1].slice(1), cells[0].slice(1));
-  });
-
   test(`${hosted ? "hosted" : "local"} job history preserves milliseconds and switches to minutes at 60 seconds`, async () => {
     const source = Date.parse("2026-12-03T10:28:13.180Z");
     const rows = [0, 494, 59999, 60000, 125000, 3600001, -2000].map(delta =>

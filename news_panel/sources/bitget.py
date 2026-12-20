@@ -18,8 +18,8 @@ FLASH_SIZE = 30
 IMPORTANT_FLASH_SECTION = "12508313407365"
 
 
-def _api(http, path, payload, **options):
-    response = http.post(f"{API}/{path}", json=payload, **options)
+def _api(http, path, payload):
+    response = http.post(f"{API}/{path}", json=payload)
     body = response.json()
     if not isinstance(body, dict) or str(body.get("code")) not in {"200", "00000"}:
         raise FeedError(f"Bitget rejected {path}")
@@ -114,19 +114,6 @@ def _post(http, row, important=None, *, flash=False):
         important=important, publisher=data.get("sourceName") or "",
         tickers=tuple(dict.fromkeys(ticker for ticker in tickers if ticker)), raw=raw,
     )
-
-
-def fetch_post(native_id, http):
-    """Fetch the linked English post, bypassing the list's category filters."""
-    if not isinstance(native_id, str) or not re.fullmatch(r"[0-9]{1,32}", native_id):
-        raise FeedError("Invalid Bitget post ID")
-    data = _api(http, "news/detail", {"languageId": 0, "contentId": native_id},
-                allow_redirects=False, timeout=(4, 9))
-    if _id(data) != native_id or not re.fullmatch(r"[1-9][0-9]{12}", str(data.get("showTime"))):
-        raise FeedError("Bitget returned a different post or an invalid publication time")
-    if "contentText" not in data and "content" not in data:
-        raise FeedError("Missing Bitget article body")
-    return _post(http, data)
 
 
 def _flash(http, params, cutoff):
