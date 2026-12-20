@@ -206,7 +206,7 @@ const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.
 const defaultTickerLimit = "first_two";
 const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", tickerLimit: defaultTickerLimit,
   delayMs: 500, durationMinutes: 20,
-  trailingSeconds: 1, trailingBasis: "price", trailingSource: "shadows", tpSource: "shadows", profitMethod: "average",
+  trailingSeconds: 60, trailingBasis: "price", trailingSource: "shadows", tpSource: "shadows", profitMethod: "average",
   result: null, visibleRows: [], pending: null, loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-market": "market",
   "signal-action": "action", "signal-ticker-count": "tickerCount", "signal-ticker-limit": "tickerLimit"};
@@ -324,7 +324,7 @@ function restoreLocalSignals() {
   signals.tickerCount = saved.tickerCount || "";
   if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
   if (validSignalDuration(saved.durationMinutes)) signals.durationMinutes = saved.durationMinutes;
-  signals.trailingSeconds = saved.trailingSeconds === 60 ? 60 : 1;
+  signals.trailingSeconds = saved.trailingSeconds === 1 ? 1 : 60;
   signals.trailingBasis = saved.trailingBasis === "profit" ? "profit" : "price";
   signals.trailingSource = saved.trailingSource === "close" ? "close" : "shadows";
   signals.tpSource = saved.tpSource === "close" ? "close" : "shadows";
@@ -644,7 +644,7 @@ function updateSignalMetrics(detail, metrics, state = "unavailable", reset = fal
 
 function signalRow(row, index) {
   const at = postTimestamp(row.timestamp).slice(0, 19);
-  const params = new URLSearchParams({coin: row.ticker, at, interval: "10s"});
+  const params = new URLSearchParams({coin: row.ticker, at, interval: "1m"});
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
   const schedule = row.trade_times;
   const tradingTime = t => (schedule.qualifiers?.[t] === "on_or_after" ? "From " : "") + signalTime(t);
@@ -661,7 +661,7 @@ function signalRow(row, index) {
     aria-label="${provider} chart for ${esc(row.ticker)}" title="Show or hide ${provider} chart">
     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>`;
   return "<tr>" + cells.map((value, i) => {
-    const access = i === 4 ? `aria-label="Open 10-second chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
+    const access = i === 4 ? `aria-label="Open 1-minute chart for ${esc(row.ticker)} at ${esc(at)} ${displayZone}"` : 'tabindex="-1" aria-hidden="true"';
     const content = i === 0 ? `<div class="signal-summary">${toggle}<div>${signalMessage(row)}</div></div>`
       : `<span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span>`;
     let source = "";
@@ -1023,7 +1023,7 @@ async function signalsPage(version) {
       announce(`Could not open the saved signals. ${message(error)}`);
     }
   } else if (!hosted && !signals.pending) restoreLocalSignals();
-  main.innerHTML = title("Listing Signals", "Expand a row for its chart. Click a message to open Telegram, another field to copy it, or empty space to open the 10-second candle viewer.") +
+  main.innerHTML = title("Listing Signals", "Expand a row for its chart. Click a message to open Telegram, another field to copy it, or empty space to view 1-minute candles.") +
     `<div class="signal-controls"><form id="signals-form" class="signals-form"><div><label class="field-name" for="signal-count">Signal count</label>
     <div class="number-box"><input type="number" id="signal-count" min="1" step="1" required value="${esc(signals.count)}"></div></div>
     <div><label class="field-name" for="signal-exchange">Exchange</label><select id="signal-exchange"></select></div>
@@ -1454,7 +1454,7 @@ document.addEventListener("change", event => {
     cacheSignals();
     showTakeProfitChart();
   } else if (["signal-trailing-interval", "signal-trailing-basis", "signal-trailing-source"].includes(input.id)) {
-    if (input.id === "signal-trailing-interval") signals.trailingSeconds = input.value === "60" ? 60 : 1;
+    if (input.id === "signal-trailing-interval") signals.trailingSeconds = input.value === "1" ? 1 : 60;
     else if (input.id === "signal-trailing-source") signals.trailingSource = input.value === "close" ? "close" : "shadows";
     else signals.trailingBasis = input.value === "profit" ? "profit" : "price";
     cacheSignals();

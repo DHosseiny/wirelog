@@ -787,6 +787,8 @@ test("TP and trailing stops independently select closes or shadows for longs and
     assert.match(table, /id="signal-tp-heading"[^]*?id="signal-tp-source"[^]*?value="shadows" selected>Shadows</);
     assert.equal(tp(20), 0.20);
     assert.equal(tp(21), 0.15);
+    assert.equal(stop(10), 0.15);
+    panel.change("signal-trailing-interval", "1");
     assert.ok(Math.abs(stop(10) - (short ? 0.12 : 0.08)) < 1e-12);
     panel.change("signal-trailing-source", "close");
     assert.equal(stop(10), 0.15);
@@ -855,6 +857,7 @@ test("the profit selector switches TP and trailing stops together using only pri
   field("signal-count").value = "4";
   duration(1);
   await panel.submit();
+  panel.change("signal-trailing-interval", "1");
   panel.change("signal-trailing-source", "close");
   const timed = panel.profitCharts.at(-1);
   assert.ok(Math.abs(tp(20).profit - 0.0875) < 1e-12);
@@ -927,9 +930,10 @@ test("trailing stops average first sampled stop and timed exits for each display
   reports.get(4)(measurements[3]);
   const table = field("signals-results").innerHTML;
   assert.ok(table.indexOf('id="signal-trailing-plot"') > table.indexOf("</table>"));
-  assert.match(table, /id="signal-trailing-heading"[^]*?id="signal-trailing-interval"[^]*?value="1" selected>1 second<[^]*?value="60">1 minute</);
+  assert.match(table, /id="signal-trailing-heading"[^]*?id="signal-trailing-interval"[^]*?value="1">1 second<[^]*?value="60" selected>1 minute</);
   assert.equal(latest().points.length, 51);
   assert.equal(latest().displayedCount, 4);
+  panel.change("signal-trailing-interval", "1");
   check(0, (0.10 + 0.11 + 0) / 3, 3);
   check(10, (0.10 + 0.11 - 0.20) / 3, 3);
   check(12, (0.10 + 0.40 - 0.20) / 3, 3);  // 110 hits exactly 12% below 125.
@@ -961,6 +965,17 @@ test("trailing stops average first sampled stop and timed exits for each display
   assert.equal(requests, 1);
 });
 
+test("saved signals default to one minute unless a one-second interval was selected", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const saved = {version: schema, requested: 1, rows: [row]};
+  const storage = new Map([["wirelog.listingSignals", JSON.stringify(saved)]]);
+  const panel = await openPanel(false, storage, assert.fail);
+  assert.match(panel.document.getElementById("signals-results").innerHTML, /value="60" selected>1 minute</);
+  panel.change("signal-trailing-interval", "1");
+  const restored = await openPanel(false, storage, assert.fail);
+  assert.match(restored.document.getElementById("signals-results").innerHTML, /value="1" selected>1 second</);
+});
+
 test("minute trailing stops use only delayed minute closes for both the peak and the exit", async () => {
   // At +500 ms enter at 100. The first minute closes at 130, the second at 105,
   // and the third at 150. The move to 160 between minute closes must not raise the stop.
@@ -979,10 +994,11 @@ test("minute trailing stops use only delayed minute closes for both the peak and
   duration(3);
   await panel.submit();
   panel.change("signal-trailing-source", "close");
-  assert.equal(profit(23), 0.05);
-  panel.change("signal-trailing-interval", "60");
   assert.equal(profit(19), 0.05);
   assert.equal(profit(23), 0.50);
+  panel.change("signal-trailing-interval", "1");
+  assert.equal(profit(23), 0.05);
+  panel.change("signal-trailing-interval", "60");
   duration(1);
   assert.equal(profit(23), 0.30);
   panel.change("signal-exchange", "Upbit");
@@ -1015,6 +1031,7 @@ test("trailing stop basis switches between a price move and a giveback of peak p
   field("signal-count").value = String(rows.length);
   panel.input(Object.assign(field("signal-duration"), {valueAsNumber: 3, validity: {valid: true}}));
   await panel.submit();
+  panel.change("signal-trailing-interval", "1");
   panel.change("signal-trailing-source", "close");
   assert.match(field("signals-results").innerHTML, /id="signal-trailing-basis"[^]*?value="price" selected/);
   assert.equal(point(20).profit, average(0.40, 0.40));
@@ -1581,7 +1598,7 @@ for (const isHosted of [false, true]) {
     assert.equal(links.length, 10);
     assert.ok(links.every(Boolean), "Every cell has a separate chart link for its empty space");
     assert.equal(new Set(links.map(link => link[1])).size, 1);
-    assert.match(links[4][0], /aria-label="Open 10-second chart/);
+    assert.match(links[4][0], /aria-label="Open 1-minute chart/);
     const message = cells[0].match(/<a\b([^>]*\bclass="signal-message"[^>]*)>(.*?)<\/a>/s);
     const arrow = cells[0].match(/<a\b([^>]*\baria-label="Open announcement"[^>]*)>(.*?)<\/a>/s);
     const listing = cells[0].match(/<a\b([^>]*\baria-label="Open chart on CryptoListing.ws"[^>]*)>(.*?)<\/a>/s);
@@ -1631,7 +1648,7 @@ for (const isHosted of [false, true]) {
     const target = links[0][1].replaceAll("&amp;", "&");
     const [path, params] = target.split("?");
     assert.equal(path, isHosted ? "#candles" : "./candles/");
-    assert.deepEqual(Object.fromEntries(new URLSearchParams(params)), {coin: "甲", at: "2026-12-03T00:45:07", interval: "10s"});
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(params)), {coin: "甲", at: "2026-12-03T00:45:07", interval: "1m"});
     let returned;
     if (isHosted) {
       panel.location.hash = target;
