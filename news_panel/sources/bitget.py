@@ -111,7 +111,7 @@ def _post(http, row, important=None, *, flash=False):
         channel="bitget", native_id=native_id, timestamp=timestamp, text=text,
         link=f"{SITE}/news/{route}/{native_id}", source_link=source_link,
         source_timestamp=_origin_time(source_link, data, row),
-        important=important, publisher=data.get("sourceName") or "",
+        important=important, publisher=data.get("sourceName") or row.get("sourceName") or "",
         tickers=tuple(dict.fromkeys(ticker for ticker in tickers if ticker)), raw=raw,
     )
 

@@ -61,6 +61,13 @@ def test_source_timestamp_requires_a_matching_source_link():
     assert bitget._post(Stub(detail), item).source_timestamp == TIMESTAMP - 30_000
 
 
+def test_missing_detail_publisher_keeps_list_credit():
+    item = dict(record(12560606261939), sourceName="Odaily星球日报")
+    detail = dict(item, sourceName="")
+    del item["contentText"]
+    assert bitget._post(Stub(detail), item).publisher == "Odaily星球日报"
+
+
 def test_native_labels_and_tied_flash_pages():
     first, second = record(8), record(7, TIMESTAMP - 1)
     first["relatedCoins"] = "BTC, LLY"

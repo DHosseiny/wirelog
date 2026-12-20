@@ -54,6 +54,28 @@ def test_range_collects_all_sources_through_midnight_ties_with_fixed_offset():
     assert any(p["sources"]["tree"]["selected"] == 2 for p in reports)
 
 
+@pytest.mark.parametrize("channel, publisher", [
+    ("bitget", "  BLOCKbeats "), ("bitget", "odaily"), ("bitget", "Tree News"),
+    ("bitget", "Tree News (@TreeNewsFeed)"), ("tree", "Bitget"),
+])
+def test_range_excludes_reposts_even_if_only_one_stream_has_the_credit(channel, publisher):
+    created = millis("2026-12-01T12:00:00+00:00")
+    reports = []
+
+    def streams(filters, cutoff, http):
+        yield "flash", iter([[post(channel, "copy", cutoff)]])
+        credited = post(channel, "copy", cutoff, True)
+        credited.publisher = publisher
+        yield "important", iter([[credited]])
+
+    job = {"filters": {channel: ["crypto"]}, "target": None, "created": created,
+           "start_date": "2026-12-01", "end_date": "2026-12-01"}
+    result = collect(job, {channel: SimpleNamespace(streams=streams)}, None, reports.append,
+                     pytest.fail, lambda: None)
+    assert result == []
+    assert reports[-1]["sources"][channel] == {"seen": 1, "selected": 0}
+
+
 def test_today_range_uses_creation_time_and_can_be_empty():
     created = millis("2026-12-01T22:15:00+00:00")  # December 2 in UTC+03:30
     start = millis("2026-12-01T20:30:00+00:00")

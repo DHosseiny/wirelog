@@ -3,7 +3,7 @@ import threading
 from contextlib import closing
 from datetime import datetime
 
-from .sources.base import CHANNELS, DISPLAY_ZONE, FeedError, HTTP
+from .sources.base import CHANNELS, DISPLAY_ZONE, FeedError, HTTP, publisher_channel
 from .store import now
 
 
@@ -63,6 +63,7 @@ def collect(job, adapters, http, report, delay, check):
     progress = {"sources": {c: {"seen": 0, "selected": 0} for c in job["filters"]},
                 "retries": 0, "activity": "Opening publisher feeds"}
     readers, posts, top = [], {}, []
+    excluded = set()
     for channel, filters in job["filters"].items():
         def make(channel=channel, filters=filters):
             return dict(adapters[channel].streams(filters, cutoff, http))
@@ -89,15 +90,31 @@ def collect(job, adapters, http, report, delay, check):
             if p.timestamp > cutoff:
                 continue
             key = p.channel, str(p.native_id)
+            if key in excluded:
+                continue
+            counts = progress["sources"][p.channel]
+            if key not in posts:
+                counts["seen"] += 1
+            publisher = publisher_channel(p.publisher)
+            if publisher is not None and publisher != p.channel:
+                excluded.add(key)
+                # Another stream may have already supplied this ID without its credit.
+                previous = posts.pop(key, None)
+                if previous is not None:
+                    if target is not None:
+                        top = heapq.nlargest(target, (post.timestamp for post in posts.values()))
+                        heapq.heapify(top)
+                    elif previous.timestamp >= start:
+                        counts["selected"] -= 1
+                continue
             if key in posts:
                 if p.important is True and posts[key].important is not True:
                     posts[key] = p
                 continue
             posts[key] = p
-            progress["sources"][p.channel]["seen"] += 1
             if target is None:
                 if p.timestamp >= start:
-                    progress["sources"][p.channel]["selected"] += 1
+                    counts["selected"] += 1
             elif len(top) < target:
                 heapq.heappush(top, p.timestamp)
             elif p.timestamp > top[0]:

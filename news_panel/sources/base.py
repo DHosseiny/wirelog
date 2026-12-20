@@ -14,6 +14,26 @@ HEADERS = ["Post text", "Post timestamp (UTC+03:30)", "Post source channel", "Po
 CHANNELS = {"tree": "Tree News", "blockbeats": "BlockBeats", "odaily": "Odaily", "bitget": "Bitget"}
 
 
+def _publisher_key(name: str) -> str:
+    return "".join(name.casefold().split())
+
+
+# Match the entire publisher credit. For example, "THE STREET" is unrelated to Tree.
+_PUBLISHER_CHANNELS = {
+    **{_publisher_key(name): channel for channel, name in CHANNELS.items()},
+    "tree": "tree",
+    "treenews(@treenewsfeed)": "tree",
+    "odaily星球日报": "odaily",
+    "星球日报": "odaily",
+    "律动blockbeats": "blockbeats",
+    "blockbeats律动": "blockbeats",
+}
+
+
+def publisher_channel(publisher: str) -> str | None:
+    return _PUBLISHER_CHANNELS.get(_publisher_key(publisher)) if isinstance(publisher, str) else None
+
+
 def format_timestamp(epoch_ms: int) -> str:
     seconds, milliseconds = divmod(epoch_ms, 1000)
     when = datetime.fromtimestamp(seconds, DISPLAY_ZONE) + timedelta(milliseconds=milliseconds)

@@ -47,6 +47,29 @@ class OfflineSheets:
         return {"configured": False, "connected": False}
 
 
+@pytest.mark.parametrize("credited_first", [True, False])
+def test_bitget_skips_other_wirelog_publishers_before_counting_and_saving(tmp_path, credited_first):
+    def bitget(filters, cutoff, http):
+        repost = post("bitget", "12560606261939", cutoff)
+        repost.publisher = "Odaily星球日报"
+        repost.source_link = "https://www.odaily.news/zh-CN/newsflash/549108"
+        original = post("bitget", "original", cutoff - 1)
+        original.publisher = "Bitget"
+        external = post("bitget", "external", cutoff - 2)
+        external.publisher = "THE STREET"
+        flash = "flash", iter([[repost], [original, external]])
+        important = "important", iter([[post("bitget", repost.native_id, cutoff, True)]])
+        yield from (flash, important) if credited_first else (important, flash)
+
+    store = Store(tmp_path)
+    jid = store.create(2, {"bitget": ["crypto"]})
+    Worker(store, OfflineSheets(), {"bitget": SimpleNamespace(streams=bitget)}).process(store.claim())
+    assert store.get(jid)["progress"]["sources"]["bitget"] == {"seen": 3, "selected": 2}
+    assert [row[6] for row in store.rows(jid, 0, 10)] == ["original", "external"]
+    lines = store.raw_path(jid, "bitget").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["id"] for line in lines] == ["original", "external"]
+
+
 def test_job_continues_after_browser_closes_and_keeps_mixed_results(tmp_path):
     started, release = threading.Event(), threading.Event()
 
