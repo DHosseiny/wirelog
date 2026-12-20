@@ -223,7 +223,7 @@ window.wirelogHosted = (() => {
         if (!result.query.cached_count) count += page.rows.length;
         query = page.query;
       }
-      if (!query.base_run) return {rows: pages.reverse().flat(), query: {...result.query, count}, runId};
+      if (!query.base_run) return {...result, rows: pages.reverse().flat(), query: {...result.query, count}, runId};
     }
     return null;
   }

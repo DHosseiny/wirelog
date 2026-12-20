@@ -1480,6 +1480,48 @@ for (const isHosted of [false, true]) {
 }
 
 for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} reuses exhausted history and merges newer posts in the background`, async () => {
+    const requests = [], check = deferred(), localStore = new Map();
+    const replies = [{rows: [row], runId: "20"}, {rows: [], runId: "21"}, check.promise, {rows: []}];
+    const request = path => {
+      requests.push(new URL(path, "https://wirelog.test").searchParams);
+      return replies.shift();
+    };
+    const open = () => openPanel(hosted, new Map(), request, undefined, undefined, {localStore});
+    let panel = await open();
+    const field = id => panel.document.getElementById(id);
+    panel.change("signal-exchange", "Upbit");
+    field("signal-count").value = "1";
+    await panel.submit();
+    field("signal-count").value = "300";
+    await panel.submit();
+    assert.equal(requests[1].get("before_listing"), "42", "a larger request still checks older history once");
+
+    panel = await open();
+    panel.change("signal-exchange", "Upbit");
+    field("signal-count").value = "300";
+    const pending = panel.submit();
+    assert.equal(field("load-signals").disabled, false);
+    assert.equal(field("signal-count").disabled, false);
+    assert.match(field("signals-status").textContent, /Found 1 of 300.*Checking for new posts/);
+    assert.match(field("signals-results").innerHTML, /NewListingsFeed\/42/);
+    await panel.submit();
+    assert.equal(requests.length, 3, "the same check is already running");
+    assert.equal(requests[2].get("count"), "300");
+    assert.equal(requests[2].get("after_listing"), "42");
+    assert.equal(requests[2].has("before_listing"), false);
+    if (hosted) assert.equal(requests[2].get("base_run"), "21");
+    check.resolve({rows: [{...row, id: 43, timestamp: "2026-12-03T00:00:00Z"}], runId: "22"});
+    await pending;
+    assert.match(field("signals-results").innerHTML, /NewListingsFeed\/43[^]*NewListingsFeed\/42/);
+    assert.match(field("signals-status").textContent, /Found 2 of 300/);
+    assert.doesNotMatch(field("signals-status").textContent, /Checking|Collecting/);
+    await panel.submit();
+    assert.equal(requests[3].get("after_listing"), "43");
+    assert.equal(requests[3].get("cached_count"), "2");
+    assert.equal(requests[3].has("before_listing"), false);
+  });
+
   test(`${hosted ? "hosted" : "local"} keeps Load signals usable during a cached background check`, async () => {
     const check = deferred(), more = deferred();
     const replies = [{rows: [row]}, check.promise, more.promise];
@@ -1542,6 +1584,40 @@ for (const hosted of [false, true]) {
     if (hosted) assert.deepEqual(queries.map(q => q.get("base_run")), [null, "123", "123", "124", "125", "125"]);
   });
 }
+
+test("a short hosted archive restores immediately and keeps both feeds current", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const saved = {runId: "91", query: {count: 300, exchange: "Upbit", schema}, rows: [row, {...row, action: "Delisting"}]};
+  let params;
+  const panel = await openPanel(true, new Map(), async path => {
+    params = new URL(path, "https://wirelog.test").searchParams;
+    return {rows: []};
+  }, undefined, undefined, {latestSignals: async () => saved});
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = "300";
+  const pending = panel.submit();
+  assert.match(field("signals-status").textContent, /Found 2 of 300.*Checking for new posts/);
+  await pending;
+  assert.deepEqual(Object.fromEntries(params), {count: "300", exchange: "Upbit", cached_count: "2",
+    after_listing: "42", after_delisting: "42", base_run: "91"});
+});
+
+test("an empty cached query checks for new matches without starting over", async () => {
+  const requests = [];
+  const panel = await openPanel(true, new Map(), async path => {
+    requests.push(new URL(path, "https://wirelog.test").searchParams);
+    if (requests.length === 1) return {rows: [], empty_after: {listing: 40}, runId: "20"};
+    return {rows: [row], runId: "21"};
+  });
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = "300";
+  await panel.submit();
+  const pending = panel.submit();
+  assert.match(field("signals-status").textContent, /Found 0 of 300.*Checking for new posts/);
+  await pending;
+  assert.deepEqual(Object.fromEntries(requests[1]), {count: "300", action: "Listing", after_listing: "40"});
+  assert.match(field("signals-results").innerHTML, /NewListingsFeed\/42/);
+});
 
 test("missing fields and outdated table schemas discard the entire cached lookup before retry", async () => {
   const localStore = new Map(), paths = [];

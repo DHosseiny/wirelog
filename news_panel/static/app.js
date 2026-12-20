@@ -253,9 +253,9 @@ function savedLookup(key) {
   return null;
 }
 
-function rememberLookup(key, rows, runId) {
+function rememberLookup(key, rows, runId, exhausted, emptyAfter) {
   if (!validSignalRows(rows)) return;
-  const entry = {rows, runId, version: signalCacheVersion, savedAt: Date.now()};
+  const entry = {rows, runId, exhausted, emptyAfter, version: signalCacheVersion, savedAt: Date.now()};
   signalLookups.set(key, entry);
   try { localStorage.setItem(key, JSON.stringify(entry)); } catch { /* Keep the in-memory copy. */ }
 }
@@ -285,7 +285,10 @@ function restoreLocalSignals() {
     signals.result = saved;
     const key = signalLookupKey({exchange: saved.loadedExchange, market: saved.loadedMarket,
       action: saved.loadedAction, tickerCount: saved.loadedTickerCount});
-    if (!savedLookup(key)) rememberLookup(key, saved.rows);
+    const cached = savedLookup(key);
+    if (!cached || (cached.exhausted === undefined && cached.rows.length === saved.rows.length)) {
+      rememberLookup(key, saved.rows, undefined, saved.rows.length < saved.requested, saved.emptyAfter);
+    }
   } else {
     try { sessionStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
     try { localStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
@@ -880,7 +883,10 @@ function updateSignalStatus(visibleCount) {
         `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals with charts in the available history.`;
     } else {
       status.textContent = `${summary} · Newest first`;
-      if (signals.pending) status.textContent += signals.pending.refreshCharts ? " · Updating charts…" : " · Checking for new posts…";
+    }
+    if (signals.pending) {
+      const progress = signals.pending.refreshCharts ? "Updating charts…" : "Checking for new posts…";
+      status.textContent += (rows.length < requested ? " " : " · ") + progress;
     }
   } else status.textContent = "";
 }
@@ -907,7 +913,11 @@ async function signalsPage(version) {
         signals.action = query?.action || "";
         signals.tickerCount = query?.ticker_count || "";
         const key = signalLookupKey();
-        if (savedLookup(key)?.runId !== runId) rememberLookup(key, rows, runId);
+        const cached = savedLookup(key);
+        if (cached?.runId !== runId || cached?.exhausted === undefined) {
+          const newerOnly = (query.after_listing || query.after_delisting) && !query.before_listing && !query.before_delisting;
+          rememberLookup(key, rows, runId, rows.length < query.count || Boolean(newerOnly), saved.empty_after);
+        }
         signals.result = {rows: rows.slice(0, query.count), runId, requested: query.count, loadedExchange: signals.exchange,
           loadedMarket: signals.market, loadedAction: signals.action, loadedTickerCount: signals.tickerCount};
         signals.error = "";
@@ -962,14 +972,16 @@ async function loadSignals() {
   signals.error = "";
   let fresh = false;
   const key = signalLookupKey();
+  if (signals.pending?.key === key && signals.pending.count === count) return;
   const cached = savedLookup(key);
   const rows = cached?.rows || [];
   // Revisit recent Coinbase posts until their chart has finished collecting.
   const refreshCharts = rows.some(row => row.chart_pending);
   const pending = {key, count, refreshCharts};
   signals.pending = pending;
-  signals.loading = rows.length < count;
-  if (!rows.length) updateSignalStatus();
+  // Older caches have no exhaustion flag. Check their history once in the background.
+  signals.loading = !cached || (rows.length < count && cached.exhausted === false);
+  if (!cached) updateSignalStatus();
   try {
     const {exchange, market, action, tickerCount} = signals;
     const scope = {requested: count, loadedExchange: exchange, loadedMarket: market, loadedAction: action, loadedTickerCount: tickerCount};
@@ -978,31 +990,41 @@ async function loadSignals() {
     if (market) params.set("market", market);
     if (action) params.set("action", action);
     if (tickerCount) params.set("ticker_count", tickerCount);
-    if (rows.length) {
-      // Show the saved slice immediately while checking both ends of each channel.
+    if (cached) {
+      // Show the saved slice immediately while checking for changes.
       signals.result = {...scope, rows: rows.slice(0, count), runId: cached.runId, savedAt: Date.now()};
       updateSignalResults();
     }
-    if (rows.length && !refreshCharts) {
-      params.set("cached_count", rows.length);
+    if (cached && !refreshCharts) {
+      if (rows.length) params.set("cached_count", rows.length);
       for (const row of rows) {
         const channel = row.action.toLowerCase();
         if (!params.has("after_" + channel)) params.set("after_" + channel, row.id);
-        params.set("before_" + channel, row.id);
+        if (!cached.exhausted) params.set("before_" + channel, row.id);
       }
-      if (!action && (!params.has("after_listing") || !params.has("after_delisting"))) {
+      if (cached.exhausted) {
+        for (const channel of ["listing", "delisting"]) {
+          const cursor = cached.emptyAfter?.[channel];
+          if (cursor && !params.has("after_" + channel)) params.set("after_" + channel, cursor);
+        }
+      }
+      if (rows.length && !action && (!params.has("after_listing") || !params.has("after_delisting"))) {
         params.set("oldest", rows.at(-1).timestamp);
       }
-      if (hosted && cached.runId) params.set("base_run", cached.runId);
+      if (hosted && rows.length && cached.runId) params.set("base_run", cached.runId);
     }
     const path = `/api/signals?${params}`;
     const next = hosted ? await hosted.request(path, undefined, signalCacheVersion) : await request(path);
     if (signals.pending !== pending) return;
     const merged = rows.length && !refreshCharts ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
-    if (!rows.length || refreshCharts || next.rows.length) rememberLookup(key, merged, next.runId);
+    // A successful lookup that couldn't fill the request reached the end of history.
+    const exhausted = merged.length < count || (!refreshCharts && cached?.exhausted === true);
+    // Keep an unchanged archive from growing a chain of empty refreshes.
+    const unchanged = !refreshCharts && !next.rows.length && cached?.exhausted === exhausted;
+    rememberLookup(key, merged, unchanged ? cached.runId : next.runId, exhausted, next.empty_after);
     fresh = !cached || refreshCharts;
     if (fresh) signalCharts.measurementsById.clear();
-    signals.result = {...scope, rows: merged.slice(0, count), runId: next.runId, savedAt: Date.now()};
+    signals.result = {...scope, rows: merged.slice(0, count), runId: next.runId, emptyAfter: next.empty_after, savedAt: Date.now()};
     cacheSignals(true);
   } catch (error) {
     if (signals.pending === pending) signals.error = message(error);

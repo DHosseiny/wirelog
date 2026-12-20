@@ -14,7 +14,7 @@ Wirelog can read timestamps from X/Twitter posts, Discord messages, Truth Social
 
 Open **Listing Signals**, enter a count (default **20**), and choose an exchange and a **Signal type**. The default is **Listings**. Choose **Delistings** for removals or **All** to combine the [listings](https://t.me/s/NewListingsFeed) and [delistings](https://t.me/s/DelistingsFeed) feeds, newest first.
 
-**Ticker count** defaults to **All**. Choose **Single ticker** for headlines naming one coin or **Multi ticker** for headlines naming two or more distinct coins. Changing a filter updates the current rows immediately. **Load signals** shows the cached rows for that combination of filters and checks Telegram for newer posts. Wirelog skips posts without usable charts and searches older posts until it reaches the requested count or runs out of history.
+**Ticker count** defaults to **All**. Choose **Single ticker** for headlines naming one coin or **Multi ticker** for headlines naming two or more distinct coins. Changing a filter updates the current rows immediately. **Load signals** shows the cached rows for that combination of filters and checks Telegram for newer posts. Wirelog skips posts without usable charts and searches older posts until it reaches the requested count or runs out of history. Once it reaches the end, repeat loads show the available rows immediately and check for new posts in the background.
 
 Choosing **Coinbase** reveals a **Market** filter. **All** includes spot and futures listings, roadmap additions and spot and futures delistings. **Roadmap** includes only roadmap additions, which count as listings.
 

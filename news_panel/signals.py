@@ -190,7 +190,7 @@ def _fill_listing_details(row):
     return row
 
 
-def _feed_signals(http, exchange, action, charts, before=None, after=None, market=None):
+def _feed_signals(http, exchange, action, charts, first_page, before=None, after=None, market=None):
     url = f"https://t.me/s/{FEEDS[action]}"
     first_chart_day = min((slug[-10:] for slug in charts), default=None) if exchange else None
     seen = set()
@@ -209,6 +209,8 @@ def _feed_signals(http, exchange, action, charts, before=None, after=None, marke
                 raise SignalFeedError("Telegram is rate limiting requests. Try again later.") from exc
             raise SignalFeedError("Could not retrieve the Telegram channel. Try again.") from exc
         batch, older = _page(response.content, exchange, action)
+        if not before and older:
+            first_page[action.lower()] = older
         if older is not None and before is not None and older >= before:
             raise SignalFeedError("Telegram history pagination stopped advancing.")
         for row in sorted(batch, key=lambda row: row["id"], reverse=True):
@@ -264,17 +266,21 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
     with HTTP() as http, SignalCharts(chart_dir) as viewer, ThreadPoolExecutor(max_workers=4) as pool:
         charts = {} if exchange == "Coinbase" else _published_charts(http, exchange, action)
         recent, history = [], []
+        first_page = {}
         for kind in FEEDS:
             if (action and kind != action) or (market and kind != "Listing"):
                 continue
             if kind not in charts and exchange not in (None, "Coinbase"):
                 continue
             matches = charts.get(kind, set())
-            older = _feed_signals(http, exchange, kind, matches, before[kind], market=market)
             if after[kind]:
-                fresh = _feed_signals(http, exchange, kind, matches, after=after[kind], market=market)
+                fresh = _feed_signals(http, exchange, kind, matches, first_page, after=after[kind], market=market)
                 recent.extend(matching(fresh))
-            elif cached_count and oldest:
+                # An after cursor alone requests only posts newer than the cache.
+                if not before[kind]:
+                    continue
+            older = _feed_signals(http, exchange, kind, matches, first_page, before[kind], market=market)
+            if not after[kind] and cached_count and oldest:
                 # The combined cache may contain no posts yet from this channel.
                 boundary = datetime.fromisoformat(oldest)
                 for row in matching(older):
@@ -301,4 +307,8 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         append_matches(merge(*history, key=published, reverse=True), count - cached_count)
     fill_newlistings_detection_times(rows)
     fill_chart_detection_times(rows)
-    return {"rows": rows}
+    # A channel with no matches has no row ID to resume from. Recheck its
+    # latest page next time without walking all the older pages again.
+    for row in rows:
+        first_page.pop(row["action"].lower(), None)
+    return {"rows": rows, **({"empty_after": first_page} if first_page else {})}

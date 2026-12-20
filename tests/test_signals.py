@@ -273,6 +273,37 @@ def test_cached_lookup_collects_all_new_posts_before_filling_only_the_gap(tmp_pa
         assert calls.cursors == [None, 15, None, 15, 8]
 
 
+def test_exhausted_history_only_checks_for_newer_signals(tmp_path, monkeypatch):
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(15, "$ONE listed on Upbit spot"), before=15),
+        15: page(message(14, "$ONE listed on Upbit spot"), message(12, "$ONE listed on Upbit spot"), before=12),
+    })
+    params = {"count": 300, "exchange": "Upbit", "action": "Listing", "after_listing": 12, "cached_count": 5}
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        response = client.get("/api/signals", params=params)
+        assert [row["id"] for row in response.json()["rows"]] == [15, 14]
+        assert calls.cursors == [None, 15]
+        repeat = client.get("/api/signals", params={**params, "after_listing": 15, "cached_count": 7})
+        assert repeat.json()["rows"] == []
+        assert calls.cursors == [None, 15, None]
+
+
+def test_exhausted_channel_without_matches_can_resume_on_the_first_page(monkeypatch):
+    pages = {
+        None: page(message(15, "$ONE, $TWO listed on Upbit spot"), before=15),
+        15: page(message(10, "$ONE, $THREE listed on Upbit spot")),
+    }
+    calls = mock_feeds(monkeypatch, pages)
+    params = dict(count=300, exchange="Upbit", action="Listing", ticker_count="single")
+    empty = signals.collect_signals(**params)
+    assert empty == {"rows": [], "empty_after": {"listing": 15}}
+    assert calls.cursors == [None, 15]
+    pages[None] = page(message(16, "$ONE listed on Upbit spot"), before=16)
+    update = signals.collect_signals(**params, after_listing=empty["empty_after"]["listing"])
+    assert [row["id"] for row in update["rows"]] == [16]
+    assert calls.cursors == [None, 15, None]
+
+
 def test_cached_lookup_checks_both_channels_when_only_one_was_cached(monkeypatch):
     index = chart_index("upbit-spot-listing-one", "upbit-spot-delisting-two")
     calls = mock_feeds(monkeypatch, {
