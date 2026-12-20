@@ -164,6 +164,7 @@ td { padding: 14px 16px; border-top: 1px solid var(--line); vertical-align: midd
 .rows-table td:nth-child(3) { white-space: nowrap; }
 .result-link { font-size: inherit; font-weight: 500; }
 .post-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.repost-note { margin-bottom: 8px; padding: 6px 9px; border-radius: 4px; background: #f2efd9; color: #5a572e; font-size: 12px; }
 .post-text details summary { color: var(--green); cursor: pointer; }
 .results-scroll { max-height: 620px; }
 #messages-toggle { width: 40px; height: 40px; padding: 0; color: var(--green); }

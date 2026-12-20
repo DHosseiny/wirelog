@@ -42,6 +42,7 @@ class SimulatedGoogle:
         self.writes = []
         self.cells = {}
         self.grid = {}
+        self.notes = []
         self.sheet_id = "same-native-sheet"
 
     def post(self, url, json, **kwargs):
@@ -59,6 +60,10 @@ class SimulatedGoogle:
         if (method, url) == ("GET", base):
             return Reply({"sheets": [{"properties": {"sheetId": 10, "title": "Posts"}}]})
         if (method, url) == ("POST", base + ":batchUpdate"):
+            requests = kwargs["json"]["requests"]
+            if all("repeatCell" in item and item["repeatCell"]["fields"] == "note" for item in requests):
+                self.notes.extend(item["repeatCell"] for item in requests)
+                return Reply({})
             assert {"updateSpreadsheetProperties": {
                 "properties": {"timeZone": "Asia/Tehran"}, "fields": "timeZone"
             }} in kwargs["json"]["requests"]
@@ -136,3 +141,23 @@ def test_date_range_exports_every_saved_post_and_handles_empty_days(tmp_path, co
     assert sheets.grid["rowCount"] == max(2, count + 1)
     assert sheets.cells[1][0] == "Post text" and len(sheets.cells) == count + 1
     assert [sheets.cells[i + 2][6] for i in range(count)] == [post.native_id for post in posts]
+
+
+def test_repost_explanation_is_a_note_on_the_correct_text_cell_after_paging(tmp_path):
+    store = Store(tmp_path)
+    filters = {"tree": ["crypto"]}
+    jid = store.create(251, filters)
+    posts = [Post("tree", str(i), 1767258000000 - i, f"Story {i}", f"https://example.org/{i}")
+             for i in range(251)]
+    posts[-1].repost_note = "Repost kept because the original is unavailable."
+    store.save_results(jid, filters, posts)
+    sheets = SimulatedGoogle()
+    store.update(jid, sheet_id=sheets.sheet_id)
+    sheets.writes.append("prior write")
+    sheets.export(store, jid)
+    assert sheets.cells[252] == ["" if v is None else v for v in posts[-1].cells()]
+    assert sheets.notes == [{
+        "range": {"sheetId": 10, "startRowIndex": 251, "endRowIndex": 252,
+                  "startColumnIndex": 0, "endColumnIndex": 1},
+        "cell": {"note": posts[-1].repost_note}, "fields": "note",
+    }]

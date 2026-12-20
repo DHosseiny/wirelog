@@ -137,7 +137,14 @@ class GoogleSheets:
 
         batch, size, start = [HEADERS], 256, 1
         for offset in range(0, row_count, 250):
-            for saved_row in store.rows(jid, offset, 250):
+            notes = []
+            for index, saved_row in enumerate(store.rows(jid, offset, 250), start=offset + 1):
+                if len(saved_row) > 11 and saved_row[11]:
+                    notes.append({"repeatCell": {
+                        "range": {"sheetId": tab, "startRowIndex": index, "endRowIndex": index + 1,
+                                  "startColumnIndex": 0, "endColumnIndex": 1},
+                        "cell": {"note": saved_row[11]}, "fields": "note",
+                    }})
                 row = saved_row[:len(HEADERS)]  # Omit optional history-only metadata.
                 if any(isinstance(v, str) and len(v) > 50_000 for v in row):
                     raise ValueError(f"Post {row[6]} exceeds the Google Sheets cell limit. Its full text is saved locally.")
@@ -148,5 +155,7 @@ class GoogleSheets:
                     batch, size = [], 0
                 batch.append(["" if v is None else v for v in row])
                 size += row_size
+            if notes:
+                call("POST", base + ":batchUpdate", json={"requests": notes})
         if batch:
             write(start, batch)

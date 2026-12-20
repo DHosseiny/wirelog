@@ -24,6 +24,10 @@ def history_rows(posts):
             source_time = published.get(post.source_link)
         if source_time is not None:
             row.append(source_time)
+        if post.repost_note:
+            # Keep the optional source time and provider at indexes 9 and 10.
+            row.extend([None] * (11 - len(row)))
+            row.append(post.repost_note)
         yield row
 
 

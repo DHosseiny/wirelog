@@ -2,7 +2,9 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import requests
 
+from news_panel.originals import NOT_FOUND, OUTSIDE_RANGE, UNAVAILABLE
 from news_panel.sources.base import Post
 from news_panel.sources.post_links import post_key
 from news_panel.store import Store
@@ -116,3 +118,110 @@ def test_late_source_link_invalidates_an_earlier_copy_and_its_count_boundary(tmp
     store, job = run(tmp_path, {"tree": feed([[first, second, repost], [third]], [[linked]])}, target=2)
     assert store.rows(job["id"], 0, 10) == [second.cells(), third.cells()]
     assert job["progress"]["sources"]["tree"] == {"seen": 4, "selected": 2}
+
+
+def test_linked_original_replaces_full_post_reorders_and_moves_raw_record(tmp_path):
+    copy = Post("bitget", "1", 100, "Copy", "https://www.bitget.com/news/detail/1",
+                "https://www.odaily.news/zh-CN/newsflash/42?ref=share", raw={"id": 1})
+    other = Post("bitget", "2", 90, "Other", "https://www.bitget.com/news/detail/2", raw={"id": 2})
+    original = Post("odaily", "42", 80, "Original", "https://www.odaily.news/en/newsflash/42",
+                    "https://example.org/report", True, "Source", ("BTC",), {"id": 42})
+    odaily = feed([])
+    calls = []
+
+    def fetch(native_id, http):
+        calls.append(native_id)
+        return original
+
+    odaily.fetch_post = fetch
+    store, job = run(tmp_path, {"bitget": feed([[copy, other]]), "odaily": odaily}, target=2)
+    assert calls == ["42"]
+    assert store.rows(job["id"], 0, 10) == [other.cells(), original.cells()]
+    assert json.loads(store.raw_path(job["id"], "odaily").read_text()) == original.raw
+    assert json.loads(store.raw_path(job["id"], "bitget").read_text()) == other.raw
+    assert job["progress"]["originals"] == {"recovered": 1, "kept": 0}
+    assert job["progress"]["sources"]["odaily"] == {"seen": 1, "selected": 1}
+
+
+def test_shared_missing_source_is_fetched_once_and_duplicate_slots_refilled(tmp_path):
+    original = Post("tree", "x", 80, "Original", "https://tree.news/news/story-x")
+    copies = [Post("tree", str(i), 100 - i, "Copy", f"https://tree.news/news/story-{i}", original.link)
+              for i in range(3)]
+    older = Post("tree", "y", 70, "Older", "https://tree.news/news/story-y")
+    adapter = feed([copies, [original], [older]])
+    calls = []
+
+    def fetch(native_id, http):
+        calls.append(native_id)
+        return original
+
+    adapter.fetch_post = fetch
+    store, job = run(tmp_path, {"tree": adapter}, target=2)
+    assert calls == ["x"]
+    assert store.rows(job["id"], 0, 10) == [original.cells(), older.cells()]
+    assert job["progress"]["originals"] == {"recovered": 1, "kept": 0}
+
+
+@pytest.mark.parametrize("problem", ["timeout", "not_found", "unverified", "wrong_id", "wrong_link", "future"])
+def test_unavailable_original_keeps_repost_with_explanation_and_does_not_retry_job(tmp_path, problem):
+    copies = [Post("tree", str(i), 100 - i, "Copy", f"https://tree.news/news/story-{i}",
+                   "https://tree.news/news/story-x", raw={"id": i}, source_timestamp=75)
+              for i in range(2)]
+    adapter = feed([copies])
+    calls = []
+
+    def fetch(native_id, http):
+        calls.append(native_id)
+        if problem == "timeout":
+            raise requests.Timeout("publisher unavailable")
+        if problem == "not_found":
+            response = requests.Response()
+            response.status_code = 404
+            raise requests.HTTPError(response=response)
+        if problem == "unverified":
+            return None
+        return Post("tree", "z" if problem == "wrong_id" else "x",
+                    9_000_000_000_000 if problem == "future" else 60, "Title",
+                    copies[0].link if problem == "wrong_link" else copies[0].source_link)
+
+    adapter.fetch_post = fetch
+    store, job = run(tmp_path, {"tree": adapter}, target=2)
+    assert calls == ["x"]
+    assert job["progress"]["originals"] == {"recovered": 0, "kept": 2}
+    assert job["progress"]["retries"] == 0
+    reason = NOT_FOUND if problem == "not_found" else UNAVAILABLE
+    assert store.rows(job["id"], 0, 10) == [[*p.cells(), 75, None, reason] for p in copies]
+    saved = store.raw_path(job["id"], "tree").read_text().splitlines()
+    assert list(map(json.loads, saved)) == [p.raw for p in copies]
+
+
+def test_date_range_only_fetches_missing_selected_sources_and_respects_dates(tmp_path):
+    when = 1_735_689_600_000
+    original = Post("tree", "x", when, "Original", "https://tree.news/news/story-x")
+    copy = Post("tree", "a", when + 4, "Copy", "https://tree.news/news/story-a", original.link)
+    external = Post("tree", "b", when + 3, "External", "https://tree.news/news/story-b", "https://example.org")
+    outside = Post("tree", "c", when + 2, "Old", "https://tree.news/news/story-c", "https://tree.news/news/story-y")
+    self_link = Post("tree", "d", when + 1, "Self", "https://tree.news/news/story-d", "https://tree.news/news/story-d")
+    adapter = feed([[copy, external, outside, self_link], [original]])
+    calls = []
+
+    def fetch(native_id, http):
+        calls.append(native_id)
+        return Post("tree", "y", when - 86_400_000, "Prior day", outside.source_link)
+
+    adapter.fetch_post = fetch
+    store, job = run(tmp_path, {"tree": adapter})
+    assert calls == ["y"]
+    assert store.rows(job["id"], 0, 10) == [
+        external.cells(), [*outside.cells(), None, None, OUTSIDE_RANGE], self_link.cells(), original.cells()]
+
+
+def test_link_and_importance_from_different_feeds_survive_failed_lookup(tmp_path):
+    plain = Post("tree", "a", 100, "Copy", "https://tree.news/news/story-a", important=True)
+    linked = Post("tree", "a", 100, "Copy", plain.link, "https://tree.news/news/story-x")
+    adapter = feed([[plain]], [[linked]])
+    adapter.fetch_post = lambda native_id, http: None
+    store, job = run(tmp_path, {"tree": adapter}, target=1)
+    row, = store.rows(job["id"], 0, 10)
+    assert row[4:6] == [linked.source_link, True]
+    assert row[11] == UNAVAILABLE

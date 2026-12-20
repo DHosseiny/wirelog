@@ -21,14 +21,17 @@ FILTERS = [
     ("financing", "Financing"),
 ]
 _TAB_NAMES = dict(FILTERS, main="All")
+_IDENTIFIER = r"[a-zA-Z_$][a-zA-Z0-9_$]*"
 _NUXT = re.compile(
-    r"window\.__NUXT__\s*=\s*\(function\(([^()]*)\)\s*\{\s*return\s*(\{.*\})\s*\}"
-    r"\(((?:\"(?:\\.|[^\"\\])*\"|[^\"()])*)\)\s*\)\s*;?\s*$",
+    r"window\.__NUXT__\s*=\s*\(function\(([^()]*)\)\s*\{\s*"
+    rf"((?:{_IDENTIFIER}\[\d+\]={_IDENTIFIER};)*)"
+    r"return\s*(\{.*\})\s*\}"
+    r"\(((?:\"(?:\\.|[^\"\\])*\"|Array\(\d+\)|[^\"()])*)\)\s*\)\s*;?\s*$",
     re.DOTALL,
 )
-_IDENTIFIER = r"[a-zA-Z_$][a-zA-Z0-9_$]*"
 _TOKENS = re.compile(
     r'(?P<string>"(?:\\.|[^"\\])*")|(?P<null>\bvoid\s+0\b)|'
+    r'(?P<array>Array\(\d+\))|'
     r'(?P<number>-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)|'
     rf'(?P<key>{_IDENTIFIER})(?=\s*:)|(?P<value>{_IDENTIFIER})'
 )
@@ -40,6 +43,8 @@ def _literal(source, aliases):
         value = token.group()
         if token.lastgroup == "null":
             return "null"
+        if token.lastgroup == "array":
+            return "[]"
         if token.lastgroup == "key":
             return json.dumps(value)
         if token.lastgroup == "value" and value not in ("true", "false", "null"):
@@ -49,20 +54,30 @@ def _literal(source, aliases):
     return json.loads(_TOKENS.sub(replace, source))
 
 
+def _page_data(soup):
+    script = next(script.string for script in soup.find_all("script")
+                  if script.string and script.string.lstrip().startswith("window.__NUXT__"))
+    match = _NUXT.fullmatch(script.strip())
+    if not match:
+        raise ValueError("unrecognized page state")
+    names, assignments, state, args = match.groups()
+    values = dict(zip(names.split(","), _literal("[" + args + "]", {}), strict=True))
+    # Detail pages initialize the locale list using indexed references to other literals.
+    for array, index, item in re.findall(rf"({_IDENTIFIER})\[(\d+)\]=({_IDENTIFIER});", assignments):
+        if (not isinstance(values[array], list) or not isinstance(values[item], str)
+                or int(index) != len(values[array])):
+            raise ValueError("invalid page array")
+        values[array].append(values[item])
+    data = _literal(state, {key: json.dumps(value) for key, value in values.items()})
+    if data.get("error"):
+        raise ValueError("publisher reported an error")
+    return data["data"][0]
+
+
 def _read_archive(response, page):
     soup = BeautifulSoup(response.content, "lxml")
     try:
-        script = next(script.string for script in soup.find_all("script")
-                      if script.string and script.string.lstrip().startswith("window.__NUXT__"))
-        match = _NUXT.fullmatch(script.strip())
-        if not match:
-            raise ValueError("unrecognized archive state")
-        names, state, args = match.groups()
-        aliases = dict(zip(names.split(","), map(json.dumps, _literal("[" + args + "]", {})), strict=True))
-        data = _literal(state, aliases)
-        if data.get("error"):
-            raise ValueError("publisher reported an error")
-        archive = data["data"][0]
+        archive = _page_data(soup)
         if int(archive["page"]) != page or int(archive["loadedPage"]) != page:
             raise ValueError("publisher returned a different archive page")
         menu = [item["name"] for item in archive["menuList"]]
@@ -115,6 +130,26 @@ def _post(raw):
         )
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise FeedError(f"BlockBeats: invalid newsflash {raw.get('article_id')!r} ({exc})") from exc
+
+
+def fetch_post(native_id, http):
+    """Fetch one public English flash, including stories outside the selected tabs."""
+    native_id = str(native_id)
+    if not re.fullmatch(r"[1-9][0-9]*", native_id):
+        raise FeedError("Invalid BlockBeats flash ID")
+    response = http.get(f"{HOME}/flash/{native_id}", allow_redirects=False, timeout=(4, 9))
+    if response.status_code != 200:
+        raise FeedError(f"BlockBeats flash {native_id} is unavailable")
+    try:
+        detail = _page_data(BeautifulSoup(response.content, "lxml"))
+        raw = detail["info"]
+        if str(detail["id"]) != native_id or str(raw["article_id"]) != native_id:
+            raise ValueError("wrong flash ID")
+        if not re.fullmatch(r"[1-9][0-9]{9}", str(raw["add_time"])):
+            raise ValueError("invalid publication time")
+        return _post(raw)
+    except (ValueError, KeyError, TypeError, IndexError, StopIteration) as exc:
+        raise FeedError(f"BlockBeats flash {native_id}: invalid detail ({exc})") from exc
 
 
 def _pages(tab, cutoff, http):

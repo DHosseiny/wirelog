@@ -2,8 +2,10 @@ import heapq
 import threading
 from collections import defaultdict, deque
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 
+from .originals import recover
 from .sources.base import CHANNELS, DISPLAY_ZONE, FeedError, HTTP
 from .sources.post_links import post_key
 from .store import now
@@ -86,9 +88,15 @@ def _ordered_posts(readers, start, cutoff, progress, report, delay, check):
                 source = None
             if key in posts:
                 previous, previous_source = posts[key]
-                if p.important is not True or previous.important is True:
-                    p = previous
-                posts[key] = p, previous_source or source
+                # Retain the linked copy even when the importance flag
+                # came from another stream that omitted its source URL.
+                if previous_source or source:
+                    linked = previous if previous_source else p
+                    if previous.important is True or p.important is True:
+                        linked = replace(linked, important=True)
+                    posts[key] = linked, previous_source or source
+                elif p.important is True and previous.important is not True:
+                    posts[key] = p, None
                 continue
             posts[key] = p, source
             progress["sources"][p.channel]["seen"] += 1
@@ -120,6 +128,16 @@ def _select_posts(ordered, target):
     return selected
 
 
+def _refill(posts, ordered):
+    # A recovered original can also appear on a later page of the regular feed.
+    for key, post in posts.items():
+        source = post_key(post.source_link)
+        yield key, post, source if source != key else None
+    for key, post, source in ordered:
+        if key not in posts:
+            yield key, post, source
+
+
 def collect(job, adapters, http, report, delay, check):
     target, cutoff = job["target"], job["created"]
     start = 0
@@ -140,8 +158,18 @@ def collect(job, adapters, http, report, delay, check):
     report(progress)
     ordered = _ordered_posts(readers, start, cutoff, progress, report, delay, check)
     posts = _select_posts(ordered, target)
+    cache = {}
+    while recover(posts, adapters, http, start, cutoff, progress, report, check, cache):
+        # Several reposts can point to the same missing original. Refill the
+        # remaining places from the same feed cursors, without restarting.
+        posts = _select_posts(_refill(posts, ordered), target)
     if target is not None and len(posts) < target:
         raise FeedError(f"Selected feeds ran out after {len(posts):,} matching posts. Requested {target:,}.")
+    if cache:
+        progress["originals"] = {
+            "recovered": sum(key in posts and original is not None for key, (original, _) in cache.items()),
+            "kept": sum(bool(post.repost_note) for post in posts.values()),
+        }
     result = sorted(posts.values(), key=lambda p: (-p.timestamp, p.channel, str(p.native_id)))
     for counts in progress["sources"].values():
         counts["selected"] = 0
