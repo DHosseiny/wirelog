@@ -220,7 +220,11 @@ const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker",
   "currency", "announcement_url", "newlistings_url", "detected_at", "trade_times"];
 // Archived queries omit the default limit. A different default changes which coins were collected.
 const signalCacheVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields, "chart_key", defaultTickerLimit]);
+// The previous picker selected up to N coins. Its rows still identify the exact position,
+// but its query and history cursors mean something different.
+const coinsPerPostVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields, "chart_key", "2"]);
 const signalLookups = new Map();
+let previousSignalRows = [];
 
 function validSignalRows(rows) {
   return Array.isArray(rows) && rows.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
@@ -232,9 +236,12 @@ function validSignalDuration(minutes) {
   return Number.isInteger(minutes) && minutes >= 1 && minutes <= maxDurationMinutes;
 }
 
+function signalLookupSource() {
+  return hosted ? state.config.repository ?? null : "local";
+}
+
 function signalLookupKey({exchange, action, tickerCount, market = "", tickerLimit = defaultTickerLimit} = signals) {
-  return signalCacheKey + "." + JSON.stringify([hosted ? state.config.repository : "local",
-    exchange, action, tickerCount, market, tickerLimit]);
+  return signalCacheKey + "." + JSON.stringify([signalLookupSource(), exchange, action, tickerCount, market, tickerLimit]);
 }
 
 function signalPostCount(rows) {
@@ -254,13 +261,15 @@ function mergeSignalRows(rows) {
     (a.ticker_position ?? 1) - (b.ticker_position ?? 1));
 }
 
-function savedLookup(key) {
+function savedLookup(key, preview = false) {
   let entry = signalLookups.get(key);
   try {
     const stored = JSON.parse(localStorage.getItem(key));
     if (stored && (!entry || stored.savedAt >= entry.savedAt)) entry = stored;
   } catch { /* Storage is optional. */ }
+  if (entry?.version === coinsPerPostVersion) return preview && validSignalRows(entry.rows) ? entry : null;
   if (entry?.version === signalCacheVersion && validSignalRows(entry.rows)) return entry;
+  if (preview) return null;
   signalLookups.delete(key);
   try { localStorage.removeItem(key); } catch { /* Storage is optional. */ }
   return null;
@@ -274,7 +283,7 @@ function rememberLookup(key, rows, runId, exhausted, emptyAfter) {
 }
 
 function cacheSignals(freshLookup = false) {
-  if (hosted || !signals.result) return;
+  if (hosted || !signals.result || signals.result.preview) return;
   const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
     exchange: signals.exchange, market: signals.market, action: signals.action, tickerCount: signals.tickerCount,
     tickerLimit: signals.tickerLimit,
@@ -739,13 +748,30 @@ function syncSignalTickerLimit(rows) {
   picker.value = signals.tickerLimit;
 }
 
-function updateSignalResults(refresh = false) {
-  const rows = signals.result?.rows || [];
-  syncSignalTickerLimit(rows);
-  const visible = rows.filter(row => (!signals.exchange || row.exchange === signals.exchange) &&
+function matchingSignalRows(rows) {
+  return rows.filter(row => (!signals.exchange || row.exchange === signals.exchange) &&
     (!signals.market || row.market === signals.market) &&
     (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount) &&
     matchesTickerPosition(row, signals.tickerLimit));
+}
+
+function cachedSignalPreview(count) {
+  if (signalPostCount(signals.visibleRows) >= count) return firstSignalPosts(signals.visibleRows, count);
+  const keys = new Set(signalLookups.keys());
+  try {
+    for (let i = 0; i < localStorage.length; i++) keys.add(localStorage.key(i));
+  } catch { /* Storage is optional. */ }
+  const prefix = signalCacheKey + ".[" + JSON.stringify(signalLookupSource()) + ",";
+  const entries = [...keys].filter(key => key?.startsWith(prefix)).map(key => savedLookup(key, true))
+    .filter(Boolean).sort((a, b) => a.savedAt - b.savedAt);
+  const matches = matchingSignalRows(previousSignalRows).concat(entries.flatMap(entry => matchingSignalRows(entry.rows)));
+  return firstSignalPosts(mergeSignalRows(matches), count);
+}
+
+function updateSignalResults(refresh = false) {
+  const rows = signals.result?.rows || [];
+  syncSignalTickerLimit(rows);
+  const visible = matchingSignalRows(rows);
   const sameRows = signalCharts.session && visible.length === signals.visibleRows.length &&
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
   if (!sameRows || refresh) {
@@ -915,7 +941,11 @@ function updateSignalStatus() {
   status.classList.toggle("error-box", Boolean(signals.error));
   if (signals.error) status.textContent = signals.error;
   else if (signals.loading) status.textContent = hosted ? "Collecting signals through GitHub Actions…" : "Collecting signals from Telegram…";
-  else if (signals.result) {
+  else if (signals.result?.preview) {
+    const count = signalPostCount(signals.visibleRows);
+    status.textContent = `Showing ${number(count)} cached ${count === 1 ? "signal" : "signals"}`;
+    if (signals.pending) status.textContent += " · Checking for more matches…";
+  } else if (signals.result) {
     const {rows, requested, loadedExchange, loadedMarket, loadedAction, loadedTickerCount} = signals.result;
     const {exchange, market, action, tickerCount} = signals;
     const count = signalPostCount(rows);
@@ -964,6 +994,9 @@ async function signalsPage(version) {
     try {
       const saved = await hosted.latestSignals(signals.result?.runId);
       if (version !== state.version) return;
+      if (saved?.query?.schema === coinsPerPostVersion && validSignalRows(saved.rows)) {
+        previousSignalRows = saved.rows;
+      }
       if (saved && saved.query?.schema === signalCacheVersion && validSignalRows(saved.rows)) {
         const {runId, query} = saved;
         const rows = mergeSignalRows(saved.rows);
@@ -1038,14 +1071,17 @@ async function loadSignals() {
   if (signals.pending?.key === key && signals.pending.count === count) return;
   const cached = savedLookup(key);
   const rows = cached?.rows || [];
+  // Other queries can supply matching rows immediately, but only an exact lookup
+  // can prove how much history was checked or serve as the archived base run.
+  const preview = cached ? [] : cachedSignalPreview(count);
   const cachedCount = signalPostCount(rows);
   // Revisit recent Coinbase posts until their chart has finished collecting.
   const refreshCharts = rows.some(row => row.chart_pending);
   const pending = {key, count, refreshCharts};
   signals.pending = pending;
   // Older caches have no exhaustion flag. Check their history once in the background.
-  signals.loading = !cached || (cachedCount < count && cached.exhausted === false);
-  if (!cached) updateSignalStatus();
+  signals.loading = cached ? cachedCount < count && cached.exhausted === false : !preview.length;
+  if (signals.loading) updateSignalStatus();
   try {
     const {exchange, market, action, tickerCount, tickerLimit} = signals;
     const scope = {requested: count, loadedExchange: exchange, loadedMarket: market, loadedAction: action,
@@ -1056,9 +1092,10 @@ async function loadSignals() {
     if (action) params.set("action", action);
     if (tickerCount) params.set("ticker_count", tickerCount);
     if (tickerLimit !== defaultTickerLimit) params.set("ticker_limit", tickerLimit);
-    if (cached) {
+    if (cached || preview.length) {
       // Show the saved slice immediately while checking for changes.
-      signals.result = {...scope, rows: firstSignalPosts(rows, count), runId: cached.runId, savedAt: Date.now()};
+      signals.result = {...scope, rows: cached ? firstSignalPosts(rows, count) : preview, preview: !cached,
+        runId: cached?.runId, savedAt: Date.now()};
       updateSignalResults();
     }
     if (cached && !refreshCharts) {

@@ -93,7 +93,8 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
   const context = vm.createContext({document, window, location, URL, URLSearchParams, TextEncoder, AbortController, ResizeObserver, clearTimeout, setTimeout: () => 0,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
     sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val), removeItem: key => storage.delete(key)},
-    localStorage: {getItem: key => localStore.get(key) ?? null, setItem: (key, val) => localStore.set(key, val), removeItem: key => localStore.delete(key)},
+    localStorage: {get length() { return localStore.size; }, key: i => [...localStore.keys()][i] ?? null,
+      getItem: key => localStore.get(key) ?? null, setItem: (key, val) => localStore.set(key, val), removeItem: key => localStore.delete(key)},
     fetch: async path => Response.json(path === "/api/config" ? config :
       path === "/static/odaily-filters.json" ? null : await request(path)),
   });
@@ -330,6 +331,65 @@ test("a hosted All selection filters by exact position and leaves single-ticker 
   assert.deepEqual(visible(), [[628, "XYZ"]]);
   panel.change("signal-ticker-limit", "first_two");
   assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker_position), [1, 2]);
+});
+
+for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} previews saved coins across filters without borrowing history cursors`, async () => {
+    const options = {localStore: new Map()};
+    const check = deferred(), requests = [];
+    const [first, second] = bithumbCoins;
+    const replies = [{rows: [row, first, second], runId: "30"}, {rows: [first], runId: "31"}, check.promise, {rows: []}];
+    const open = () => openPanel(hosted, new Map(), path => {
+      requests.push(Object.fromEntries(new URL(path, "https://wirelog.test").searchParams));
+      return replies.shift();
+    }, undefined, undefined, options);
+    let panel = await open();
+    const field = id => panel.document.getElementById(id);
+    field("signal-count").value = "300";
+    panel.change("signal-action", "");
+    await panel.submit();
+    panel.change("signal-exchange", "Bithumb");
+    panel.change("signal-action", "Delisting");
+    panel.change("signal-ticker-count", "multi");
+    panel.change("signal-ticker-limit", "1");
+    await panel.submit();
+    panel = await open();
+    field("signal-count").value = "300";
+    panel.change("signal-exchange", "Bithumb");
+    panel.change("signal-action", "Delisting");
+    panel.change("signal-ticker-count", "multi");
+    const pending = panel.change("signal-ticker-limit", "2") || panel.submit();
+    assert.equal(field("load-signals").disabled, false);
+    assert.match(field("signals-status").textContent, /Showing 1 cached signal .*Checking for more matches/);
+    assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["CVC"]);
+    assert.deepEqual(requests[2], {count: "300", exchange: "Bithumb", action: "Delisting", ticker_count: "multi", ticker_limit: "2"});
+    check.resolve({rows: [{...second, id: 629, ticker: "NEW"}, second], runId: "32"});
+    await pending;
+    assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["NEW", "CVC"]);
+    await panel.submit();
+    assert.equal(requests[3].cached_count, "2");
+    assert.equal(requests[3].after_delisting, "629");
+    if (hosted) assert.equal(requests[3].base_run, "32");
+  });
+}
+
+test("the former two-coin archive supplies a preview of position two only", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const previous = JSON.parse(schema);
+  previous[previous.length - 1] = "2";
+  const saved = {runId: "11", query: {schema: JSON.stringify(previous), count: 300}, rows: bithumbCoins};
+  const check = deferred();
+  const panel = await openPanel(true, new Map(), () => check.promise, undefined, undefined, {latestSignals: async () => saved});
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = "300";
+  panel.change("signal-action", "Delisting");
+  panel.change("signal-ticker-limit", "2");
+  const pending = panel.submit();
+  assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["CVC"]);
+  assert.equal(field("signal-ticker-limit").disabled, false);
+  check.resolve({rows: []});
+  await pending;
+  assert.equal(field("signals-results").innerHTML, "");
 });
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
