@@ -221,23 +221,29 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
           volume = Number.isSafeInteger(volumes[i]) ? volume + volumes[i] : null;
           if (volume === 0) continue;
         }
-        if (price > 0) visit(ms, price * unit);
+        if (price > 0) visit(ms, price * unit, offset);
       }
     }
     const quotes = new Map(), barExtremes = [], sameTimeTrades = new Map();
     const best = doc.short ? Math.min : Math.max;
+    const worst = doc.short ? Math.max : Math.min;
     // At a shared timestamp prefer the finer close, then the last actual trade.
     for (const [tier, step] of [["d", 60], ["c", 30], ["b", 10], ["a", 1]]) {
       const bars = market[tier];
       if (!bars) continue;
       const volumes = bars.missingVolume ? null : bars.v;
       readPrices(bars.s, bars.c, volumes, step, (ms, price) => quotes.set(ms, price));
-      const extremes = doc.short ? bars.l : bars.h;
-      if (Array.isArray(extremes)) barExtremes.push({offsets: bars.s, extremes, volumes, step});
+      barExtremes.push({bars, volumes, step});
     }
     let lastTradeMs;
     readPrices(market.tr?.t, market.tr?.p, null, 0, (ms, price) => {
-      if (ms === lastTradeMs) sameTimeTrades.set(ms, best(sameTimeTrades.get(ms) ?? quotes.get(ms), price));
+      if (ms === lastTradeMs) {
+        const range = sameTimeTrades.get(ms);
+        sameTimeTrades.set(ms, {
+          best: best(range?.best ?? quotes.get(ms), price),
+          worst: worst(range?.worst ?? quotes.get(ms), price),
+        });
+      }
       quotes.set(ms, price);
       lastTradeMs = ms;
     });
@@ -276,6 +282,16 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       if (exitMs > entryMs && entryIndex === exitIndex) return null;
       return direction * (prices[exitIndex] - prices[entryIndex]) / prices[entryIndex];
     }
+    function readBarExtremes(entryMs, throughMs, column, visit) {
+      for (const {bars, volumes, step} of barExtremes) {
+        readPrices(bars.s, bars[column], volumes, step, (closeMs, price, offset) => {
+          // A bar straddling entry or the time limit can't establish when its high/low occurred.
+          // Use the original offset so consecutive fractional timestamps match exactly.
+          const openMs = doc.src === "candle-viewer" ? offset / 1000 : offset * 1000;
+          if (openMs >= entryMs) visit(closeMs, price, openMs);
+        }, throughMs);
+      }
+    }
     function takeProfitWindow(entryMs, exitMs) {
       if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
           entryMs < start || entryMs > end || exitMs < entryMs) return null;
@@ -285,21 +301,47 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       const entryPrice = prices[first];
       let peakPrice = entryPrice;
       for (let i = first + 1; i <= last; i++) {
-        peakPrice = best(peakPrice, sameTimeTrades.get(times[i]) ?? prices[i]);
+        peakPrice = best(peakPrice, sameTimeTrades.get(times[i])?.best ?? prices[i]);
       }
-      for (const {offsets, extremes, volumes, step} of barExtremes) {
-        readPrices(offsets, extremes, volumes, step, (closeMs, price) => {
-          // A bar straddling entry or the time limit can't establish when its high/low occurred.
-          if (closeMs - step * 1000 >= entryMs) peakPrice = best(peakPrice, price);
-        }, throughMs);
-      }
+      readBarExtremes(entryMs, throughMs, doc.short ? "l" : "h", (_, price) => {
+        peakPrice = best(peakPrice, price);
+      });
       return {
         peakProfit: Math.abs(peakPrice - entryPrice) / entryPrice,
         timeoutProfit: exitMs <= end ? direction * (prices[last] - entryPrice) / entryPrice : null,
       };
     }
+    function shadowCandles(entryMs, exitMs, seconds) {
+      const first = indexAt(entryMs), throughMs = Math.min(end, exitMs);
+      const profit = price => direction * (price - prices[first]) / prices[first];
+      const bucket = ms => Math.ceil((ms - entryMs) / (seconds * 1000));
+      const candles = new Map();
+      // Group trades and completed closes in time order, skipping empty intervals.
+      for (let i = first + 1; i < times.length && times[i] <= throughMs; i++) {
+        const key = bucket(times[i]), range = sameTimeTrades.get(times[i]);
+        let candle = candles.get(key);
+        if (!candle) {
+          candle = {previousMs: times[i - 1], best: -Infinity, worst: Infinity};
+          candles.set(key, candle);
+        }
+        candle.close = profit(prices[i]);
+        candle.best = Math.max(candle.best, range ? profit(range.best) : candle.close);
+        candle.worst = Math.min(candle.worst, range ? profit(range.worst) : candle.close);
+      }
+      function addShadow(ms, price, openMs) {
+        const candle = candles.get(bucket(ms));
+        // A wider bar can repeat an extreme from an interval already used to move the stop.
+        if (!candle || candle.previousMs > openMs) return;
+        const value = profit(price);
+        candle.best = Math.max(candle.best, value);
+        candle.worst = Math.min(candle.worst, value);
+      }
+      readBarExtremes(entryMs, throughMs, "h", addShadow);
+      readBarExtremes(entryMs, throughMs, "l", addShadow);
+      return candles.values();
+    }
     const firstUpdateMs = times.find(time => time > 0 && time <= end);
-    return {profitAt, takeProfitWindow, firstUpdateMs};
+    return {profitAt, takeProfitWindow, shadowCandles, firstUpdateMs};
   }
 
   function chartPrice(price) {

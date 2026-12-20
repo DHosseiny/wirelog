@@ -600,6 +600,77 @@ async function preloadMeasurement(doc) {
   return measurement;
 }
 
+test("TP and trailing stops independently select closes or shadows for longs and shorts", async () => {
+  for (const short of [false, true]) {
+    // At 500 ms enter at 100. The first and last candles straddle the trade window.
+    // In between, the price gains 20%, closes up 18%, dips to +6% and ends up 15%.
+    const column = gains => gains.map((gain, i) => (i ? 0 : 100) + (short ? -1 : 1) * (gain - (gains[i - 1] ?? 0)));
+    const best = column([80, 20, 19, 16, 80]), worst = column([-80, 0, 6, 15, -80]);
+    const measurement = await preloadMeasurement({short, stats: {p0: 100}, mk: {q: 1, a: {
+      s: [0, 1, 1, 57, 1], c: column([0, 18, 16, 15, 15]), h: short ? worst : best, l: short ? best : worst,
+    }}});
+    const storage = new Map(), mount = (_, data, signal, foreground, report) => report(measurement);
+    const panel = await openPanel(false, storage, async () => ({rows: [{...row, action: short ? "Delisting" : "Listing"}]}), mount);
+    const field = id => panel.document.getElementById(id);
+    const tp = target => panel.tpCharts.at(-1).points[target].profit;
+    const stop = percent => panel.trailingCharts.at(-1).points[percent].profit;
+    panel.change("signal-action", "");
+    field("signal-count").value = "1";
+    panel.input(Object.assign(field("signal-duration"), {valueAsNumber: 1, validity: {valid: true}}));
+    await panel.submit();
+    const table = field("signals-results").innerHTML;
+    assert.match(table, /id="signal-trailing-heading"[^]*?id="signal-trailing-source"[^]*?value="close" selected>Close</);
+    assert.match(table, /id="signal-tp-heading"[^]*?id="signal-tp-source"[^]*?value="shadows" selected>Shadows</);
+    assert.equal(tp(20), 0.20);
+    assert.equal(tp(21), 0.15);
+    assert.equal(stop(10), 0.15);
+    const timed = panel.profitCharts.at(-1), trailing = panel.trailingCharts.at(-1);
+    panel.change("signal-tp-source", "close");
+    assert.equal(tp(18), 0.18);
+    assert.equal(tp(20), 0.15);
+    assert.equal(panel.trailingCharts.at(-1), trailing);
+    const target = panel.tpCharts.at(-1);
+    panel.change("signal-trailing-source", "shadows");
+    assert.ok(Math.abs(stop(10) - (short ? 0.12 : 0.08)) < 1e-12);
+    panel.change("signal-trailing-interval", "60");
+    assert.equal(stop(10), 0.15, "the low and high in one candle have no known order");
+    panel.change("signal-trailing-basis", "profit");
+    assert.equal(stop(20), 0.16, "the close confirms a reversal after the peak");
+    assert.equal(panel.tpCharts.at(-1), target);
+    assert.equal(panel.profitCharts.at(-1), timed);
+    assert.equal(panel.preloads.length, 1);
+    const restored = await openPanel(false, storage, assert.fail, mount);
+    const restoredTable = restored.document.getElementById("signals-results").innerHTML;
+    assert.match(restoredTable, /id="signal-tp-source"[^]*?value="close" selected/);
+    assert.match(restoredTable, /id="signal-trailing-source"[^]*?value="shadows" selected/);
+    assert.equal(restored.tpCharts.at(-1).points[20].profit, 0.15);
+    assert.equal(restored.trailingCharts.at(-1).points[20].profit, 0.16);
+    panel.change("signal-trailing-source", "close");
+    panel.change("signal-tp-source", "shadows");
+    assert.equal(stop(20), 0.15);
+    assert.equal(tp(20), 0.20);
+  }
+});
+
+test("intrasecond trades count as shadows, and missing timeouts stay unpriced", async () => {
+  // Trades at the same timestamp touch 85 and 125 before returning to 100.
+  const measurement = await preloadMeasurement({mk: {q: 1, tr: {
+    t: [500000, 200000, 0, 0, 800000, 1000000], p: [100, -15, 40, -25, 10, -4],
+  }}});
+  const panel = await openPanel(false, new Map(), async () => ({rows: [row]}),
+    (_, data, signal, foreground, report) => report(measurement));
+  panel.document.getElementById("signal-count").value = "1";
+  await panel.submit();
+  panel.change("signal-trailing-source", "shadows");
+  const points = panel.trailingCharts.at(-1).points;
+  assert.deepEqual({...points[15]}, {profit: -0.15, tradeCount: 1});
+  assert.deepEqual({...points[16]}, {profit: null, tradeCount: 0});
+  assert.deepEqual({...panel.tpCharts.at(-1).points[25]}, {profit: 0.25, tradeCount: 1});
+  panel.change("signal-tp-source", "close");
+  assert.deepEqual({...panel.tpCharts.at(-1).points[10]}, {profit: 0.10, tradeCount: 1});
+  assert.deepEqual({...panel.tpCharts.at(-1).points[11]}, {profit: null, tradeCount: 0});
+});
+
 test("the profit selector switches TP and trailing stops together using only priced exits", async () => {
   // The fourth trade hits 20% and then drops to -10% before its data ends at two seconds.
   const measurements = await Promise.all([[100, 60, -20], [100, 5, -10], [100, 0, 0], [100, 20, -30]]

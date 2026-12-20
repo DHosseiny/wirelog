@@ -355,6 +355,21 @@ test("take-profit windows use post-entry trades, full candle extremes and the pr
   assert.equal((await lookup({mk: {q: 1}}))(0, 1000), null);
 });
 
+test("shadows keep adjacent fractional candle boundaries and skip empty or out-of-window wicks", async () => {
+  const doc = {src: "candle-viewer", stats: {p0: 100}, mk: {q: 1, a: {
+    s: [-0.123456, 1, 1, 1, 1], c: [100, 2, 1, 0, 0], v: [1, 0, 0, -1, 1],
+    h: [180, -75, 5, 70, 0], l: [20, 75, -5, -70, 0],
+  }}};
+  const {api, controller} = renderer(() => Response.json(doc));
+  let chart;
+  await api.preload([row], controller.signal, (_, measurement) => { chart = measurement; });
+  controller.abort();
+  const samples = seconds => Array.from(chart.shadowCandles(500, 4500, seconds),
+    ({best, worst, close}) => [best, worst, close]);
+  assert.deepEqual(samples(1), [[0, 0, 0], [0.05, -0.05, 0.02], [0.10, -0.10, 0.03]]);
+  assert.deepEqual(samples(60), [[0.10, -0.10, 0.03]]);
+});
+
 test("completed charts survive table resizing", async () => {
   const {api, controller, calls} = renderer(() => Response.json({tk: row.ticker, encours: false}));
   await api.preload([row], controller.signal);
