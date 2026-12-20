@@ -37,10 +37,12 @@ def test_recovers_exact_publisher_times_for_matching_unlinked_rows_in_one_reques
     calls = serve(monkeypatch, first + first + group + cp)
     rows = [signal("BFC", "2026-09-10T08:10:03+03:30"),
             signal("HEMI", "2026-09-08T10:25:33Z", ", $USELESS"), signal("CP", "2026-09-08T03:21:45Z")]
+    rows.append({**rows[1], "ticker": "USELESS"})
     detection.fill_newlistings_detection_times(rows)
     assert len(calls) == 1
     assert [row["detected_at"] for row in rows] == [
         "2026-09-10T04:40:02.810044Z", "2026-09-08T10:25:32.770336Z", "2026-09-08T03:21:45.248702Z",
+        "2026-09-08T10:25:32.770336Z",
     ]
     assert all(row["newlistings_url"] is None for row in rows)
 

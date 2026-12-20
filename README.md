@@ -16,9 +16,11 @@ Open **Listing Signals**, enter a count (default **20**), and choose an exchange
 
 **Ticker count** defaults to **All**. Choose **Single ticker** for headlines naming one coin or **Multi ticker** for headlines naming two or more distinct coins. Changing a filter updates the current rows immediately. **Load signals** shows the cached rows for that combination of filters and checks Telegram for newer posts. Wirelog skips posts without usable charts and searches older posts until it reaches the requested count or runs out of history. Once it reaches the end, repeat loads show the available rows immediately and check for new posts in the background.
 
+**Coins per post** defaults to **1**. Choose a number to include the first few distinct coins in headline order, or **All** to include every coin. Increasing the limit fetches extra coins when needed. **Signal count** counts posts. Each selected coin with a chart gets its own row and contributes separately to the calculations. For example, choosing **2** for a post about $AHT and $CVC shows **#1** for AHT and **#2** for CVC. If a coin lacks a chart, the remaining coins keep their original numbers.
+
 Choosing **Coinbase** reveals a **Market** filter. **All** includes spot and futures listings, roadmap additions and spot and futures delistings. **Roadmap** includes only roadmap additions, which count as listings.
 
-Wirelog also recognizes Bithumb spot listings, Binance spot, futures and Alpha 2.0, Upbit spot, and Robinhood asset additions. Each row keeps the full message and uses the first ticker. A dash in the Market column means the headline leaves the market unspecified.
+Wirelog also recognizes Bithumb spot listings, Binance spot, futures and Alpha 2.0, Upbit spot, and Robinhood asset additions. Each row keeps the full message. A dash in the Market column means the headline leaves the market unspecified.
 
 Coinbase charts use the [Candle viewer](#candle-viewer) setup and require price history on both sides of the announcement. Wirelog looks for trades first, then 1-second, 10-second and 1-minute candles. At equal resolution it prefers LBank, then CryptoListing.ws, then Binance, with futures preferred over spot on the same exchange. Each chart shows its source and pair and uses that market for both price and volume. When detection time is unknown, the chart marks the Telegram post time. Candle highs and lows have no exact peak time and do not contribute to peak-time medians. A delay shorter than the available resolution cannot supply an entry price.
 

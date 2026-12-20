@@ -3,7 +3,7 @@ import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -121,10 +121,12 @@ def create_app(root=None, sheets=None, adapters=None):
     def signals(count: int = Query(20, ge=1), exchange: str | None = None, action: str | None = None,
                 ticker_count: str | None = None, before_listing: int | None = None, before_delisting: int | None = None,
                 after_listing: int | None = None, after_delisting: int | None = None,
-                cached_count: int = 0, oldest: str | None = None, market: str | None = None):
+                cached_count: int = 0, oldest: str | None = None, market: str | None = None,
+                ticker_limit: int | Literal["all"] = 1):
         try:
             return collect_signals(count, exchange, action, ticker_count, before_listing, before_delisting,
-                                   after_listing, after_delisting, cached_count, oldest, market, root / "signal-charts")
+                                   after_listing, after_delisting, cached_count, oldest, market, root / "signal-charts",
+                                   ticker_limit)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except SignalFeedError as exc:

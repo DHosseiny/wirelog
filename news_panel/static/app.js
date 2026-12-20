@@ -203,11 +203,12 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", delayMs: 500, durationMinutes: 20,
+const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", tickerLimit: "1",
+  delayMs: 500, durationMinutes: 20,
   trailingSeconds: 1, trailingBasis: "price", trailingSource: "close", tpSource: "shadows", profitMethod: "average",
   result: null, visibleRows: [], pending: null, loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-market": "market",
-  "signal-action": "action", "signal-ticker-count": "tickerCount"};
+  "signal-action": "action", "signal-ticker-count": "tickerCount", "signal-ticker-limit": "tickerLimit"};
 const signalChartBatchSize = 20;
 const maxDurationMinutes = 24 * 60;
 const maxTakeProfitPercent = 300;
@@ -230,15 +231,26 @@ function validSignalDuration(minutes) {
   return Number.isInteger(minutes) && minutes >= 1 && minutes <= maxDurationMinutes;
 }
 
-function signalLookupKey({exchange, action, tickerCount, market = ""} = signals) {
+function signalLookupKey({exchange, action, tickerCount, market = "", tickerLimit = "1"} = signals) {
   return signalCacheKey + "." + JSON.stringify([hosted ? state.config.repository : "local",
-    exchange, action, tickerCount, market]);
+    exchange, action, tickerCount, market, tickerLimit]);
+}
+
+function signalPostCount(rows) {
+  return new Set(rows.map(signalPost)).size;
+}
+
+function firstSignalPosts(rows, count) {
+  const posts = new Set();
+  const end = rows.findIndex(row => posts.add(signalPost(row)).size > count);
+  return end < 0 ? rows : rows.slice(0, end);
 }
 
 function mergeSignalRows(rows) {
-  const posts = new Map(rows.map(row => [signalPost(row), row]));
-  return [...posts.values()].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp) ||
-    (a.action === b.action ? b.id - a.id : a.action === "Listing" ? -1 : 1));
+  const coins = new Map(rows.map(row => [signalCoinKey(row), row]));
+  return [...coins.values()].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp) ||
+    (a.action === b.action ? b.id - a.id : a.action === "Listing" ? -1 : 1) ||
+    (a.ticker_position ?? 1) - (b.ticker_position ?? 1));
 }
 
 function savedLookup(key) {
@@ -264,6 +276,7 @@ function cacheSignals(freshLookup = false) {
   if (hosted || !signals.result) return;
   const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
     exchange: signals.exchange, market: signals.market, action: signals.action, tickerCount: signals.tickerCount,
+    tickerLimit: signals.tickerLimit,
     delayMs: signals.delayMs, durationMinutes: signals.durationMinutes, trailingSeconds: signals.trailingSeconds,
     trailingBasis: signals.trailingBasis, trailingSource: signals.trailingSource, tpSource: signals.tpSource,
     profitMethod: signals.profitMethod});
@@ -284,10 +297,10 @@ function restoreLocalSignals() {
   if (saved.version === signalCacheVersion && validSignalRows(saved.rows)) {
     signals.result = saved;
     const key = signalLookupKey({exchange: saved.loadedExchange, market: saved.loadedMarket,
-      action: saved.loadedAction, tickerCount: saved.loadedTickerCount});
+      action: saved.loadedAction, tickerCount: saved.loadedTickerCount, tickerLimit: saved.loadedTickerLimit});
     const cached = savedLookup(key);
     if (!cached || (cached.exhausted === undefined && cached.rows.length === saved.rows.length)) {
-      rememberLookup(key, saved.rows, undefined, saved.rows.length < saved.requested, saved.emptyAfter);
+      rememberLookup(key, saved.rows, undefined, signalPostCount(saved.rows) < saved.requested, saved.emptyAfter);
     }
   } else {
     try { sessionStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
@@ -298,6 +311,7 @@ function restoreLocalSignals() {
   signals.market = saved.market || "";
   signals.action = saved.action ?? signals.action;
   signals.tickerCount = saved.tickerCount || "";
+  signals.tickerLimit = saved.tickerLimit || "1";
   if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
   if (validSignalDuration(saved.durationMinutes)) signals.durationMinutes = saved.durationMinutes;
   signals.trailingSeconds = saved.trailingSeconds === 60 ? 60 : 1;
@@ -312,6 +326,19 @@ function restoreLocalSignals() {
 function signalPost(row) {
   const channel = row.action === "Delisting" ? "DelistingsFeed" : "NewListingsFeed";
   return `${channel}/${query(row.id)}`;
+}
+
+function signalCoinKey(row) {
+  return `${signalPost(row)}/${row.ticker}`;
+}
+
+function coinsPerPost(limit) {
+  return limit === "all" ? Infinity : Number(limit ?? 1);
+}
+
+function needsMoreCoins() {
+  const loaded = coinsPerPost(signals.result?.loadedTickerLimit);
+  return coinsPerPost(signals.tickerLimit) > loaded && signals.visibleRows.some(row => row.ticker_count > loaded);
 }
 
 function signalMessage(row) {
@@ -329,7 +356,10 @@ function signalMessage(row) {
           <rect x="17.2" y="0" width="5.8" height="24" rx="2.6"/>
         </svg></a>`
     : "";
-  return `<a class="signal-message" href="https://t.me/${signalPost(row)}" ${newTab} title="Open message in Telegram">${esc(row.text)}</a> ` +
+  const position = esc(row.ticker_position ?? 1);
+  const prefix = row.ticker_count > 1
+    ? `<span class="signal-position" title="Coin ${position} of ${esc(row.ticker_count)}">#${position}</span> ` : "";
+  return prefix + `<a class="signal-message" href="https://t.me/${signalPost(row)}" ${newTab} title="Open message in Telegram">${esc(row.text)}</a> ` +
     `<span class="signal-actions">${arrow}${chartLink}<button class="signal-action signal-copy" type="button" data-copy-message aria-label="Copy message text" title="Copy message text">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
         <rect x="5.5" y="5.5" width="8" height="9" rx="1.5"/><path d="M10.5 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v7A1.5 1.5 0 0 0 3 11.5h.5"/>
@@ -550,7 +580,8 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
     }
     return {profit: tradeCount ? total / tradeCount : null, tradeCount};
   });
-  summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} signals with entry and exit data. ` +
+  const unit = signals.visibleRows.length > signalPostCount(signals.visibleRows) ? "coins" : "signals";
+  summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} ${unit} with entry and exit data. ` +
     "Each second averages trades with an exit price.";
   renderSignalProfitChart(plot, points, delayMs);
   signalCharts.exits = {trades, trailing: {close: closeStops, shadows: {}}, delayMs, deadlineMs, duration, displayedCount: measurements.length};
@@ -561,7 +592,7 @@ function updateSignalSummaries() {
   const groups = new Map(Object.values(peakColumns).map(period => [period, []]));
   const measurements = signals.visibleRows
     .filter(row => !(row.exchange === "Upbit" && row.action === "Listing" && row.ticker?.toUpperCase() === "RITUAL"))
-    .map(row => signalCharts.measurementsById.get(signalPost(row)));
+    .map(row => signalCharts.measurementsById.get(signalCoinKey(row)));
   const allTimes = [];
   for (const measurement of measurements) {
     if (!measurement) continue;
@@ -640,10 +671,10 @@ function signalTable(rows) {
   function summary(prefix, label, title) {
     return `<p title="${title}">${label}<br>
       <strong id="${prefix}-median">—</strong> · <span id="${prefix}-count">0 peak times</span><br>
-      <span title="Average return from the delayed entry to this peak time, long for listings and short for delistings. The count shows priced signals out of eligible signals.">Average profit <strong id="${prefix}-profit">—</strong></span></p>`;
+      <span title="Average return from the delayed entry to this peak time, long for listings and short for delistings. The count shows priced coins out of eligible coins.">Average profit <strong id="${prefix}-profit">—</strong></span></p>`;
   }
   return `<div class="caption signal-peak-summaries">
-    ${summary("signal-peak", "Total best peak time", "Median across all four Peak columns, counting each distinct peak time once per signal")}
+    ${summary("signal-peak", "Total best peak time", "Median across all four Peak columns, counting each distinct peak time once per row")}
     ${Object.entries(peakColumns).map(([header, period]) => summary(`signal-peak-${period}`,
       `Total best peak time (${header.replace("Peak ", "")})`, `Median elapsed time in the ${header} column for eligible signals`)).join("")}
     </div>
@@ -687,11 +718,26 @@ function matchesTickerCount(row, selection) {
   return selection === "single" ? count === 1 : count > 1;
 }
 
+function syncSignalTickerLimit(rows) {
+  const picker = byId("signal-ticker-limit");
+  picker.parentElement.hidden = signals.tickerCount === "single";
+  // Extend the initial choices for longer headlines, even if only one chart was loaded.
+  const max = rows.reduce((n, row) => Math.max(n, row.ticker_count || 1), 10);
+  const choices = Array.from({length: max}, (_, i) => i + 1);
+  const selected = Number(signals.tickerLimit);
+  if (selected > max) choices.push(selected);
+  picker.innerHTML = choices.map(n => `<option value="${n}">${n}</option>`).join("") + '<option value="all">All</option>';
+  picker.value = signals.tickerLimit;
+}
+
 function updateSignalResults(refresh = false) {
   const rows = signals.result?.rows || [];
+  syncSignalTickerLimit(rows);
+  const limit = coinsPerPost(signals.tickerLimit);
   const visible = rows.filter(row => (!signals.exchange || row.exchange === signals.exchange) &&
     (!signals.market || row.market === signals.market) &&
-    (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount));
+    (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount) &&
+    (row.ticker_position ?? 1) <= limit);
   const sameRows = signalCharts.session && visible.length === signals.visibleRows.length &&
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
   if (!sameRows || refresh) {
@@ -705,9 +751,9 @@ function updateSignalResults(refresh = false) {
         const detail = byId(`signal-chart-${index}`);
         // An expanded chart kept across a refresh still displays its own measurements.
         const retained = signalCharts.mounted.get(detail);
-        const post = signalPost(row);
-        if (retained && "measurement" in retained) signalCharts.measurementsById.set(post, retained.measurement);
-        const measurement = signalCharts.measurementsById.get(post);
+        const key = signalCoinKey(row);
+        if (retained && "measurement" in retained) signalCharts.measurementsById.set(key, retained.measurement);
+        const measurement = signalCharts.measurementsById.get(key);
         if (measurement !== undefined || sameRows) {
           const state = measurement === undefined ? "loading" : "unavailable";
           updateSignalMetrics(detail, measurement?.metrics, state, true);
@@ -718,7 +764,7 @@ function updateSignalResults(refresh = false) {
     }
     for (const {index, detail} of reopen) mountSignalChart(index, detail);
   }
-  updateSignalStatus(visible.length);
+  updateSignalStatus();
 }
 
 function preloadSignalCharts(rows, previousCount) {
@@ -801,9 +847,9 @@ function removeSignalChart(detail) {
 }
 
 function recordSignalMeasurement(index, measurement) {
-  const post = signalPost(signals.visibleRows[index]);
-  if (signalCharts.measurementsById.get(post) === measurement) return;
-  signalCharts.measurementsById.set(post, measurement);
+  const key = signalCoinKey(signals.visibleRows[index]);
+  if (signalCharts.measurementsById.get(key) === measurement) return;
+  signalCharts.measurementsById.set(key, measurement);
   updateSignalMetrics(byId(`signal-chart-${index}`), measurement?.metrics);
   updateSignalSummaries();
 }
@@ -811,13 +857,13 @@ function recordSignalMeasurement(index, measurement) {
 async function mountSignalChart(index, detail) {
   if (signalCharts.mounted.has(detail)) return;
   const row = signals.visibleRows[index];
-  const post = signalPost(row);
+  const key = signalCoinKey(row);
   const container = detail.querySelector(".signal-chart-mount");
   const controller = new AbortController();
   const mount = {index, controller, ready: false};
   signalCharts.mounted.set(detail, mount);
-  if (signalCharts.measurementsById.get(post) === null) {
-    signalCharts.measurementsById.delete(post);
+  if (signalCharts.measurementsById.get(key) === null) {
+    signalCharts.measurementsById.delete(key);
     updateSignalSummaries();
   }
   updateSignalMetrics(detail, null, "loading");
@@ -830,7 +876,7 @@ async function mountSignalChart(index, detail) {
     mount.ready = true;
   } catch (error) {
     if (!controller.signal.aborted) {
-      if (!signalCharts.measurementsById.has(post)) recordSignalMeasurement(index, null);
+      if (!signalCharts.measurementsById.has(key)) recordSignalMeasurement(index, null);
       failure(container, error);
       container.dataset.chartRetry = "true";
     }
@@ -851,7 +897,7 @@ async function toggleSignalChart(button) {
   }
 }
 
-function updateSignalStatus(visibleCount) {
+function updateSignalStatus() {
   const button = byId("load-signals");
   button.disabled = signals.loading;
   button.textContent = signals.loading ? "Loading…" : signals.error ? "Retry" : "Load signals";
@@ -864,6 +910,8 @@ function updateSignalStatus(visibleCount) {
   else if (signals.result) {
     const {rows, requested, loadedExchange, loadedMarket, loadedAction, loadedTickerCount} = signals.result;
     const {exchange, market, action, tickerCount} = signals;
+    const count = signalPostCount(rows);
+    const visibleCount = signalPostCount(signals.visibleRows);
     const filters = [];
     if (exchange && exchange !== loadedExchange) filters.push(exchange);
     if (market && market !== loadedMarket) filters.push(market);
@@ -876,17 +924,21 @@ function updateSignalStatus(visibleCount) {
     const scope = (loadedExchange ? loadedExchange + " " : "") + (loadedMarket ? loadedMarket + " " : "") +
       (loadedTickerCount ? loadedTickerCount + "-ticker " : "") +
       (loadedAction ? loadedAction.toLowerCase() + " " : "");
-    const total = `${number(rows.length)} ${scope}${rows.length === 1 ? "signal" : "signals"}`;
-    const summary = filters.length ? `Showing ${number(visibleCount)} of ${total} · ${filters.join(" · ")}` : total;
-    if (rows.length < requested) {
-      status.textContent = (filters.length ? summary + ". " : "") +
-        `Found ${number(rows.length)} of ${number(requested)} requested ${scope}signals with charts in the available history.`;
+    const total = `${number(count)} ${scope}${count === 1 ? "signal" : "signals"}`;
+    const filtered = visibleCount < count || filters.length;
+    const summary = filtered ? [`Showing ${number(visibleCount)} of ${total}`, ...filters].join(" · ") : total;
+    if (count < requested) {
+      status.textContent = (filtered ? summary + ". " : "") +
+        `Found ${number(count)} of ${number(requested)} requested ${scope}signals with charts in the available history.`;
     } else {
       status.textContent = `${summary} · Newest first`;
     }
+    if (signals.visibleRows.length > visibleCount) status.textContent += ` · ${number(signals.visibleRows.length)} coin rows`;
     if (signals.pending) {
       const progress = signals.pending.refreshCharts ? "Updating charts…" : "Checking for new posts…";
-      status.textContent += (rows.length < requested ? " " : " · ") + progress;
+      status.textContent += (count < requested ? " " : " · ") + progress;
+    } else if (needsMoreCoins()) {
+      status.textContent += " · Use Load signals to include more coins per post.";
     }
   } else status.textContent = "";
 }
@@ -907,19 +959,21 @@ async function signalsPage(version) {
       if (saved && saved.query?.schema === signalCacheVersion && validSignalRows(saved.rows)) {
         const {runId, query} = saved;
         const rows = mergeSignalRows(saved.rows);
-        signals.count = String(query?.count || rows.length || 20);
+        signals.count = String(query.count || signalPostCount(rows) || 20);
         signals.exchange = query?.exchange || "";
         signals.market = query?.market || "";
         signals.action = query?.action || "";
         signals.tickerCount = query?.ticker_count || "";
+        signals.tickerLimit = String(query.ticker_limit ?? 1);
         const key = signalLookupKey();
         const cached = savedLookup(key);
         if (cached?.runId !== runId || cached?.exhausted === undefined) {
           const newerOnly = (query.after_listing || query.after_delisting) && !query.before_listing && !query.before_delisting;
-          rememberLookup(key, rows, runId, rows.length < query.count || Boolean(newerOnly), saved.empty_after);
+          rememberLookup(key, rows, runId, signalPostCount(rows) < query.count || Boolean(newerOnly), saved.empty_after);
         }
-        signals.result = {rows: rows.slice(0, query.count), runId, requested: query.count, loadedExchange: signals.exchange,
-          loadedMarket: signals.market, loadedAction: signals.action, loadedTickerCount: signals.tickerCount};
+        signals.result = {rows: firstSignalPosts(rows, query.count), runId, requested: query.count, loadedExchange: signals.exchange,
+          loadedMarket: signals.market, loadedAction: signals.action, loadedTickerCount: signals.tickerCount,
+          loadedTickerLimit: signals.tickerLimit};
         signals.error = "";
         signalCharts.measurementsById.clear();
       }
@@ -941,6 +995,7 @@ async function signalsPage(version) {
     <div><label class="field-name" for="signal-ticker-count">Ticker count</label><select id="signal-ticker-count">
       <option value="">All</option><option value="single">Single ticker</option><option value="multi">Multi ticker</option>
     </select></div>
+    <div><label class="field-name" for="signal-ticker-limit">Coins per post</label><select id="signal-ticker-limit"></select></div>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
     <div><label class="field-name" for="signal-delay">Trade delay (ms)</label>
     <div class="number-box"><input type="number" id="signal-delay" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div>
@@ -975,28 +1030,31 @@ async function loadSignals() {
   if (signals.pending?.key === key && signals.pending.count === count) return;
   const cached = savedLookup(key);
   const rows = cached?.rows || [];
+  const cachedCount = signalPostCount(rows);
   // Revisit recent Coinbase posts until their chart has finished collecting.
   const refreshCharts = rows.some(row => row.chart_pending);
   const pending = {key, count, refreshCharts};
   signals.pending = pending;
   // Older caches have no exhaustion flag. Check their history once in the background.
-  signals.loading = !cached || (rows.length < count && cached.exhausted === false);
+  signals.loading = !cached || (cachedCount < count && cached.exhausted === false);
   if (!cached) updateSignalStatus();
   try {
-    const {exchange, market, action, tickerCount} = signals;
-    const scope = {requested: count, loadedExchange: exchange, loadedMarket: market, loadedAction: action, loadedTickerCount: tickerCount};
+    const {exchange, market, action, tickerCount, tickerLimit} = signals;
+    const scope = {requested: count, loadedExchange: exchange, loadedMarket: market, loadedAction: action,
+      loadedTickerCount: tickerCount, loadedTickerLimit: tickerLimit};
     const params = new URLSearchParams({count});
     if (exchange) params.set("exchange", exchange);
     if (market) params.set("market", market);
     if (action) params.set("action", action);
     if (tickerCount) params.set("ticker_count", tickerCount);
+    if (tickerLimit !== "1") params.set("ticker_limit", tickerLimit);
     if (cached) {
       // Show the saved slice immediately while checking for changes.
-      signals.result = {...scope, rows: rows.slice(0, count), runId: cached.runId, savedAt: Date.now()};
+      signals.result = {...scope, rows: firstSignalPosts(rows, count), runId: cached.runId, savedAt: Date.now()};
       updateSignalResults();
     }
     if (cached && !refreshCharts) {
-      if (rows.length) params.set("cached_count", rows.length);
+      if (cachedCount) params.set("cached_count", cachedCount);
       for (const row of rows) {
         const channel = row.action.toLowerCase();
         if (!params.has("after_" + channel)) params.set("after_" + channel, row.id);
@@ -1018,13 +1076,13 @@ async function loadSignals() {
     if (signals.pending !== pending) return;
     const merged = rows.length && !refreshCharts ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
     // A successful lookup that couldn't fill the request reached the end of history.
-    const exhausted = merged.length < count || (!refreshCharts && cached?.exhausted === true);
+    const exhausted = signalPostCount(merged) < count || (!refreshCharts && cached?.exhausted === true);
     // Keep an unchanged archive from growing a chain of empty refreshes.
     const unchanged = !refreshCharts && !next.rows.length && cached?.exhausted === exhausted;
     rememberLookup(key, merged, unchanged ? cached.runId : next.runId, exhausted, next.empty_after);
     fresh = !cached || refreshCharts;
     if (fresh) signalCharts.measurementsById.clear();
-    signals.result = {...scope, rows: merged.slice(0, count), runId: next.runId, emptyAfter: next.empty_after, savedAt: Date.now()};
+    signals.result = {...scope, rows: firstSignalPosts(merged, count), runId: next.runId, emptyAfter: next.empty_after, savedAt: Date.now()};
     cacheSignals(true);
   } catch (error) {
     if (signals.pending === pending) signals.error = message(error);
@@ -1341,6 +1399,7 @@ document.addEventListener("change", event => {
     signals.error = "";
     cacheSignals();
     updateSignalResults();
+    if (input.id === "signal-ticker-limit" && needsMoreCoins()) return loadSignals();
   } else if (input.id === "signal-profit-method") {
     signals.profitMethod = input.value === "median" ? "median" : "average";
     cacheSignals();

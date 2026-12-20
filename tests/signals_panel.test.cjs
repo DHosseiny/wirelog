@@ -19,6 +19,11 @@ const row = {id: 42, ticker_count: 2, text: "$甲, $B listed on Upbit spot・\n<
 const peakPeriods = ["10s", "1m", "1h", "24h"];
 const roadmap = {...row, id: 3599, ticker: "CARDS", ticker_count: 1, exchange: "Coinbase", market: "Roadmap",
   detected_at: null, trade_times: null, text: "$CARDS added to Coinbase roadmap", chart_key: "listing-3599"};
+const bithumbCoins = ["AHT", "CVC"].map((ticker, i) => ({
+  ...row, id: 628, action: "Delisting", exchange: "Bithumb", text: "$AHT, $CVC delisted from Bithumb spot",
+  ticker, ticker_position: i + 1, timestamp: "2026-12-18T07:00:00Z", detected_at: "2026-12-18T07:00:00.485026Z",
+  announcement_url: "https://feed.bithumb.com/notice/1656271", newlistings_url: null, currency: null, trade_times: null,
+}));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
   let resolve, reject;
@@ -227,6 +232,74 @@ test("ticker count filters loaded signals by coin, combines with other filters a
   field("signal-count").value = "1";
   await panel.submit();
   assert.deepEqual(queries, [{count: "4"}, {count: "1", action: "Listing", exchange: "Upbit", ticker_count: "single"}]);
+});
+
+test("coins per post expands one signal into independently measured rows and preserves the message", async () => {
+  const storage = new Map(), queries = [], reports = new Map();
+  const panel = await openPanel(false, storage, async path => {
+    const query = Object.fromEntries(new URL(path, "https://wirelog.test").searchParams);
+    queries.push(query);
+    return {rows: query.cached_count ? [] : bithumbCoins.slice(0, Number(query.ticker_limit || 1))};
+  }, (_, data, signal, foreground, report) => reports.set(data.ticker, report));
+  const field = id => panel.document.getElementById(id);
+  const picker = field("signal-ticker-limit");
+  assert.equal(picker.value, "1");
+  assert.match(picker.innerHTML, /value="2">2<.*value="all">All</);
+  panel.change("signal-action", "Delisting");
+  field("signal-count").value = "1";
+  await panel.submit();
+  assert.equal(panel.preloads[0].rows.length, 1);
+  await panel.change(picker.id, "2");
+  assert.deepEqual(queries[1], {count: "1", action: "Delisting", ticker_limit: "2"});
+  const table = field("signals-results").innerHTML;
+  assert.match(field("signals-status").textContent, /1 delisting signal .*2 coin rows/);
+  assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["AHT", "CVC"]);
+  const messages = [...table.matchAll(/>#(\d+)<\/span> <a class="signal-message" href="([^"]+)"[^>]*>([^<]+)<\/a>/g)];
+  assert.deepEqual(messages.map(m => m.slice(1)), ["1", "2"].map(n =>
+    [n, "https://t.me/DelistingsFeed/628", bithumbCoins[0].text]));
+  assert.deepEqual([...table.matchAll(/href="https:\/\/cryptolisting.ws\/listings\/([^"]+)"/g)].map(m => m[1]),
+    ["bithumb-spot-delisting-aht-2026-12-18/", "bithumb-spot-delisting-cvc-2026-12-18/"]);
+  for (const {ticker} of bithumbCoins) assert.ok(table.includes(`./candles/?coin=${ticker}&amp;`));
+  const measure = (time, profit) => ({peakTimes: {"10s": time}, profitAt: () => profit,
+    takeProfitWindow: () => ({peakProfit: profit, timeoutProfit: profit})});
+  reports.get("CVC")(measure(3000, 0.1));
+  assert.equal(field("signal-peak-count").textContent, "1 peak time");
+  assert.equal(field("signal-peak-profit").textContent, "—");
+  reports.get("AHT")(measure(1000, 0.02));
+  assert.equal(field("signal-peak-median").textContent, "2 s");
+  assert.equal(field("signal-peak-profit").textContent, "+6.00% (2/2)");
+  assert.match(field("signal-profit-summary").textContent, /2 of 2 coins/);
+  assert.equal(panel.profitCharts.at(-1).points[1].tradeCount, 2);
+  assert.equal(panel.tpCharts.at(-1).points[1].tradeCount, 2);
+  assert.equal(panel.trailingCharts.at(-1).displayedCount, 2);
+  panel.change(picker.id, "1");
+  assert.equal(field("signal-peak-profit").textContent, "+2.00% (1/1)");
+  assert.doesNotMatch(field("signals-results").innerHTML, /delisting-cvc/);
+  panel.change(picker.id, "2");
+  assert.equal(field("signal-peak-profit").textContent, "+6.00% (2/2)");
+  assert.equal(queries.length, 2);
+  await panel.submit();
+  assert.equal(queries[2].cached_count, "1");
+  assert.equal(queries[2].before_delisting, "628");
+  assert.equal(queries[2].after_delisting, "628");
+  const restored = await openPanel(false, storage, assert.fail);
+  assert.equal(restored.document.getElementById(picker.id).value, "2");
+  assert.equal(restored.document.getElementById("signals-results").innerHTML, table);
+});
+
+test("a hosted All selection restores whole posts, collapses duplicate coins and keeps original numbers", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const [first, second] = bithumbCoins;
+  const saved = {runId: "20", query: {schema, count: 1, action: "Delisting", ticker_limit: "all"},
+    rows: [second, first, second, {...first, id: 627}]};
+  const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: async () => saved});
+  assert.equal(panel.document.getElementById("signal-ticker-limit").value, "all");
+  assert.deepEqual(Array.from(panel.preloads[0].rows, r => [r.id, r.ticker]), [[628, "AHT"], [628, "CVC"]]);
+  panel.change("signal-ticker-count", "single");
+  assert.equal(panel.document.getElementById("signal-ticker-limit").parentElement.hidden, true);
+  assert.equal(panel.document.getElementById("signals-results").innerHTML, "");
+  panel.change("signal-ticker-count", "multi");
+  assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker_position), [1, 2]);
 });
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {

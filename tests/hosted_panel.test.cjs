@@ -66,16 +66,36 @@ test("dispatches the Coinbase market filter and reads its separate chart from th
   }
 });
 
-test("keeps Coinbase roadmap history separate when restoring a cached run", async () => {
-  const app = panel(url => {
-    const query = {count: 2, exchange: "Coinbase", schema: "v4"};
-    if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "11.json"}]});
-    if (url.includes("11.json")) return json({rows: [3], query: {...query, market: "Roadmap", base_run: "10"}});
-    return json({rows: [4], query});
+test("hosted coin limits are validated and sent with each lookup", async () => {
+  const limits = [];
+  const app = panel((url, options) => {
+    if (url.endsWith("signals.yml/dispatches")) {
+      limits.push(JSON.parse(JSON.parse(options.body).inputs.request).ticker_limit);
+      return json({workflow_run_id: 123});
+    }
+    if (url.endsWith("actions/runs/123")) return json({status: "completed", conclusion: "success"});
+    return json({rows: []});
   });
   await app.initialize();
-  assert.equal(await app.latestSignals(), null);
+  for (const invalid of ["0", "1.5", "-1", "unknown"]) {
+    await assert.rejects(app.request(`/api/signals?ticker_limit=${invalid}`), /coins per post/);
+  }
+  for (const limit of ["2", "all"]) await app.request(`/api/signals?ticker_limit=${limit}`);
+  assert.deepEqual(limits, [2, "all"]);
 });
+
+for (const filter of [{market: "Roadmap"}, {ticker_limit: 2}]) {
+  test(`keeps ${Object.keys(filter)[0]} history separate when restoring a cached run`, async () => {
+    const app = panel(url => {
+      const query = {count: 2, exchange: "Coinbase", schema: "v4"};
+      if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "11.json"}]});
+      if (url.includes("11.json")) return json({rows: [3], query: {...query, ...filter, base_run: "10"}});
+      return json({rows: [4], query});
+    });
+    await app.initialize();
+    assert.equal(await app.latestSignals(), null);
+  });
+}
 
 test("reads the newest archived signals table by run ID and skips saved failures", async () => {
   const reads = [];

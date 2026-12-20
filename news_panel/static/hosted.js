@@ -218,7 +218,7 @@ window.wirelogHosted = (() => {
         const previous = await archive(`signals/${base}.json`, true);
         const page = previous && await previous.json();
         if (!Array.isArray(page?.rows) || !page.query ||
-            ["schema", "exchange", "market", "action", "ticker_count"].some(key => page.query[key] !== query[key])) break;
+            ["schema", "exchange", "market", "action", "ticker_count", "ticker_limit"].some(key => page.query[key] !== query[key])) break;
         pages.push(page.rows);
         if (!result.query.cached_count) count += page.rows.length;
         query = page.query;
@@ -241,11 +241,16 @@ window.wirelogHosted = (() => {
       if (action && !["Listing", "Delisting"].includes(action)) throw new Error("Choose a supported signal type.");
       const tickerCount = url.searchParams.get("ticker_count");
       if (tickerCount && !["single", "multi"].includes(tickerCount)) throw new Error("Choose a supported ticker count.");
+      const tickerLimit = url.searchParams.get("ticker_limit");
+      if (tickerLimit !== null && tickerLimit !== "all" && !numericId(tickerLimit)) {
+        throw new Error("Choose a positive whole number of coins per post or All.");
+      }
       const spec = {count};
       if (exchange) spec.exchange = exchange;
       if (market) spec.market = market;
       if (action) spec.action = action;
       if (tickerCount) spec.ticker_count = tickerCount;
+      if (tickerLimit) spec.ticker_limit = tickerLimit === "all" ? "all" : Number(tickerLimit);
       if (schema) spec.schema = schema;
       if (url.searchParams.has("oldest")) spec.oldest = url.searchParams.get("oldest");
       for (const name of ["before_listing", "before_delisting", "after_listing", "after_delisting", "cached_count", "base_run"]) {

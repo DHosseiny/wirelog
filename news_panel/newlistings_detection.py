@@ -56,7 +56,7 @@ def fill_newlistings_detection_times(rows):
         headline = row["text"].lstrip().partition("\n")[0]
         symbols, notice, _ = headline.partition(" listed on Upbit spot")
         tickers = tuple(re.findall(r"\$([^,\s]+)", symbols))
-        if not notice or not tickers or tickers[0] != row["ticker"]:
+        if not notice or row["ticker"] not in tickers:
             continue
         try:
             published = datetime.fromisoformat(row["timestamp"])

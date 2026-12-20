@@ -126,7 +126,7 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     assert rows[1]["exchange"] == "Bithumb" and rows[1]["ticker"] == "FIGHT"
     assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
                        "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "ticker_count": 2, "exchange": "Upbit",
-                       "action": "Listing", "market": "Spot", "currency": "KRW",
+                       "action": "Listing", "market": "Spot", "currency": "KRW", "ticker_position": 1,
                        "announcement_url": None, "newlistings_url": None, "detected_at": None, "trade_times": None}
 
 
@@ -382,6 +382,40 @@ def test_ticker_count_filters_headline_coins_before_limiting_results(tmp_path, m
     assert calls.cursors == [None, None, 3]
 
 
+def test_coins_per_post_keeps_the_whole_last_post_and_original_order(tmp_path, monkeypatch):
+    source = "https://feed.bithumb.com/notice/1656271"
+    text = "$AHT, $CVC delisted from Bithumb spot"
+    multi = message(628, f'<a href="{source}">{text}</a>', "2026-12-18T07:00:00Z", "DelistingsFeed")
+    index = chart_index("bithumb-spot-delisting-cvc", "bithumb-spot-delisting-aht", day="2026-12-18")
+    mock_feeds(monkeypatch, {}, index, delistings={None: page(multi, multi, before=628)})
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        params = dict(count=1, exchange="Bithumb", action="Delisting", ticker_count="multi")
+        for invalid in ("0", "-1", "1.5", "other"):
+            assert client.get("/api/signals", params={**params, "ticker_limit": invalid}).status_code == 422
+        for limit in (2, "all"):
+            rows = client.get("/api/signals", params={**params, "ticker_limit": limit}).json()["rows"]
+            assert [(r["ticker"], r["ticker_position"]) for r in rows] == [("AHT", 1), ("CVC", 2)]
+            assert all(r["id"] == 628 and r["text"] == text and r["announcement_url"] == source for r in rows)
+            assert [signals._chart_slug(r) for r in rows] == [
+                "bithumb-spot-delisting-aht-2026-12-18", "bithumb-spot-delisting-cvc-2026-12-18"]
+
+
+def test_ticker_limit_precedes_chart_filter_and_keeps_per_coin_details(monkeypatch):
+    index = chart_index("binance-spot-listing-one", "binance-spot-listing-two", "binance-spot-listing-three")
+    mock_feeds(monkeypatch, {
+        None: page(message(4, "$MISS, $TWO, $TWO, $THREE listed on Binance spot<br>TWO/USDT and THREE/BTC"),
+                   message(3, "$ONE listed on Binance spot")),
+        2: page(message(1, "$TWO, $ONE listed on Binance spot<br>TWO/USDC and ONE/TRY")),
+    }, index)
+    rows = signals.collect_signals(3, "Binance", "Listing", ticker_limit=2, after_listing=3, before_listing=2,
+                                   cached_count=1)["rows"]
+    assert [(r["id"], r["ticker"], r["ticker_position"], r["ticker_count"], r["currency"]) for r in rows] == [
+        (4, "TWO", 2, 3, "USDT"), (1, "TWO", 1, 2, "USDC"), (1, "ONE", 2, 2, "TRY")]
+    rows = signals.collect_signals(1, "Binance", "Listing", ticker_limit="all")["rows"]
+    assert [(r["ticker"], r["ticker_position"], r["currency"]) for r in rows] == [
+        ("TWO", 2, "USDT"), ("THREE", 3, "BTC")]
+
+
 def test_chart_matches_exchange_market_first_ticker_and_utc_day(monkeypatch):
     index = chart_index("binance-futures-listing-u-61cc81", day="2026-11-12")
     index.update(chart_index("binance-spot-listing-wrongmarket", "upbit-spot-listing-wrongexchange",
@@ -412,6 +446,21 @@ def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch):
 def viewer_chart(row, **extra):
     anchor = datetime.fromisoformat(row["detected_at"] or row["timestamp"])
     return {"tk": row["ticker"], "us": round(anchor.timestamp() * 1_000_000), "mk": {"q": 0.001}, **extra}
+
+
+def test_coinbase_coins_have_separate_charts_and_backfill_by_post(tmp_path, monkeypatch):
+    mock_feeds(monkeypatch, {None: page(message(4, "$MISS, $A, $B added to Coinbase roadmap"),
+                                       message(3, "$MISS added to Coinbase roadmap"),
+                                       message(2, "$C added to Coinbase roadmap"))})
+
+    def generate(self, rows):
+        for row in rows:
+            yield None if row["ticker"] == "MISS" else viewer_chart(row)
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    rows = signals.collect_signals(2, "Coinbase", "Listing", ticker_limit=3, chart_dir=tmp_path)["rows"]
+    assert [(r["id"], r["ticker"], r["ticker_position"]) for r in rows] == [(4, "A", 2), (4, "B", 3), (2, "C", 1)]
+    assert len({r["chart_key"] for r in rows}) == 3
 
 
 def test_coinbase_market_and_ticker_filters_backfill_and_serve_cached_chart(tmp_path, monkeypatch):

@@ -31,13 +31,17 @@ def test_hosted_signals_returns_collector_result(monkeypatch, raw, expected_exch
                                  '{"count":1,"exchange":"unknown"}', '{"count":1,"exchange":[]}',
                                  '{"count":1,"action":"unknown"}', '{"count":1,"action":[]}',
                                  '{"count":1,"market":"Roadmap"}', '{"count":1,"exchange":"Coinbase","market":"Spot"}',
-                                 '{"count":1,"ticker_count":"unknown"}', '{"count":1,"ticker_count":[]}'])
+                                 '{"count":1,"ticker_count":"unknown"}', '{"count":1,"ticker_count":[]}',
+                                 '{"count":1,"ticker_limit":true}', '{"count":1,"ticker_limit":0}',
+                                 '{"count":1,"ticker_limit":1.5}', '{"count":1,"ticker_limit":"other"}'])
 def test_invalid_signals_spec(raw):
     assert hosted_signals.lookup(raw)["error"]
 
 
-def test_hosted_coinbase_roadmap_query_preserves_filter(monkeypatch):
-    query = {"count": 3, "exchange": "Coinbase", "market": "Roadmap", "action": "Listing", "ticker_count": "single"}
+@pytest.mark.parametrize("limit", [2, "all"])
+def test_hosted_coinbase_roadmap_query_preserves_filter(monkeypatch, limit):
+    query = {"count": 3, "exchange": "Coinbase", "market": "Roadmap", "action": "Listing", "ticker_count": "multi",
+             "ticker_limit": limit}
 
     def collect(**params):
         assert params == query
