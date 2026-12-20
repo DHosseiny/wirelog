@@ -2,7 +2,7 @@
 
 Wirelog collects the latest N posts or every post in a date range across the sources and publisher filters you choose. Both dates are included, using fixed UTC+03:30. When the end date is today, collection stops at the time you start the job. Each run keeps its history entry, web table, raw UTF-8 text file per source, and native Google Sheet. Results are ordered newest first. An empty date range produces a Google Sheet with the column headers.
 
-Wirelog skips reposts when **Post source link** points to another news post from a selected publisher, even if the original falls outside the job’s filters or date range. Links to the post itself, preview pages and unselected publishers are kept. For a count request, Wirelog continues reading until it finds the requested number of posts after filtering.
+Wirelog skips a repost only when its **Post source link** points to another post in the same result. It recognizes equivalent links across languages and publisher domains. If the original falls outside the selected filters, date range or requested count, the repost stays. For a count request, Wirelog fills any gaps with the next eligible posts.
 
 Open a job in **Job history** to see the **Time interval** between each post and its original source in the Messages table. Intervals under a minute appear in seconds (`0.494s` or `45s`). Longer intervals include minutes and seconds (`1m 0s` or `2m 5s`). Hover over the interval to see the source time. A dash means the publication time is unavailable.
 

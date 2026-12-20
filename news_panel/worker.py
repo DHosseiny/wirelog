@@ -1,5 +1,6 @@
 import heapq
 import threading
+from collections import defaultdict, deque
 from contextlib import closing
 from datetime import datetime
 
@@ -55,31 +56,20 @@ def _midnight_ms(day):
     return int(midnight.timestamp()) * 1_000
 
 
-def collect(job, adapters, http, report, delay, check):
-    target, cutoff = job["target"], job["created"]
-    start = 0
-    if target is None:
-        start = _midnight_ms(job["start_date"])
-        cutoff = min(cutoff, _midnight_ms(job["end_date"]) + 86_400_000 - 1)
-    progress = {"sources": {c: {"seen": 0, "selected": 0} for c in job["filters"]},
-                "retries": 0, "activity": "Opening publisher feeds"}
-    readers, posts, top = [], {}, []
-    reposts = set()
-    for channel, filters in job["filters"].items():
-        def make(channel=channel, filters=filters):
-            return dict(adapters[channel].streams(filters, cutoff, http))
-        initial = make()
-        if not initial:
-            raise FeedError(f"{CHANNELS[channel]} returned no feeds for the selected filters.")
-        for name, pages in initial.items():
-            readers.append(Reader(channel, name, iter(pages), lambda name=name, make=make: iter(make()[name])))
-    report(progress)
-    while readers:
-        check()
-        reader = max(readers, key=lambda x: x.frontier)
-        boundary = top[0] if target is not None and len(top) == target else start
-        if reader.frontier < boundary:
+def _ordered_posts(readers, start, cutoff, progress, report, delay, check):
+    posts, pending = {}, []
+    while readers or pending:
+        reader = max(readers, key=lambda x: x.frontier, default=None)
+        # Wait for every stream to pass this timestamp, including ties and
+        # copies of the same ID with a source link or an importance flag.
+        if pending and (reader is None or -pending[0][0] > reader.frontier):
+            _, key = heapq.heappop(pending)
+            post, source = posts[key]
+            yield key, post, source
+            continue
+        if reader.frontier < start:
             break
+        check()
         progress["activity"] = f"Fetching {CHANNELS[reader.channel]} · {reader.name}"
         report(progress)
         page = reader.next(progress, lambda: report(progress), delay)
@@ -91,44 +81,72 @@ def collect(job, adapters, http, report, delay, check):
             if p.timestamp > cutoff:
                 continue
             key = p.channel, str(p.native_id)
-            if key in reposts:
-                continue
-            previous = posts.get(key)
-            if previous is None:
-                progress["sources"][p.channel]["seen"] += 1
             source = post_key(p.source_link)
-            if source and source[0] in job["filters"] and source != key:
-                reposts.add(key)
-                # Another stream may have already shown this ID without its source link.
-                if previous is not None:
-                    del posts[key]
-                    if target is not None:
-                        top = heapq.nlargest(target, (post.timestamp for post in posts.values()))
-                        heapq.heapify(top)
-                    elif previous.timestamp >= start:
-                        progress["sources"][p.channel]["selected"] -= 1
+            if source == key:
+                source = None
+            if key in posts:
+                previous, previous_source = posts[key]
+                if p.important is not True or previous.important is True:
+                    p = previous
+                posts[key] = p, previous_source or source
                 continue
-            if previous is not None:
-                if p.important is True and previous.important is not True:
-                    posts[key] = p
-                continue
-            posts[key] = p
-            if target is None:
-                if p.timestamp >= start:
+            posts[key] = p, source
+            progress["sources"][p.channel]["seen"] += 1
+            if p.timestamp >= start:
+                heapq.heappush(pending, (-p.timestamp, key))
+                if start:
                     progress["sources"][p.channel]["selected"] += 1
-            elif len(top) < target:
-                heapq.heappush(top, p.timestamp)
-            elif p.timestamp > top[0]:
-                heapq.heapreplace(top, p.timestamp)
         report(progress)
+
+
+def _select_posts(ordered, target):
+    selected = {}
+    reposts = defaultdict(list)
+    for key, post, source in ordered:
+        if source not in selected:
+            # An original entering the result displaces its reposts. If one
+            # of those was itself cited, its own copies now lack a source.
+            include = deque([(key, post)])
+            while include:
+                original, item = include.popleft()
+                selected[original] = item
+                for copy, _ in reposts.get(original, ()):
+                    del selected[copy]
+                    include.extend(reposts.get(copy, ()))
+                if len(selected) == target:
+                    return selected
+        if source is not None:
+            reposts[source].append((key, post))
+    return selected
+
+
+def collect(job, adapters, http, report, delay, check):
+    target, cutoff = job["target"], job["created"]
+    start = 0
+    if target is None:
+        start = _midnight_ms(job["start_date"])
+        cutoff = min(cutoff, _midnight_ms(job["end_date"]) + 86_400_000 - 1)
+    progress = {"sources": {c: {"seen": 0, "selected": 0} for c in job["filters"]},
+                "retries": 0, "activity": "Opening publisher feeds"}
+    readers = []
+    for channel, filters in job["filters"].items():
+        def make(channel=channel, filters=filters):
+            return dict(adapters[channel].streams(filters, cutoff, http))
+        initial = make()
+        if not initial:
+            raise FeedError(f"{CHANNELS[channel]} returned no feeds for the selected filters.")
+        for name, pages in initial.items():
+            readers.append(Reader(channel, name, iter(pages), lambda name=name, make=make: iter(make()[name])))
+    report(progress)
+    ordered = _ordered_posts(readers, start, cutoff, progress, report, delay, check)
+    posts = _select_posts(ordered, target)
     if target is not None and len(posts) < target:
         raise FeedError(f"Selected feeds ran out after {len(posts):,} matching posts. Requested {target:,}.")
-    result = sorted((p for p in posts.values() if p.timestamp >= start),
-                    key=lambda p: (-p.timestamp, p.channel, str(p.native_id)))
-    if target is not None:
-        del result[target:]
-        for p in result:
-            progress["sources"][p.channel]["selected"] += 1
+    result = sorted(posts.values(), key=lambda p: (-p.timestamp, p.channel, str(p.native_id)))
+    for counts in progress["sources"].values():
+        counts["selected"] = 0
+    for p in result:
+        progress["sources"][p.channel]["selected"] += 1
     progress["activity"] = "Fetched and ordered all requested posts"
     report(progress)
     return result

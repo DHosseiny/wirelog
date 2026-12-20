@@ -55,27 +55,56 @@ def test_count_replaces_reposts_before_saving_rows_and_raw_files(tmp_path):
     repost = Post("bitget", "1", 100, "Repost", "https://www.bitget.com/news/detail/1",
                   "https://www.odaily.news/zh-CN/newsflash/42?ref=share")
     another = Post("bitget", "2", 90, "Repost", "https://www.bitget.com/news/detail/2",
-                   "https://www.odaily.news/en/newsflash/43")
+                   "https://www.odaily.news/en/newsflash/43", raw={"id": 2})
     older = Post("bitget", "3", 70, "Older", "https://www.bitget.com/news/detail/3", raw={"id": 3})
     adapters = {"bitget": feed([[repost, another], [older]], [[repost]]), "odaily": feed([[original]])}
-    store, job = run(tmp_path, adapters, target=2)
-    assert job["result_count"] == 2
-    assert store.rows(job["id"], 0, 10) == [original.cells(), older.cells()]
-    assert json.loads(store.raw_path(job["id"], "bitget").read_text()) == older.raw
-    assert job["progress"]["sources"]["bitget"] == {"seen": 3, "selected": 1}
+    store, job = run(tmp_path, adapters, target=3)
+    assert job["result_count"] == 3
+    assert store.rows(job["id"], 0, 10) == [another.cells(), original.cells(), older.cells()]
+    raw = store.raw_path(job["id"], "bitget").read_text().splitlines()
+    assert list(map(json.loads, raw)) == [another.raw, older.raw]
+    assert job["progress"]["sources"]["bitget"] == {"seen": 3, "selected": 2}
 
 
-def test_range_uses_selected_publishers_and_keeps_shared_external_sources(tmp_path):
+def test_range_keeps_missing_originals_and_shared_external_sources(tmp_path):
     def story(number, source):
         return Post("tree", str(number), 1_735_689_600_000 + number, "Story",
                     f"https://tree.news/news/story-{number}", source)
 
-    stories = [story(5, "https://tree.news/news/story-99"), story(4, "https://tree.news/preview_article?id=5"),
+    stories = [story(6, "https://tree.news/news/story-1"), story(5, "https://tree.news/news/story-99"),
+               story(4, "https://tree.news/preview_article?id=5"),
                story(3, "https://www.bitget.com/news/detail/123"), story(2, "https://example.org/news"),
                story(1, "https://example.org/news")]
-    store, job = run(tmp_path, {"tree": feed([stories])})
-    assert job["progress"]["sources"]["tree"] == {"seen": 5, "selected": 4}
+    outside = Post("tree", "99", 1_700_000_000_000, "Old", stories[1].source_link)
+    store, job = run(tmp_path, {"tree": feed([stories[:3], [*stories[3:], outside]])})
+    assert job["progress"]["sources"]["tree"] == {"seen": 7, "selected": 5}
     assert store.rows(job["id"], 0, 10) == [post.cells() for post in stories[1:]]
+
+
+@pytest.mark.parametrize("original_time", [80, 90])
+def test_post_read_beyond_the_count_cannot_suppress_a_repost(tmp_path, original_time):
+    original = Post("tree", "c", original_time, "Original", "https://tree.news/news/story-c")
+    copy = Post("tree", "a", 100, "Copy", "https://tree.news/news/story-a", original.link)
+    other = Post("tree", "b", 90, "Other", "https://tree.news/news/story-b")
+    store, job = run(tmp_path, {"tree": feed([[copy, original, other]])}, target=2)
+    assert store.rows(job["id"], 0, 10) == [copy.cells(), other.cells()]
+
+
+def test_replacement_page_also_checks_links_to_already_selected_posts(tmp_path):
+    original = Post("tree", "o", 100, "Original", "https://tree.news/news/story-o")
+    copy = Post("tree", "a", 90, "Copy", "https://tree.news/news/story-a", original.link)
+    another = Post("tree", "b", 80, "Copy", "https://tree.news/news/story-b", original.link)
+    other = Post("tree", "c", 70, "Other", "https://tree.news/news/story-c")
+    store, job = run(tmp_path, {"tree": feed([[original, copy], [another], [other]])}, target=2)
+    assert store.rows(job["id"], 0, 10) == [original.cells(), other.cells()]
+
+
+def test_repost_is_restored_if_its_direct_source_is_itself_removed(tmp_path):
+    original = Post("tree", "c", 80, "Original", "https://tree.news/news/story-c")
+    relay = Post("tree", "b", 90, "Relay", "https://tree.news/news/story-b", original.link)
+    copy = Post("tree", "a", 100, "Copy", "https://tree.news/news/story-a", relay.link)
+    store, job = run(tmp_path, {"tree": feed([[copy, relay], [original]])}, target=2)
+    assert store.rows(job["id"], 0, 10) == [copy.cells(), original.cells()]
 
 
 def test_late_source_link_invalidates_an_earlier_copy_and_its_count_boundary(tmp_path):
