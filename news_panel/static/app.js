@@ -206,7 +206,7 @@ const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.
 const defaultTickerLimit = "2";
 const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", tickerLimit: defaultTickerLimit,
   delayMs: 500, durationMinutes: 20,
-  trailingSeconds: 1, trailingBasis: "price", trailingSource: "close", tpSource: "shadows", profitMethod: "average",
+  trailingSeconds: 1, trailingBasis: "price", trailingSource: "shadows", tpSource: "shadows", profitMethod: "average",
   result: null, visibleRows: [], pending: null, loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-market": "market",
   "signal-action": "action", "signal-ticker-count": "tickerCount", "signal-ticker-limit": "tickerLimit"};
@@ -317,7 +317,7 @@ function restoreLocalSignals() {
   if (validSignalDuration(saved.durationMinutes)) signals.durationMinutes = saved.durationMinutes;
   signals.trailingSeconds = saved.trailingSeconds === 60 ? 60 : 1;
   signals.trailingBasis = saved.trailingBasis === "profit" ? "profit" : "price";
-  signals.trailingSource = saved.trailingSource === "shadows" ? "shadows" : "close";
+  signals.trailingSource = saved.trailingSource === "close" ? "close" : "shadows";
   signals.tpSource = saved.tpSource === "close" ? "close" : "shadows";
   signals.profitMethod = saved.profitMethod === "median" ? "median" : "average";
   signals.error = "";
@@ -1411,7 +1411,7 @@ document.addEventListener("change", event => {
     showTakeProfitChart();
   } else if (["signal-trailing-interval", "signal-trailing-basis", "signal-trailing-source"].includes(input.id)) {
     if (input.id === "signal-trailing-interval") signals.trailingSeconds = input.value === "60" ? 60 : 1;
-    else if (input.id === "signal-trailing-source") signals.trailingSource = input.value === "shadows" ? "shadows" : "close";
+    else if (input.id === "signal-trailing-source") signals.trailingSource = input.value === "close" ? "close" : "shadows";
     else signals.trailingBasis = input.value === "profit" ? "profit" : "price";
     cacheSignals();
     showTrailingChart();

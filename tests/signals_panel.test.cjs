@@ -265,7 +265,7 @@ test("coins per post expands one signal into independently measured rows and pre
   assert.deepEqual([...table.matchAll(/href="https:\/\/cryptolisting.ws\/listings\/([^"]+)"/g)].map(m => m[1]),
     ["bithumb-spot-delisting-aht-2026-12-18/", "bithumb-spot-delisting-cvc-2026-12-18/"]);
   for (const {ticker} of bithumbCoins) assert.ok(table.includes(`./candles/?coin=${ticker}&amp;`));
-  const measure = (time, profit) => ({peakTimes: {"10s": time}, profitAt: () => profit,
+  const measure = (time, profit) => ({peakTimes: {"10s": time}, profitAt: () => profit, shadowCandles: () => [],
     takeProfitWindow: () => ({peakProfit: profit, timeoutProfit: profit})});
   reports.get("CVC")(measure(3000, 0.1));
   assert.equal(field("signal-peak-count").textContent, "1 peak time");
@@ -469,7 +469,7 @@ test("only the Upbit RITUAL listing is excluded from summaries and profit charts
   await panel.submit();
   panel.change("signal-action", "Listing");
   for (const id of [43, 42]) {
-    reports.get(id)({peakTimes: {"10s": 2000}, profitAt: () => 0.1,
+    reports.get(id)({peakTimes: {"10s": 2000}, profitAt: () => 0.1, shadowCandles: () => [],
       takeProfitWindow: () => ({peakProfit: 0.1, timeoutProfit: 0.1})});
   }
   assert.equal(field("signal-peak-profit").textContent, "+10.00% (2/2)", "no wait for Upbit RITUAL");
@@ -572,7 +572,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
   const samples = points => Array.from(points, ({profit, tradeCount}) => [profit, tradeCount]);
   field("signal-count").value = String(rows.length);
   await panel.submit();
-  reports.get(1)({peakTimes: {}, profitAt: (exit, entry) => (exit - entry) / 100000,
+  reports.get(1)({peakTimes: {}, profitAt: (exit, entry) => (exit - entry) / 100000, shadowCandles: () => [],
     takeProfitWindow: () => ({peakProfit: 12, timeoutProfit: 12})});
   // This signal has an entry quote but no subsequent observation in the 20-minute window.
   reports.get(2)({peakTimes: {}, profitAt: (exit, entry) => exit === entry ? 0 : null, takeProfitWindow: () => null});
@@ -580,7 +580,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
   assert.equal(panel.profitCharts.length, 0);
 
   // The final signal has a priced entry at +500 ms, and coverage ends at +2.5 s.
-  panel.background[0].report(0, {peakTimes: {}, profitAt: (exit, entry) =>
+  panel.background[0].report(0, {peakTimes: {}, shadowCandles: () => [], profitAt: (exit, entry) =>
     entry < 100 || exit > 2500 ? null : -(exit - entry) / 200000,
     takeProfitWindow: entry => entry < 100 ? null : {peakProfit: 0, timeoutProfit: null}});
   const chart = panel.profitCharts.at(-1);
@@ -625,7 +625,7 @@ test("the TP chart averages filled targets and timed exits across participating 
   });
   const field = id => panel.document.getElementById(id);
   function report(id, peakProfit, timeoutProfit) {
-    reports.get(id)({peakTimes: {}, profitAt: () => 0, takeProfitWindow(entryMs, exitMs) {
+    reports.get(id)({peakTimes: {}, profitAt: () => 0, shadowCandles: () => [], takeProfitWindow(entryMs, exitMs) {
       assert.equal(exitMs, entryMs + 1200000);
       return {peakProfit: entryMs === 500 ? peakProfit : 0, timeoutProfit};
     }});
@@ -698,10 +698,12 @@ test("TP and trailing stops independently select closes or shadows for longs and
     panel.input(Object.assign(field("signal-duration"), {valueAsNumber: 1, validity: {valid: true}}));
     await panel.submit();
     const table = field("signals-results").innerHTML;
-    assert.match(table, /id="signal-trailing-heading"[^]*?id="signal-trailing-source"[^]*?value="close" selected>Close</);
+    assert.match(table, /id="signal-trailing-heading"[^]*?id="signal-trailing-source"[^]*?value="shadows" selected>Shadows</);
     assert.match(table, /id="signal-tp-heading"[^]*?id="signal-tp-source"[^]*?value="shadows" selected>Shadows</);
     assert.equal(tp(20), 0.20);
     assert.equal(tp(21), 0.15);
+    assert.ok(Math.abs(stop(10) - (short ? 0.12 : 0.08)) < 1e-12);
+    panel.change("signal-trailing-source", "close");
     assert.equal(stop(10), 0.15);
     const timed = panel.profitCharts.at(-1), trailing = panel.trailingCharts.at(-1);
     panel.change("signal-tp-source", "close");
@@ -740,7 +742,6 @@ test("intrasecond trades count as shadows, and missing timeouts stay unpriced", 
     (_, data, signal, foreground, report) => report(measurement));
   panel.document.getElementById("signal-count").value = "1";
   await panel.submit();
-  panel.change("signal-trailing-source", "shadows");
   const points = panel.trailingCharts.at(-1).points;
   assert.deepEqual({...points[15]}, {profit: -0.15, tradeCount: 1});
   assert.deepEqual({...points[16]}, {profit: null, tradeCount: 0});
@@ -769,6 +770,7 @@ test("the profit selector switches TP and trailing stops together using only pri
   field("signal-count").value = "4";
   duration(1);
   await panel.submit();
+  panel.change("signal-trailing-source", "close");
   const timed = panel.profitCharts.at(-1);
   assert.ok(Math.abs(tp(20).profit - 0.0875) < 1e-12);
   assert.ok(Math.abs(stop(10).profit - 0.0625) < 1e-12);
@@ -831,6 +833,7 @@ test("trailing stops average first sampled stop and timed exits for each display
   panel.change("signal-action", "");
   field("signal-count").value = String(rows.length);
   await panel.submit();
+  panel.change("signal-trailing-source", "close");
   edit("signal-duration", 2);
   edit("signal-delay", delayMs);
   for (const id of [1, 2, 3]) reports.get(id)(measurements[id - 1]);
@@ -890,6 +893,7 @@ test("minute trailing stops use only delayed minute closes for both the peak and
   field("signal-count").value = "1";
   duration(3);
   await panel.submit();
+  panel.change("signal-trailing-source", "close");
   assert.equal(profit(23), 0.05);
   panel.change("signal-trailing-interval", "60");
   assert.equal(profit(19), 0.05);
@@ -899,6 +903,7 @@ test("minute trailing stops use only delayed minute closes for both the peak and
   panel.change("signal-exchange", "Upbit");
   const restored = await openPanel(false, storage, assert.fail, (_, data, signal, foreground, report) => report(measurement));
   assert.match(restored.document.getElementById("signals-results").innerHTML, /value="60" selected>1 minute</);
+  assert.match(restored.document.getElementById("signals-results").innerHTML, /id="signal-trailing-source"[^]*?value="close" selected/);
   assert.equal(restored.trailingCharts.at(-1).points[23].profit, 0.30);
 });
 
@@ -925,6 +930,7 @@ test("trailing stop basis switches between a price move and a giveback of peak p
   field("signal-count").value = String(rows.length);
   panel.input(Object.assign(field("signal-duration"), {valueAsNumber: 3, validity: {valid: true}}));
   await panel.submit();
+  panel.change("signal-trailing-source", "close");
   assert.match(field("signals-results").innerHTML, /id="signal-trailing-basis"[^]*?value="price" selected/);
   assert.equal(point(20).profit, average(0.40, 0.40));
   const timed = panel.profitCharts.at(-1), tp = panel.tpCharts.at(-1), batches = panel.preloads.length;
