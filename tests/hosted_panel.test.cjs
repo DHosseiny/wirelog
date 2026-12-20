@@ -66,7 +66,7 @@ test("dispatches the Coinbase market filter and reads its separate chart from th
   }
 });
 
-test("hosted coin limits are validated and sent with each lookup", async () => {
+test("hosted ticker positions are validated and sent with each lookup", async () => {
   const limits = [];
   const app = panel((url, options) => {
     if (url.endsWith("signals.yml/dispatches")) {
@@ -77,11 +77,11 @@ test("hosted coin limits are validated and sent with each lookup", async () => {
     return json({rows: []});
   });
   await app.initialize();
-  for (const invalid of ["0", "1.5", "-1", "unknown"]) {
-    await assert.rejects(app.request(`/api/signals?ticker_limit=${invalid}`), /coins per post/);
+  for (const invalid of ["0", "1.5", "-1", "unknown", "1,2,3"]) {
+    await assert.rejects(app.request(`/api/signals?ticker_limit=${invalid}`), /ticker position/);
   }
-  for (const limit of ["2", "all"]) await app.request(`/api/signals?ticker_limit=${limit}`);
-  assert.deepEqual(limits, [2, "all"]);
+  for (const limit of ["2", "first_two", "all"]) await app.request(`/api/signals?ticker_limit=${limit}`);
+  assert.deepEqual(limits, [2, "first_two", "all"]);
 });
 
 for (const filter of [{market: "Roadmap"}, {ticker_limit: 2}]) {

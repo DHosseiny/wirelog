@@ -203,7 +203,7 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const defaultTickerLimit = "2";
+const defaultTickerLimit = "first_two";
 const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", tickerLimit: defaultTickerLimit,
   delayMs: 500, durationMinutes: 20,
   trailingSeconds: 1, trailingBasis: "price", trailingSource: "shadows", tpSource: "shadows", profitMethod: "average",
@@ -333,13 +333,19 @@ function signalCoinKey(row) {
   return `${signalPost(row)}/${row.ticker}`;
 }
 
-function coinsPerPost(limit) {
-  return limit === "all" ? Infinity : Number(limit ?? defaultTickerLimit);
+function matchesTickerPosition(row, selection) {
+  if (row.ticker_count === 1 || selection === "all") return true;
+  const position = row.ticker_position ?? 1;
+  return selection === "first_two" ? position <= 2 : position === Number(selection);
 }
 
-function needsMoreCoins() {
-  const loaded = coinsPerPost(signals.result?.loadedTickerLimit);
-  return coinsPerPost(signals.tickerLimit) > loaded && signals.visibleRows.some(row => row.ticker_count > loaded);
+function needsTickerLookup() {
+  if (!signals.result || signals.tickerCount === "single") return false;
+  const loaded = signals.result.loadedTickerLimit ?? defaultTickerLimit;
+  const selected = signals.tickerLimit;
+  // Switching between individual positions can leave no rows visible until the new lookup.
+  return loaded !== selected && loaded !== "all" &&
+    !(loaded === "first_two" && (selected === "1" || selected === "2"));
 }
 
 function signalMessage(row) {
@@ -727,18 +733,19 @@ function syncSignalTickerLimit(rows) {
   const choices = Array.from({length: max}, (_, i) => i + 1);
   const selected = Number(signals.tickerLimit);
   if (selected > max) choices.push(selected);
-  picker.innerHTML = choices.map(n => `<option value="${n}">${n}</option>`).join("") + '<option value="all">All</option>';
+  const options = choices.map(n => `<option value="${n}">${n}</option>`);
+  options.splice(2, 0, '<option value="first_two">1 &amp; 2</option>');
+  picker.innerHTML = options.join("") + '<option value="all">All</option>';
   picker.value = signals.tickerLimit;
 }
 
 function updateSignalResults(refresh = false) {
   const rows = signals.result?.rows || [];
   syncSignalTickerLimit(rows);
-  const limit = coinsPerPost(signals.tickerLimit);
   const visible = rows.filter(row => (!signals.exchange || row.exchange === signals.exchange) &&
     (!signals.market || row.market === signals.market) &&
     (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount) &&
-    (row.ticker_position ?? 1) <= limit);
+    matchesTickerPosition(row, signals.tickerLimit));
   const sameRows = signalCharts.session && visible.length === signals.visibleRows.length &&
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
   if (!sameRows || refresh) {
@@ -938,8 +945,8 @@ function updateSignalStatus() {
     if (signals.pending) {
       const progress = signals.pending.refreshCharts ? "Updating charts…" : "Checking for new posts…";
       status.textContent += (count < requested ? " " : " · ") + progress;
-    } else if (needsMoreCoins()) {
-      status.textContent += " · Use Load signals to include more coins per post.";
+    } else if (needsTickerLookup()) {
+      status.textContent += " · Use Load signals to fetch the selected ticker positions.";
     }
   } else status.textContent = "";
 }
@@ -996,7 +1003,7 @@ async function signalsPage(version) {
     <div><label class="field-name" for="signal-ticker-count">Ticker count</label><select id="signal-ticker-count">
       <option value="">All</option><option value="single">Single ticker</option><option value="multi">Multi ticker</option>
     </select></div>
-    <div><label class="field-name" for="signal-ticker-limit">Coins per post</label><select id="signal-ticker-limit"></select></div>
+    <div><label class="field-name" for="signal-ticker-limit">Ticker position</label><select id="signal-ticker-limit"></select></div>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
     <div><label class="field-name" for="signal-delay">Trade delay (ms)</label>
     <div class="number-box"><input type="number" id="signal-delay" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div>
@@ -1400,7 +1407,7 @@ document.addEventListener("change", event => {
     signals.error = "";
     cacheSignals();
     updateSignalResults();
-    if (input.id === "signal-ticker-limit" && needsMoreCoins()) return loadSignals();
+    if (input.id === "signal-ticker-limit" && needsTickerLookup()) return loadSignals();
   } else if (input.id === "signal-profit-method") {
     signals.profitMethod = input.value === "median" ? "median" : "average";
     cacheSignals();

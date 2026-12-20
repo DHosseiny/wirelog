@@ -142,7 +142,7 @@ test("opening Signals restores compatible hosted results without dispatching a l
   const field = id => panel.document.getElementById(id);
   assert.equal(field("signal-action").value, "");
   assert.equal(field("signal-ticker-count").value, "");
-  assert.equal(field("signal-ticker-limit").value, "2");
+  assert.equal(field("signal-ticker-limit").value, "first_two");
   assert.match(field("signals-results").innerHTML, /NewListingsFeed\/42/);
   assert.match(field("signals-results").innerHTML, /DelistingsFeed\/42/);
   panel.location.hash = "#candles";
@@ -235,17 +235,19 @@ test("ticker count filters loaded signals by coin, combines with other filters a
   assert.deepEqual(queries, [{count: "4"}, {count: "1", action: "Listing", exchange: "Upbit", ticker_count: "single"}]);
 });
 
-test("coins per post expands one signal into independently measured rows and preserves the message", async () => {
+test("ticker positions select independent rows and calculations or the first pair", async () => {
   const storage = new Map(), queries = [], reports = new Map();
   const panel = await openPanel(false, storage, async path => {
     const query = Object.fromEntries(new URL(path, "https://wirelog.test").searchParams);
     queries.push(query);
-    return {rows: query.cached_count ? [] : bithumbCoins.slice(0, Number(query.ticker_limit || 2))};
+    const matches = bithumbCoins.filter(r => !query.ticker_limit || r.ticker_position === Number(query.ticker_limit));
+    return {rows: query.cached_count ? [] : matches};
   }, (_, data, signal, foreground, report) => reports.set(data.ticker, report));
   const field = id => panel.document.getElementById(id);
   const picker = field("signal-ticker-limit");
-  assert.equal(picker.value, "2");
-  assert.match(picker.innerHTML, /value="2">2<.*value="all">All</);
+  assert.equal(picker.value, "first_two");
+  assert.match(picker.innerHTML, /value="2">2<.*value="first_two">1 &amp; 2<.*value="3">3<.*value="all">All</);
+  assert.equal((picker.innerHTML.match(/&amp;/g) || []).length, 1);
   panel.change("signal-action", "Delisting");
   panel.change(picker.id, "1");
   field("signal-count").value = "1";
@@ -255,7 +257,12 @@ test("coins per post expands one signal into independently measured rows and pre
   const savedSingle = await openPanel(false, storage, assert.fail);
   assert.equal(savedSingle.document.getElementById(picker.id).value, "1");
   await panel.change(picker.id, "2");
-  assert.deepEqual(queries[1], {count: "1", action: "Delisting"});
+  assert.deepEqual(queries[1], {count: "1", action: "Delisting", ticker_limit: "2"});
+  assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["CVC"]);
+  assert.match(field("signals-results").innerHTML, />#2<.*delisting-cvc/s);
+  assert.doesNotMatch(field("signals-results").innerHTML, /delisting-aht/);
+  await panel.change(picker.id, "first_two");
+  assert.deepEqual(queries[2], {count: "1", action: "Delisting"});
   const table = field("signals-results").innerHTML;
   assert.match(field("signals-status").textContent, /1 delisting signal .*2 coin rows/);
   assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["AHT", "CVC"]);
@@ -281,29 +288,47 @@ test("coins per post expands one signal into independently measured rows and pre
   assert.equal(field("signal-peak-profit").textContent, "+2.00% (1/1)");
   assert.doesNotMatch(field("signals-results").innerHTML, /delisting-cvc/);
   panel.change(picker.id, "2");
+  assert.equal(field("signal-peak-profit").textContent, "+10.00% (1/1)");
+  assert.equal(field("signal-peak-median").textContent, "3 s");
+  assert.equal(panel.profitCharts.at(-1).points[1].tradeCount, 1);
+  assert.equal(panel.tpCharts.at(-1).points[1].tradeCount, 1);
+  assert.equal(panel.trailingCharts.at(-1).displayedCount, 1);
+  assert.doesNotMatch(field("signals-results").innerHTML, /delisting-aht/);
+  const savedSecond = await openPanel(false, storage, assert.fail);
+  assert.equal(savedSecond.document.getElementById(picker.id).value, "2");
+  assert.deepEqual(Array.from(savedSecond.preloads[0].rows, r => r.ticker), ["CVC"]);
+  panel.change(picker.id, "first_two");
   assert.equal(field("signal-peak-profit").textContent, "+6.00% (2/2)");
-  assert.equal(queries.length, 2);
+  assert.equal(queries.length, 3);
   await panel.submit();
-  assert.equal(queries[2].cached_count, "1");
-  assert.equal(queries[2].before_delisting, "628");
-  assert.equal(queries[2].after_delisting, "628");
+  assert.equal(queries[3].cached_count, "1");
+  assert.equal(queries[3].before_delisting, "628");
+  assert.equal(queries[3].after_delisting, "628");
   const restored = await openPanel(false, storage, assert.fail);
-  assert.equal(restored.document.getElementById(picker.id).value, "2");
+  assert.equal(restored.document.getElementById(picker.id).value, "first_two");
   assert.equal(restored.document.getElementById("signals-results").innerHTML, table);
 });
 
-test("a hosted All selection restores whole posts, collapses duplicate coins and keeps original numbers", async () => {
+test("a hosted All selection filters by exact position and leaves single-ticker posts unchanged", async () => {
   const {schema} = await openPanel(false, new Map());
   const [first, second] = bithumbCoins;
-  const saved = {runId: "20", query: {schema, count: 1, action: "Delisting", ticker_limit: "all"},
-    rows: [second, first, second, {...first, id: 627}]};
+  const triple = [first, second, {...first, ticker: "XYZ", ticker_position: 3}].map(r =>
+    ({...r, ticker_count: 3, text: "$AHT, $CVC, $XYZ delisted from Bithumb spot"}));
+  const single = {...first, id: 627, text: "$AHT delisted from Bithumb spot", ticker_count: 1};
+  const saved = {runId: "20", query: {schema, count: 2, action: "Delisting", ticker_limit: "all"},
+    rows: [triple[1], ...triple, single, {...single, id: 626}]};
   const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: async () => saved});
   assert.equal(panel.document.getElementById("signal-ticker-limit").value, "all");
-  assert.deepEqual(Array.from(panel.preloads[0].rows, r => [r.id, r.ticker]), [[628, "AHT"], [628, "CVC"]]);
+  const visible = () => Array.from(panel.preloads.at(-1).rows, r => [r.id, r.ticker]);
+  assert.deepEqual(visible(), [[628, "AHT"], [628, "CVC"], [628, "XYZ"], [627, "AHT"]]);
+  panel.change("signal-ticker-limit", "3");
+  assert.deepEqual(visible(), [[628, "XYZ"], [627, "AHT"]]);
   panel.change("signal-ticker-count", "single");
   assert.equal(panel.document.getElementById("signal-ticker-limit").parentElement.hidden, true);
-  assert.equal(panel.document.getElementById("signals-results").innerHTML, "");
+  assert.deepEqual(visible(), [[627, "AHT"]]);
   panel.change("signal-ticker-count", "multi");
+  assert.deepEqual(visible(), [[628, "XYZ"]]);
+  panel.change("signal-ticker-limit", "first_two");
   assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker_position), [1, 2]);
 });
 
@@ -352,7 +377,7 @@ test("legacy signal snapshots restore the form without displaying unverified row
   assert.match(panel.main.innerHTML, /id="signal-count"[^>]+value="7"/);
   assert.equal(panel.document.getElementById("signal-exchange").value, "Upbit");
   assert.equal(panel.document.getElementById("signal-action").value, "Listing");
-  assert.equal(panel.document.getElementById("signal-ticker-limit").value, "2");
+  assert.equal(panel.document.getElementById("signal-ticker-limit").value, "first_two");
   assert.equal(panel.document.getElementById("signals-results").innerHTML, "");
   assert.equal(panel.preloads.length, 0);
 });

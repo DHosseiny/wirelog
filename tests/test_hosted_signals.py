@@ -38,7 +38,7 @@ def test_invalid_signals_spec(raw):
     assert hosted_signals.lookup(raw)["error"]
 
 
-@pytest.mark.parametrize("limit", [2, "all"])
+@pytest.mark.parametrize("limit", [2, "first_two", "all"])
 def test_hosted_coinbase_roadmap_query_preserves_filter(monkeypatch, limit):
     query = {"count": 3, "exchange": "Coinbase", "market": "Roadmap", "action": "Listing", "ticker_count": "multi",
              "ticker_limit": limit}

@@ -242,15 +242,15 @@ window.wirelogHosted = (() => {
       const tickerCount = url.searchParams.get("ticker_count");
       if (tickerCount && !["single", "multi"].includes(tickerCount)) throw new Error("Choose a supported ticker count.");
       const tickerLimit = url.searchParams.get("ticker_limit");
-      if (tickerLimit !== null && tickerLimit !== "all" && !numericId(tickerLimit)) {
-        throw new Error("Choose a positive whole number of coins per post or All.");
+      if (tickerLimit !== null && !["first_two", "all"].includes(tickerLimit) && !numericId(tickerLimit)) {
+        throw new Error("Choose a ticker position, 1 & 2, or All.");
       }
       const spec = {count};
       if (exchange) spec.exchange = exchange;
       if (market) spec.market = market;
       if (action) spec.action = action;
       if (tickerCount) spec.ticker_count = tickerCount;
-      if (tickerLimit) spec.ticker_limit = tickerLimit === "all" ? "all" : Number(tickerLimit);
+      if (tickerLimit) spec.ticker_limit = numericId(tickerLimit) ? Number(tickerLimit) : tickerLimit;
       if (schema) spec.schema = schema;
       if (url.searchParams.has("oldest")) spec.oldest = url.searchParams.get("oldest");
       for (const name of ["before_listing", "before_delisting", "after_listing", "after_delisting", "cached_count", "base_run"]) {

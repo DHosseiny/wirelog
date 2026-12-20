@@ -20,7 +20,7 @@ from .sources.base import HTTP
 
 
 FEEDS = {"Listing": "NewListingsFeed", "Delisting": "DelistingsFeed"}
-DEFAULT_TICKER_LIMIT = 2
+DEFAULT_TICKER_LIMIT = "first_two"
 CHART_INDEX_URL = "https://static.cryptolisting.ws/peaks.json"
 NOTICES = {
     "added to Robinhood assets": ("Robinhood", "Listing", None),
@@ -104,8 +104,18 @@ def parse_signal(text, ticker_limit=DEFAULT_TICKER_LIMIT):
     quotes = None
     if upbit and upbit["quotes"]:
         quotes = ", ".join(dict.fromkeys(code.strip() for code in upbit["quotes"].split(",")))
+    # Select positions in the original distinct headline before testing chart availability.
+    if len(tickers) == 1 or ticker_limit == "all":
+        positions = range(1, len(tickers) + 1)
+    elif ticker_limit == "first_two":
+        positions = (1, 2)
+    elif ticker_limit <= len(tickers):
+        positions = (ticker_limit,)
+    else:
+        return None
     coins = []
-    for position, ticker in enumerate(tickers[:ticker_limit], 1):
+    for position in positions:
+        ticker = tickers[position - 1]
         currency = quotes or listing_currency(body, ticker, [other for other in tickers if other != ticker])
         coins.append({"ticker": ticker, "currency": currency, "ticker_position": position})
     return {"ticker_count": len(tickers), "exchange": exchange, "action": action, "market": market,
@@ -249,10 +259,8 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         raise ValueError("Choose a supported signal type.")
     if ticker_count not in (None, "single", "multi"):
         raise ValueError("Choose a supported ticker count.")
-    if ticker_limit == "all":
-        ticker_limit = None
-    elif type(ticker_limit) is not int or ticker_limit < 1:
-        raise ValueError("Choose a positive whole number of coins per post or All.")
+    if ticker_limit not in ("first_two", "all") and (type(ticker_limit) is not int or ticker_limit < 1):
+        raise ValueError("Choose a ticker position, 1 & 2, or All.")
     if market is not None and (market != "Roadmap" or exchange != "Coinbase"):
         raise ValueError("Choose Roadmap only for Coinbase.")
     before = {"Listing": before_listing, "Delisting": before_delisting}
