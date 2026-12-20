@@ -20,6 +20,7 @@ from .sources.base import HTTP
 
 
 FEEDS = {"Listing": "NewListingsFeed", "Delisting": "DelistingsFeed"}
+DEFAULT_TICKER_LIMIT = 2
 CHART_INDEX_URL = "https://static.cryptolisting.ws/peaks.json"
 NOTICES = {
     "added to Robinhood assets": ("Robinhood", "Listing", None),
@@ -80,7 +81,7 @@ def _chart_slug(row):
     return f"{event}-{ticker}-{row['timestamp'][:10]}"
 
 
-def parse_signal(text, ticker_limit=1):
+def parse_signal(text, ticker_limit=DEFAULT_TICKER_LIMIT):
     # Match the trading bot's case-sensitive, first-line grammar. A ticker can
     # contain combining marks after its first Unicode letter or number.
     headline, _, body = text.lstrip(JS_WHITESPACE).partition("\n")
@@ -111,7 +112,7 @@ def parse_signal(text, ticker_limit=1):
             **coins[0], "_other_coins": coins[1:]}
 
 
-def _page(content, exchange=None, action="Listing", ticker_limit=1):
+def _page(content, exchange=None, action="Listing", ticker_limit=DEFAULT_TICKER_LIMIT):
     history = BeautifulSoup(content, "lxml", from_encoding="utf-8").select_one(".tgme_channel_history")
     if history is None:
         raise SignalFeedError("Telegram did not return the channel history.")
@@ -239,7 +240,7 @@ def _feed_signals(http, exchange, action, charts, first_page, ticker_limit, befo
 
 def collect_signals(count, exchange=None, action=None, ticker_count=None, before_listing=None, before_delisting=None,
                     after_listing=None, after_delisting=None, cached_count=0, oldest=None, market=None, chart_dir=None,
-                    ticker_limit=1):
+                    ticker_limit=DEFAULT_TICKER_LIMIT):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
     if exchange is not None and exchange not in SIGNAL_EXCHANGES:

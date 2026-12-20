@@ -203,7 +203,8 @@ const signalHeaders = ["Message text", "Detected time", "Message timestamp", "Ex
   "Latest trade time", "Previous trade times", "Listing/Delisting", "Market", "Currency"];
 const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "Peak 24 h": "24h"};
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
-const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", tickerLimit: "1",
+const defaultTickerLimit = "2";
+const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", tickerLimit: defaultTickerLimit,
   delayMs: 500, durationMinutes: 20,
   trailingSeconds: 1, trailingBasis: "price", trailingSource: "close", tpSource: "shadows", profitMethod: "average",
   result: null, visibleRows: [], pending: null, loading: false, error: ""};
@@ -217,8 +218,8 @@ const signalCacheKey = "wirelog.listingSignals";
 // A table change invalidates every saved lookup, including the last-view snapshot.
 const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker", "ticker_count", "market",
   "currency", "announcement_url", "newlistings_url", "detected_at", "trade_times"];
-// Older combined lookups could omit Coinbase signals between their saved cursors.
-const signalCacheVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields, "chart_key"]);
+// Archived queries omit the default limit. A different default changes which coins were collected.
+const signalCacheVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields, "chart_key", defaultTickerLimit]);
 const signalLookups = new Map();
 
 function validSignalRows(rows) {
@@ -231,7 +232,7 @@ function validSignalDuration(minutes) {
   return Number.isInteger(minutes) && minutes >= 1 && minutes <= maxDurationMinutes;
 }
 
-function signalLookupKey({exchange, action, tickerCount, market = "", tickerLimit = "1"} = signals) {
+function signalLookupKey({exchange, action, tickerCount, market = "", tickerLimit = defaultTickerLimit} = signals) {
   return signalCacheKey + "." + JSON.stringify([hosted ? state.config.repository : "local",
     exchange, action, tickerCount, market, tickerLimit]);
 }
@@ -296,6 +297,7 @@ function restoreLocalSignals() {
   if (signals.result && (!saved.savedAt || signals.result.savedAt >= saved.savedAt)) return;
   if (saved.version === signalCacheVersion && validSignalRows(saved.rows)) {
     signals.result = saved;
+    signals.tickerLimit = saved.tickerLimit || defaultTickerLimit;
     const key = signalLookupKey({exchange: saved.loadedExchange, market: saved.loadedMarket,
       action: saved.loadedAction, tickerCount: saved.loadedTickerCount, tickerLimit: saved.loadedTickerLimit});
     const cached = savedLookup(key);
@@ -311,7 +313,6 @@ function restoreLocalSignals() {
   signals.market = saved.market || "";
   signals.action = saved.action ?? signals.action;
   signals.tickerCount = saved.tickerCount || "";
-  signals.tickerLimit = saved.tickerLimit || "1";
   if (Number.isFinite(saved.delayMs) && saved.delayMs >= 0) signals.delayMs = saved.delayMs;
   if (validSignalDuration(saved.durationMinutes)) signals.durationMinutes = saved.durationMinutes;
   signals.trailingSeconds = saved.trailingSeconds === 60 ? 60 : 1;
@@ -333,7 +334,7 @@ function signalCoinKey(row) {
 }
 
 function coinsPerPost(limit) {
-  return limit === "all" ? Infinity : Number(limit ?? 1);
+  return limit === "all" ? Infinity : Number(limit ?? defaultTickerLimit);
 }
 
 function needsMoreCoins() {
@@ -964,7 +965,7 @@ async function signalsPage(version) {
         signals.market = query?.market || "";
         signals.action = query?.action || "";
         signals.tickerCount = query?.ticker_count || "";
-        signals.tickerLimit = String(query.ticker_limit ?? 1);
+        signals.tickerLimit = String(query.ticker_limit ?? defaultTickerLimit);
         const key = signalLookupKey();
         const cached = savedLookup(key);
         if (cached?.runId !== runId || cached?.exhausted === undefined) {
@@ -1047,7 +1048,7 @@ async function loadSignals() {
     if (market) params.set("market", market);
     if (action) params.set("action", action);
     if (tickerCount) params.set("ticker_count", tickerCount);
-    if (tickerLimit !== "1") params.set("ticker_limit", tickerLimit);
+    if (tickerLimit !== defaultTickerLimit) params.set("ticker_limit", tickerLimit);
     if (cached) {
       // Show the saved slice immediately while checking for changes.
       signals.result = {...scope, rows: firstSignalPosts(rows, count), runId: cached.runId, savedAt: Date.now()};

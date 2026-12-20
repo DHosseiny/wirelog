@@ -142,6 +142,7 @@ test("opening Signals restores compatible hosted results without dispatching a l
   const field = id => panel.document.getElementById(id);
   assert.equal(field("signal-action").value, "");
   assert.equal(field("signal-ticker-count").value, "");
+  assert.equal(field("signal-ticker-limit").value, "2");
   assert.match(field("signals-results").innerHTML, /NewListingsFeed\/42/);
   assert.match(field("signals-results").innerHTML, /DelistingsFeed\/42/);
   panel.location.hash = "#candles";
@@ -239,18 +240,22 @@ test("coins per post expands one signal into independently measured rows and pre
   const panel = await openPanel(false, storage, async path => {
     const query = Object.fromEntries(new URL(path, "https://wirelog.test").searchParams);
     queries.push(query);
-    return {rows: query.cached_count ? [] : bithumbCoins.slice(0, Number(query.ticker_limit || 1))};
+    return {rows: query.cached_count ? [] : bithumbCoins.slice(0, Number(query.ticker_limit || 2))};
   }, (_, data, signal, foreground, report) => reports.set(data.ticker, report));
   const field = id => panel.document.getElementById(id);
   const picker = field("signal-ticker-limit");
-  assert.equal(picker.value, "1");
+  assert.equal(picker.value, "2");
   assert.match(picker.innerHTML, /value="2">2<.*value="all">All</);
   panel.change("signal-action", "Delisting");
+  panel.change(picker.id, "1");
   field("signal-count").value = "1";
   await panel.submit();
+  assert.equal(queries[0].ticker_limit, "1");
   assert.equal(panel.preloads[0].rows.length, 1);
+  const savedSingle = await openPanel(false, storage, assert.fail);
+  assert.equal(savedSingle.document.getElementById(picker.id).value, "1");
   await panel.change(picker.id, "2");
-  assert.deepEqual(queries[1], {count: "1", action: "Delisting", ticker_limit: "2"});
+  assert.deepEqual(queries[1], {count: "1", action: "Delisting"});
   const table = field("signals-results").innerHTML;
   assert.match(field("signals-status").textContent, /1 delisting signal .*2 coin rows/);
   assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["AHT", "CVC"]);
@@ -341,12 +346,13 @@ test("chart-sourced detection times retain microseconds and show their source be
 });
 
 test("legacy signal snapshots restore the form without displaying unverified rows", async () => {
-  const saved = {requested: 7, exchange: "Upbit", rows: [row]};
+  const saved = {requested: 7, exchange: "Upbit", tickerLimit: "1", rows: [row]};
   const storage = new Map([["wirelog.listingSignals", JSON.stringify(saved)]]);
   const panel = await openPanel(false, storage);
   assert.match(panel.main.innerHTML, /id="signal-count"[^>]+value="7"/);
   assert.equal(panel.document.getElementById("signal-exchange").value, "Upbit");
   assert.equal(panel.document.getElementById("signal-action").value, "Listing");
+  assert.equal(panel.document.getElementById("signal-ticker-limit").value, "2");
   assert.equal(panel.document.getElementById("signals-results").innerHTML, "");
   assert.equal(panel.preloads.length, 0);
 });

@@ -392,8 +392,8 @@ def test_coins_per_post_keeps_the_whole_last_post_and_original_order(tmp_path, m
         params = dict(count=1, exchange="Bithumb", action="Delisting", ticker_count="multi")
         for invalid in ("0", "-1", "1.5", "other"):
             assert client.get("/api/signals", params={**params, "ticker_limit": invalid}).status_code == 422
-        for limit in (2, "all"):
-            rows = client.get("/api/signals", params={**params, "ticker_limit": limit}).json()["rows"]
+        for options in ({}, {"ticker_limit": 2}, {"ticker_limit": "all"}):
+            rows = client.get("/api/signals", params={**params, **options}).json()["rows"]
             assert [(r["ticker"], r["ticker_position"]) for r in rows] == [("AHT", 1), ("CVC", 2)]
             assert all(r["id"] == 628 and r["text"] == text and r["announcement_url"] == source for r in rows)
             assert [signals._chart_slug(r) for r in rows] == [
@@ -407,7 +407,7 @@ def test_ticker_limit_precedes_chart_filter_and_keeps_per_coin_details(monkeypat
                    message(3, "$ONE listed on Binance spot")),
         2: page(message(1, "$TWO, $ONE listed on Binance spot<br>TWO/USDC and ONE/TRY")),
     }, index)
-    rows = signals.collect_signals(3, "Binance", "Listing", ticker_limit=2, after_listing=3, before_listing=2,
+    rows = signals.collect_signals(3, "Binance", "Listing", after_listing=3, before_listing=2,
                                    cached_count=1)["rows"]
     assert [(r["id"], r["ticker"], r["ticker_position"], r["ticker_count"], r["currency"]) for r in rows] == [
         (4, "TWO", 2, 3, "USDT"), (1, "TWO", 1, 2, "USDC"), (1, "ONE", 2, 2, "TRY")]
@@ -432,7 +432,7 @@ def test_chart_matches_exchange_market_first_ticker_and_utc_day(monkeypatch):
         message(3, "$MISSING, $WRONGMARKET listed on Binance spot"),
         message(2, "$A\u0301, $B listed on Binance futures", "2026-11-13T00:15:00+03:30"),
     )}, index)
-    row, = signals.collect_signals(20)["rows"]
+    row, = signals.collect_signals(20, ticker_limit=1)["rows"]
     assert (row["id"], row["ticker"], row["timestamp"]) == (2, "A\u0301", "2026-11-12T20:45:00Z")
 
 
@@ -481,7 +481,7 @@ def test_coinbase_market_and_ticker_filters_backfill_and_serve_cached_chart(tmp_
     monkeypatch.setattr(SignalCharts, "_generate", generate)
     monkeypatch.setattr(signals, "listing_details", lambda *args: ListingDetails(detected))
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
-        query = {"count": 1, "exchange": "Coinbase", "ticker_count": "multi", "market": "Roadmap"}
+        query = {"count": 1, "exchange": "Coinbase", "ticker_count": "multi", "ticker_limit": 1, "market": "Roadmap"}
         assert client.get("/api/signals", params={**query, "market": "Spot"}).status_code == 422
         assert client.get("/api/signals", params={**query, "exchange": "Upbit"}).status_code == 422
         assert client.get("/api/signals", params={**query, "action": "Delisting"}).json() == {"rows": []}
