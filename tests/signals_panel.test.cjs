@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const script = readFileSync(join(__dirname, "../news_panel/static/app.js"), "utf8");
 const chartScript = readFileSync(join(__dirname, "../news_panel/static/signal-chart.js"), "utf8");
 const config = {date_range: true, google: {}, sources: [],
-  signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]};
+  signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit", "non-upbit"]};
 const row = {id: 42, ticker_count: 2, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
   detected_at: "2026-12-02T21:15:06.123456Z",
   trade_times: {current: ["2026-12-03T02:00:00Z"], previous: ["2026-12-02T21:00:00Z", "2026-12-02T23:00:00Z"],
@@ -1484,6 +1484,9 @@ for (const isHosted of [false, true]) {
     panel.change("signal-action", "Delisting");
     assert.deepEqual(posts(), ["DelistingsFeed/42", "DelistingsFeed/41"]);
     assert.equal(field("signal-peak-median").textContent, "400 ms");
+    panel.change("signal-exchange", "non-upbit");
+    assert.deepEqual(posts(), ["DelistingsFeed/41"]);
+    assert.equal(field("signal-peak-median").textContent, "500 ms");
     panel.change("signal-exchange", "Upbit");
     assert.equal(field("signal-peak-median").textContent, "300 ms");
     assert.match(field("signals-status").textContent, /1 of 3 signals/);
@@ -1517,6 +1520,7 @@ for (const isHosted of [false, true]) {
     const request = async path => {
       requests.push(path);
       const exchange = new URL(path, "https://wirelog.test").searchParams.get("exchange");
+      if (exchange === "non-upbit") return {rows: [binance, roadmap]};
       return {rows: exchange ? rows.filter(signal => signal.exchange === exchange) : rows};
     };
     let panel = await openPanel(isHosted, storage, request);
@@ -1543,6 +1547,9 @@ for (const isHosted of [false, true]) {
     await panel.submit();
     checkExchangeChoices("");
     assert.deepEqual(visibleIds(), [42, 41, 40]);
+    panel.change("signal-exchange", "non-upbit");
+    checkExchangeChoices("non-upbit");
+    assert.deepEqual(visibleIds(), [41]);
     panel.change("signal-exchange", "Upbit");
     assert.deepEqual(visibleIds(), [42, 40]);
     assert.match(field("signals-status").textContent, /2 of 3 listing signals/);
@@ -1570,6 +1577,10 @@ for (const isHosted of [false, true]) {
       "/api/signals?count=3&exchange=Upbit&action=Listing", "/api/signals?count=3&action=Listing",
       "/api/signals?count=3&exchange=Bithumb&action=Listing",
     ]);
+    panel.change("signal-exchange", "non-upbit");
+    await panel.submit();
+    assert.equal(requests.at(-1), "/api/signals?count=3&exchange=non-upbit&action=Listing");
+    assert.deepEqual(visibleIds(), [41, 3599]);
   });
 
   test(`${isHosted ? "hosted" : "local"} signals link messages and announcements, copy fields, and retain chart history`, async () => {

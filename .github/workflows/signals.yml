@@ -20,6 +20,10 @@ jobs:
     timeout-minutes: 60
     env:
       WIRELOG_SIGNAL_CHART_DIR: ${{ github.workspace }}/.signal-cache/signal-charts
+      INCLUDE_COINBASE: >-
+        ${{ !fromJSON(inputs.request).exchange ||
+            fromJSON(inputs.request).exchange == 'Coinbase' ||
+            fromJSON(inputs.request).exchange == 'non-upbit' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,7 +33,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
       - name: Restore Coinbase charts
-        if: ${{ !fromJSON(inputs.request).exchange || fromJSON(inputs.request).exchange == 'Coinbase' }}
+        if: env.INCLUDE_COINBASE == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: archive
@@ -37,12 +41,12 @@ jobs:
           sparse-checkout: signal-charts
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: ${{ !fromJSON(inputs.request).exchange || fromJSON(inputs.request).exchange == 'Coinbase' }}
+        if: env.INCLUDE_COINBASE == 'true'
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Build Candle Viewer readers
-        if: ${{ !fromJSON(inputs.request).exchange || fromJSON(inputs.request).exchange == 'Coinbase' }}
+        if: env.INCLUDE_COINBASE == 'true'
         working-directory: candle-viewer
         run: |
           npm ci --no-audit --no-fund

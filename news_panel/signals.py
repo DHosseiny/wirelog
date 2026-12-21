@@ -41,7 +41,8 @@ NOTICES = {
     "delisted from Bithumb spot": ("Bithumb", "Delisting", "Spot"),
     "delisted from Upbit spot": ("Upbit", "Delisting", "Spot"),
 }
-SIGNAL_EXCHANGES = sorted({fields[0] for fields in NOTICES.values()} | {"Upbit"})
+NON_UPBIT = "non-upbit"
+SIGNAL_EXCHANGES = sorted({fields[0] for fields in NOTICES.values()} | {"Upbit"}) + [NON_UPBIT]
 UPBIT = re.compile(r"listed on Upbit spot(?: \((?P<quotes>(?:KRW|BTC|USDT)(?:, *(?:KRW|BTC|USDT))*)\))?")
 HEADLINE = re.compile(r"(\$[^\s,・]+(?:,[ \t]*\$[^\s,・]+)*)[ \t]+([^・]+?)[ \t]*・?")
 # ECMAScript trimStart/trimEnd include the BOM and the Unicode space separators.
@@ -49,6 +50,12 @@ JS_WHITESPACE = (
     "\t\n\v\f\r \xa0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff"
     + "".join(chr(c) for c in range(0x2000, 0x200B))
 )
+
+
+def _matches_exchange(venue, selection):
+    if selection == NON_UPBIT:
+        return venue != "Upbit"
+    return selection is None or venue == selection
 
 
 def _published_charts(http, exchange, action):
@@ -63,7 +70,7 @@ def _published_charts(http, exchange, action):
         if action and action != kind:
             continue
         prefixes = tuple(event + "-" for (venue, _, event_action), event in CHART_EVENTS.items()
-                         if event_action == kind and (not exchange or venue == exchange))
+                         if event_action == kind and _matches_exchange(venue, exchange))
         matches = {slug for slug, peak in index.items() if peak and slug.startswith(prefixes)}
         if matches:
             charts[kind] = matches
@@ -143,7 +150,7 @@ def _page(content, exchange=None, action="Listing", ticker_limit=DEFAULT_TICKER_
             image.replace_with(image["alt"])
         text = body.get_text()
         fields = parse_signal(text, ticker_limit)
-        if fields is None or fields["action"] != action or (exchange is not None and fields["exchange"] != exchange):
+        if fields is None or fields["action"] != action or not _matches_exchange(fields["exchange"], exchange):
             continue
         published = message.select_one(".tgme_widget_message_date time[datetime]")
         try:
@@ -206,7 +213,10 @@ def _fill_listing_details(row):
 
 def _feed_signals(http, exchange, action, charts, first_page, ticker_limit, before=None, after=None, market=None):
     url = f"https://t.me/s/{FEEDS[action]}"
-    first_chart_day = min((slug[-10:] for slug in charts), default=None) if exchange else None
+    # Coinbase charts are generated separately and can predate the published index.
+    first_chart_day = None
+    if not _matches_exchange("Coinbase", exchange):
+        first_chart_day = min((slug[-10:] for slug in charts), default=None)
     seen = set()
     while True:
         params = {"before": before} if before else {}
@@ -290,7 +300,7 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         for kind in FEEDS:
             if (action and kind != action) or (market and kind != "Listing"):
                 continue
-            if kind not in charts and exchange not in (None, "Coinbase"):
+            if kind not in charts and not _matches_exchange("Coinbase", exchange):
                 continue
             matches = charts.get(kind, set())
             if after[kind]:

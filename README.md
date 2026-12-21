@@ -18,6 +18,8 @@ Open **Listing Signals**, enter a count (default **20**), and choose an exchange
 
 **Ticker position** applies to multi-ticker posts. Choose **1 & 2** (default) for the first two distinct coins in headline order, a number for that position alone, or **All** for every coin. For example, choosing **2** for $AHT and $CVC shows only **#2 CVC**. Single-ticker posts are unchanged. **Signal count** counts posts. Each selected coin with a chart gets its own row and contributes separately to the calculations. Missing positions and coins without charts are skipped without renumbering.
 
+Choose **non-upbit** under **Exchange** to include every supported exchange except Upbit. This applies to both listings and delistings.
+
 Choosing **Coinbase** reveals a **Market** filter. **All** includes spot and futures listings, roadmap additions and spot and futures delistings. **Roadmap** includes only roadmap additions, which count as listings.
 
 Wirelog also recognizes Bithumb spot listings, Binance spot, futures and Alpha 2.0, Upbit spot, and Robinhood asset additions. Each row keeps the full message. A dash in the Market column means the headline leaves the market unspecified.

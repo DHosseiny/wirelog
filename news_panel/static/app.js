@@ -723,6 +723,11 @@ function signalTable(rows) {
     <p id="signal-tp-summary" class="caption"></p><div id="signal-tp-plot"></div></section>`;
 }
 
+function matchesSignalExchange(exchange, selection) {
+  if (selection === "non-upbit") return exchange !== "Upbit";
+  return !selection || exchange === selection;
+}
+
 function matchesTickerCount(row, selection) {
   if (!selection) return true;
   let count = row.ticker_count;
@@ -749,7 +754,7 @@ function syncSignalTickerLimit(rows) {
 }
 
 function matchingSignalRows(rows) {
-  return rows.filter(row => (!signals.exchange || row.exchange === signals.exchange) &&
+  return rows.filter(row => matchesSignalExchange(row.exchange, signals.exchange) &&
     (!signals.market || row.market === signals.market) &&
     (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount) &&
     matchesTickerPosition(row, signals.tickerLimit));

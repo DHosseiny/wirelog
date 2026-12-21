@@ -248,7 +248,7 @@ def test_exchange_selection_collects_requested_matches_across_pages(tmp_path, mo
     }, chart_index("binance-futures-listing-c", "binance-spot-listing-e", "upbit-spot-listing-b"))
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
         exchanges = client.get("/api/config").json()["signal_exchanges"]
-        assert exchanges == ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit"]
+        assert exchanges == ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit", "non-upbit"]
         assert client.get("/api/signals", params={"exchange": "unknown"}).status_code == 422
         response = client.get("/api/signals", params={"count": 2, "exchange": "Binance"})
         assert response.status_code == 200
@@ -462,6 +462,21 @@ def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch):
 def viewer_chart(row, **extra):
     anchor = datetime.fromisoformat(row["detected_at"] or row["timestamp"])
     return {"tk": row["ticker"], "us": round(anchor.timestamp() * 1_000_000), "mk": {"q": 0.001}, **extra}
+
+
+def test_non_upbit_skips_upbit_before_counting_and_keeps_coinbase_history(tmp_path, monkeypatch):
+    index = chart_index("upbit-spot-listing-one", "upbit-spot-delisting-two", "binance-spot-listing-one")
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(10, "$ONE listed on Upbit spot"), message(9, "$ONE listed on Binance spot"), before=9),
+        9: page(message(8, "$CARDS added to Coinbase roadmap", "2026-11-11T10:00:00Z")),
+    }, index, delistings={
+        None: page(message(7, "$TWO delisted from Upbit spot", channel="DelistingsFeed"),
+                   message(6, "$TIME delisted from Coinbase spot", "2026-11-12T05:00:00Z", "DelistingsFeed")),
+    })
+    monkeypatch.setattr(SignalCharts, "_generate", lambda self, rows: map(viewer_chart, rows))
+    rows = signals.collect_signals(3, exchange="non-upbit", chart_dir=tmp_path)["rows"]
+    assert [(row["exchange"], row["id"]) for row in rows] == [("Binance", 9), ("Coinbase", 6), ("Coinbase", 8)]
+    assert calls.cursors == [None, 9] and calls.delisting_cursors == [None]
 
 
 def test_coinbase_coins_have_separate_charts_and_backfill_by_post(tmp_path, monkeypatch):
