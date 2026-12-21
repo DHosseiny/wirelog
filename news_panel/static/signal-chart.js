@@ -1,7 +1,7 @@
 "use strict";
 
 function signalChartSlug(row) {
-  if (!["Listing", "Delisting"].includes(row?.action) || typeof row.ticker !== "string" ||
+  if (row?.chart_key || !["Listing", "Delisting"].includes(row?.action) || typeof row.ticker !== "string" ||
       !/^[\p{L}\p{N}][\p{L}\p{M}\p{N}]*$/u.test(row.ticker)) return null;
 
   let market;
@@ -168,7 +168,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
   const templateUrl = new URL("signal-chart.html.txt", document.currentScript.src);
   const assets = "https://static.cryptolisting.ws";
   function chartId(row) {
-    if (row?.exchange === "Coinbase" && typeof row.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key)) {
+    if (typeof row?.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key)) {
       return "viewer-" + row.chart_key;
     }
     return signalChartSlug(row);

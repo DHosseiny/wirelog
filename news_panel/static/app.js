@@ -205,11 +205,12 @@ const peakColumns = {"Peak 10 s": "10s", "Peak 1 min": "1m", "Peak 1 h": "1h", "
 const metricHeaders = ["Price at detection", "Retrace from 1 h peak", ...Object.keys(peakColumns), "After 5 min", "After 1 h", "After 24 h"];
 const defaultTickerLimit = "first_two";
 const signals = {count: "20", exchange: "", market: "", action: "Listing", tickerCount: "", tickerLimit: defaultTickerLimit,
-  delayMs: 500, durationMinutes: 20,
+  includeMissingCharts: true, delayMs: 500, durationMinutes: 20,
   trailingSeconds: 60, trailingBasis: "price", trailingSource: "shadows", tpSource: "shadows", profitMethod: "average",
   result: null, visibleRows: [], pending: null, loading: false, error: ""};
 const signalFilterFields = {"signal-exchange": "exchange", "signal-market": "market",
-  "signal-action": "action", "signal-ticker-count": "tickerCount", "signal-ticker-limit": "tickerLimit"};
+  "signal-action": "action", "signal-ticker-count": "tickerCount", "signal-ticker-limit": "tickerLimit",
+  "signal-include-missing-charts": "includeMissingCharts"};
 const signalChartBatchSize = 20;
 const maxDurationMinutes = 24 * 60;
 const maxTakeProfitPercent = 300;
@@ -218,18 +219,18 @@ const signalCacheKey = "wirelog.listingSignals";
 // A table change invalidates every saved lookup, including the last-view snapshot.
 const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker", "ticker_count", "market",
   "currency", "announcement_url", "newlistings_url", "detected_at", "trade_times"];
-// Archived queries omit the default limit. A different default changes which coins were collected.
-const signalCacheVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields, "chart_key", defaultTickerLimit]);
-// The previous picker selected up to N coins. Its rows still identify the exact position,
-// but its query and history cursors mean something different.
-const coinsPerPostVersion = JSON.stringify([signalHeaders, metricHeaders, signalFields, "chart_key", "2"]);
+// Older lookups can preview individual rows, but their history cursors skip missing charts.
+const signalSchema = [signalHeaders, metricHeaders, signalFields, "chart_key"];
+const signalCacheVersion = JSON.stringify([...signalSchema, defaultTickerLimit, "include_missing_charts"]);
+const previewSignalVersions = new Set(["2", defaultTickerLimit].map(limit => JSON.stringify([...signalSchema, limit])));
 const signalLookups = new Map();
 let previousSignalRows = [];
 
 function validSignalRows(rows) {
   return Array.isArray(rows) && rows.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
     ["Listing", "Delisting"].includes(row.action) && signalFields.every(field => Object.hasOwn(row, field)) &&
-    (row.exchange !== "Coinbase" || (typeof row.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key))));
+    ((row.exchange !== "Coinbase" && !Object.hasOwn(row, "chart_key")) ||
+      (typeof row.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key))));
 }
 
 function validSignalDuration(minutes) {
@@ -240,8 +241,9 @@ function signalLookupSource() {
   return hosted ? state.config.repository ?? null : "local";
 }
 
-function signalLookupKey({exchange, action, tickerCount, market = "", tickerLimit = defaultTickerLimit} = signals) {
-  return signalCacheKey + "." + JSON.stringify([signalLookupSource(), exchange, action, tickerCount, market, tickerLimit]);
+function signalLookupKey({exchange, action, tickerCount, market = "", tickerLimit = defaultTickerLimit,
+    includeMissingCharts = true} = signals) {
+  return signalCacheKey + "." + JSON.stringify([signalLookupSource(), exchange, action, tickerCount, market, tickerLimit, includeMissingCharts]);
 }
 
 function signalPostCount(rows) {
@@ -267,7 +269,7 @@ function savedLookup(key, preview = false) {
     const stored = JSON.parse(localStorage.getItem(key));
     if (stored && (!entry || stored.savedAt >= entry.savedAt)) entry = stored;
   } catch { /* Storage is optional. */ }
-  if (entry?.version === coinsPerPostVersion) return preview && validSignalRows(entry.rows) ? entry : null;
+  if (previewSignalVersions.has(entry?.version)) return preview && validSignalRows(entry.rows) ? entry : null;
   if (entry?.version === signalCacheVersion && validSignalRows(entry.rows)) return entry;
   if (preview) return null;
   signalLookups.delete(key);
@@ -286,7 +288,7 @@ function cacheSignals(freshLookup = false) {
   if (hosted || !signals.result || signals.result.preview) return;
   const snapshot = JSON.stringify({...signals.result, version: signalCacheVersion,
     exchange: signals.exchange, market: signals.market, action: signals.action, tickerCount: signals.tickerCount,
-    tickerLimit: signals.tickerLimit,
+    tickerLimit: signals.tickerLimit, includeMissingCharts: signals.includeMissingCharts,
     delayMs: signals.delayMs, durationMinutes: signals.durationMinutes, trailingSeconds: signals.trailingSeconds,
     trailingBasis: signals.trailingBasis, trailingSource: signals.trailingSource, tpSource: signals.tpSource,
     profitMethod: signals.profitMethod});
@@ -307,8 +309,10 @@ function restoreLocalSignals() {
   if (saved.version === signalCacheVersion && validSignalRows(saved.rows)) {
     signals.result = saved;
     signals.tickerLimit = saved.tickerLimit || defaultTickerLimit;
+    signals.includeMissingCharts = saved.includeMissingCharts !== false;
     const key = signalLookupKey({exchange: saved.loadedExchange, market: saved.loadedMarket,
-      action: saved.loadedAction, tickerCount: saved.loadedTickerCount, tickerLimit: saved.loadedTickerLimit});
+      action: saved.loadedAction, tickerCount: saved.loadedTickerCount, tickerLimit: saved.loadedTickerLimit,
+      includeMissingCharts: saved.loadedIncludeMissingCharts});
     const cached = savedLookup(key);
     if (!cached || (cached.exhausted === undefined && cached.rows.length === saved.rows.length)) {
       rememberLookup(key, saved.rows, undefined, signalPostCount(saved.rows) < saved.requested, saved.emptyAfter);
@@ -340,6 +344,10 @@ function signalPost(row) {
 
 function signalCoinKey(row) {
   return `${signalPost(row)}/${row.ticker}`;
+}
+
+function signalMeasurementKey(row) {
+  return row.chart_key || signalCoinKey(row);
 }
 
 function matchesTickerPosition(row, selection) {
@@ -608,7 +616,7 @@ function updateSignalSummaries() {
   const groups = new Map(Object.values(peakColumns).map(period => [period, []]));
   const measurements = signals.visibleRows
     .filter(row => !(row.exchange === "Upbit" && row.action === "Listing" && row.ticker?.toUpperCase() === "RITUAL"))
-    .map(row => signalCharts.measurementsById.get(signalCoinKey(row)));
+    .map(row => signalCharts.measurementsById.get(signalMeasurementKey(row)));
   const allTimes = [];
   for (const measurement of measurements) {
     if (!measurement) continue;
@@ -755,6 +763,7 @@ function syncSignalTickerLimit(rows) {
 
 function matchingSignalRows(rows) {
   return rows.filter(row => matchesSignalExchange(row.exchange, signals.exchange) &&
+    (signals.includeMissingCharts || !row.chart_key) &&
     (!signals.market || row.market === signals.market) &&
     (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount) &&
     matchesTickerPosition(row, signals.tickerLimit));
@@ -790,7 +799,7 @@ function updateSignalResults(refresh = false) {
         const detail = byId(`signal-chart-${index}`);
         // An expanded chart kept across a refresh still displays its own measurements.
         const retained = signalCharts.mounted.get(detail);
-        const key = signalCoinKey(row);
+        const key = signalMeasurementKey(row);
         if (retained && "measurement" in retained) signalCharts.measurementsById.set(key, retained.measurement);
         const measurement = signalCharts.measurementsById.get(key);
         if (measurement !== undefined || sameRows) {
@@ -886,7 +895,7 @@ function removeSignalChart(detail) {
 }
 
 function recordSignalMeasurement(index, measurement) {
-  const key = signalCoinKey(signals.visibleRows[index]);
+  const key = signalMeasurementKey(signals.visibleRows[index]);
   if (signalCharts.measurementsById.get(key) === measurement) return;
   signalCharts.measurementsById.set(key, measurement);
   updateSignalMetrics(byId(`signal-chart-${index}`), measurement?.metrics);
@@ -896,7 +905,7 @@ function recordSignalMeasurement(index, measurement) {
 async function mountSignalChart(index, detail) {
   if (signalCharts.mounted.has(detail)) return;
   const row = signals.visibleRows[index];
-  const key = signalCoinKey(row);
+  const key = signalMeasurementKey(row);
   const container = detail.querySelector(".signal-chart-mount");
   const controller = new AbortController();
   const mount = {index, controller, ready: false};
@@ -960,6 +969,7 @@ function updateSignalStatus() {
     if (market && market !== loadedMarket) filters.push(market);
     if (action && action !== loadedAction) filters.push(action + "s");
     if (tickerCount && tickerCount !== loadedTickerCount) filters.push(tickerCount + "-ticker");
+    if (!signals.includeMissingCharts && signals.result.loadedIncludeMissingCharts !== false) filters.push("CryptoListing.ws only");
     if (filters.length && !visibleCount) {
       status.textContent = "No matching signals in the loaded results. Use Load signals to fetch them.";
       return;
@@ -982,6 +992,8 @@ function updateSignalStatus() {
       status.textContent += (count < requested ? " " : " · ") + progress;
     } else if (needsTickerLookup()) {
       status.textContent += " · Use Load signals to fetch the selected ticker positions.";
+    } else if (signals.includeMissingCharts && signals.result.loadedIncludeMissingCharts === false) {
+      status.textContent += " · Use Load signals to include Candle Viewer charts.";
     }
   } else status.textContent = "";
 }
@@ -999,7 +1011,7 @@ async function signalsPage(version) {
     try {
       const saved = await hosted.latestSignals(signals.result?.runId);
       if (version !== state.version) return;
-      if (saved?.query?.schema === coinsPerPostVersion && validSignalRows(saved.rows)) {
+      if (previewSignalVersions.has(saved?.query?.schema) && validSignalRows(saved.rows)) {
         previousSignalRows = saved.rows;
       }
       if (saved && saved.query?.schema === signalCacheVersion && validSignalRows(saved.rows)) {
@@ -1011,6 +1023,7 @@ async function signalsPage(version) {
         signals.action = query?.action || "";
         signals.tickerCount = query?.ticker_count || "";
         signals.tickerLimit = String(query.ticker_limit ?? defaultTickerLimit);
+        signals.includeMissingCharts = query.include_missing_charts !== false;
         const key = signalLookupKey();
         const cached = savedLookup(key);
         if (cached?.runId !== runId || cached?.exhausted === undefined) {
@@ -1019,7 +1032,7 @@ async function signalsPage(version) {
         }
         signals.result = {rows: firstSignalPosts(rows, query.count), runId, requested: query.count, loadedExchange: signals.exchange,
           loadedMarket: signals.market, loadedAction: signals.action, loadedTickerCount: signals.tickerCount,
-          loadedTickerLimit: signals.tickerLimit};
+          loadedTickerLimit: signals.tickerLimit, loadedIncludeMissingCharts: signals.includeMissingCharts};
         signals.error = "";
         signalCharts.measurementsById.clear();
       }
@@ -1042,6 +1055,7 @@ async function signalsPage(version) {
       <option value="">All</option><option value="single">Single ticker</option><option value="multi">Multi ticker</option>
     </select></div>
     <div><label class="field-name" for="signal-ticker-limit">Ticker position</label><select id="signal-ticker-limit"></select></div>
+    <label class="choice"><input type="checkbox" id="signal-include-missing-charts">Include signals without CryptoListing.ws charts</label>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
     <div><label class="field-name" for="signal-delay">Trade delay (ms)</label>
     <div class="number-box"><input type="number" id="signal-delay" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div>
@@ -1055,7 +1069,11 @@ async function signalsPage(version) {
   const filter = byId("signal-exchange");
   filter.innerHTML = '<option value="">All exchanges</option>' + state.config.signal_exchanges
     .map(exchange => `<option value="${esc(exchange)}">${esc(exchange)}</option>`).join("");
-  for (const [id, field] of Object.entries(signalFilterFields)) byId(id).value = signals[field];
+  for (const [id, field] of Object.entries(signalFilterFields)) {
+    const input = byId(id);
+    if (input.type === "checkbox") input.checked = signals[field];
+    else input.value = signals[field];
+  }
   byId("signal-profit-method").value = signals.profitMethod;
   syncSignalMarket();
   updateSignalResults();
@@ -1080,7 +1098,7 @@ async function loadSignals() {
   // can prove how much history was checked or serve as the archived base run.
   const preview = cached ? [] : cachedSignalPreview(count);
   const cachedCount = signalPostCount(rows);
-  // Revisit recent Coinbase posts until their chart has finished collecting.
+  // Revisit recent posts until their generated charts have finished collecting.
   const refreshCharts = rows.some(row => row.chart_pending);
   const pending = {key, count, refreshCharts};
   signals.pending = pending;
@@ -1088,15 +1106,16 @@ async function loadSignals() {
   signals.loading = cached ? cachedCount < count && cached.exhausted === false : !preview.length;
   if (signals.loading) updateSignalStatus();
   try {
-    const {exchange, market, action, tickerCount, tickerLimit} = signals;
+    const {exchange, market, action, tickerCount, tickerLimit, includeMissingCharts} = signals;
     const scope = {requested: count, loadedExchange: exchange, loadedMarket: market, loadedAction: action,
-      loadedTickerCount: tickerCount, loadedTickerLimit: tickerLimit};
+      loadedTickerCount: tickerCount, loadedTickerLimit: tickerLimit, loadedIncludeMissingCharts: includeMissingCharts};
     const params = new URLSearchParams({count});
     if (exchange) params.set("exchange", exchange);
     if (market) params.set("market", market);
     if (action) params.set("action", action);
     if (tickerCount) params.set("ticker_count", tickerCount);
     if (tickerLimit !== defaultTickerLimit) params.set("ticker_limit", tickerLimit);
+    if (!includeMissingCharts) params.set("include_missing_charts", "false");
     if (cached || preview.length) {
       // Show the saved slice immediately while checking for changes.
       signals.result = {...scope, rows: cached ? firstSignalPosts(rows, count) : preview, preview: !cached,
@@ -1444,7 +1463,7 @@ document.addEventListener("change", event => {
     syncSources();
     document.querySelector(`[data-source="${CSS.escape(input.dataset.source)}"]`)?.focus();
   } else if (Object.hasOwn(signalFilterFields, input.id)) {
-    signals[signalFilterFields[input.id]] = input.value;
+    signals[signalFilterFields[input.id]] = input.type === "checkbox" ? input.checked : input.value;
     if (input.id === "signal-exchange") syncSignalMarket();
     signals.error = "";
     cacheSignals();

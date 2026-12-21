@@ -181,6 +181,7 @@ html:has(#messages-dialog[open]) { overflow: hidden; }
 .signal-controls, .signals-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 .signal-controls .number-box { width: 130px; margin-bottom: 0; }
 .signals-form .number-box { width: 96px; }
+.signals-form .choice { max-width: 200px; min-height: 44px; padding: 0; font-size: 14px; }
 .signal-controls select, .profit-chart-controls select { min-height: 44px; padding: 7px 12px; border: 1px solid #aeb8a9; border-radius: 5px; background: var(--surface); color: var(--ink); font: inherit; }
 #signal-ticker-limit, #signal-profit-method { width: 100%; }
 #signals-status:not(:empty) { margin: 18px 0 12px; }

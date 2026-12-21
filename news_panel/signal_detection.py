@@ -21,9 +21,34 @@ CHART_EVENTS = {
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
-def fill_chart_detection_times(rows):
+def load_chart_times():
+    try:
+        with HTTP() as http:
+            catalog = http.get(ANNOUNCEMENTS_URL).json()
+    except (requests.RequestException, ValueError):
+        return {}
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("events"), list):
+        return {}
+
+    matches = defaultdict(set)
+    for event in catalog["events"]:
+        if not isinstance(event, dict) or not all(isinstance(event.get(k), str) for k in ("cex", "type", "ticker")):
+            continue
+        micros = event.get("detected_at_us")
+        if type(micros) is not int or micros <= 0:
+            continue
+        try:
+            detected = EPOCH + timedelta(microseconds=micros)
+        except OverflowError:
+            continue
+        key = (event["cex"], event["type"], event["ticker"].lower(), detected.date())
+        matches[key].add(detected)
+    return matches
+
+
+def fill_chart_detection_times(rows, load_times=load_chart_times):
     """Fill missing detection times from matching public CryptoListing announcements."""
-    wanted = defaultdict(list)
+    matches = None
     for row in rows:
         if row.get("detected_at"):
             continue
@@ -39,38 +64,11 @@ def fill_chart_detection_times(rows):
             continue
         exchange, event_type = prefix.split("-", 1)
         key = (exchange, event_type.replace("-", "_"), row["ticker"].lower(), published.date())
-        wanted[key].append((row, published))
-    if not wanted:
-        return rows
-
-    try:
-        with HTTP() as http:
-            catalog = http.get(ANNOUNCEMENTS_URL).json()
-    except (requests.RequestException, ValueError):
-        return rows
-    if not isinstance(catalog, dict) or not isinstance(catalog.get("events"), list):
-        return rows
-
-    matches = defaultdict(set)
-    for event in catalog["events"]:
-        if not isinstance(event, dict) or not all(isinstance(event.get(k), str) for k in ("cex", "type", "ticker")):
-            continue
-        micros = event.get("detected_at_us")
-        if type(micros) is not int or micros <= 0:
-            continue
-        try:
-            detected = EPOCH + timedelta(microseconds=micros)
-        except OverflowError:
-            continue
-        key = (event["cex"], event["type"], event["ticker"].lower(), detected.date())
-        if key in wanted:
-            matches[key].add(detected)
-
-    for key, candidates in matches.items():
-        for row, published in wanted[key]:
-            # Independent detections can precede or follow the Telegram publication second.
-            nearby = [stamp for stamp in candidates if abs(stamp - published) <= timedelta(minutes=5)]
-            if len(nearby) == 1:
-                row["detected_at"] = nearby[0].isoformat(timespec="microseconds").replace("+00:00", "Z")
-                row["detected_source"] = "CryptoListing.ws"
+        if matches is None:
+            matches = load_times()
+        # Independent detections can precede or follow the Telegram publication second.
+        nearby = [stamp for stamp in matches.get(key, ()) if abs(stamp - published) <= timedelta(minutes=5)]
+        if len(nearby) == 1:
+            row["detected_at"] = nearby[0].isoformat(timespec="microseconds").replace("+00:00", "Z")
+            row["detected_source"] = "CryptoListing.ws"
     return rows

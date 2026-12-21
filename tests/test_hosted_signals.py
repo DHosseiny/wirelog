@@ -31,6 +31,7 @@ def test_hosted_signals_returns_collector_result(monkeypatch, raw, expected_exch
                                  '{"count":1,"exchange":"unknown"}', '{"count":1,"exchange":[]}',
                                  '{"count":1,"action":"unknown"}', '{"count":1,"action":[]}',
                                  '{"count":1,"market":"Roadmap"}', '{"count":1,"exchange":"Coinbase","market":"Spot"}',
+                                 '{"count":1,"include_missing_charts":"false"}', '{"count":1,"include_missing_charts":0}',
                                  '{"count":1,"ticker_count":"unknown"}', '{"count":1,"ticker_count":[]}',
                                  '{"count":1,"ticker_limit":true}', '{"count":1,"ticker_limit":0}',
                                  '{"count":1,"ticker_limit":1.5}', '{"count":1,"ticker_limit":"other"}'])
@@ -52,10 +53,11 @@ def test_hosted_coinbase_roadmap_query_preserves_filter(monkeypatch, limit):
 
 
 def test_incremental_lookup_archives_prefix_reference_and_forwards_only_feed_parameters(monkeypatch):
-    query = {"count": 3, "before_listing": 42, "before_delisting": 12, "base_run": "99", "schema": "v3"}
+    query = {"count": 3, "before_listing": 42, "before_delisting": 12, "include_missing_charts": False,
+             "base_run": "99", "schema": "v3"}
 
     def collect(**params):
-        assert params == {"count": 3, "before_listing": 42, "before_delisting": 12}
+        assert params == {"count": 3, "before_listing": 42, "before_delisting": 12, "include_missing_charts": False}
         return {"rows": []}
 
     monkeypatch.setattr(hosted_signals, "collect_signals", collect)

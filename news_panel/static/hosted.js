@@ -218,6 +218,7 @@ window.wirelogHosted = (() => {
         const previous = await archive(`signals/${base}.json`, true);
         const page = previous && await previous.json();
         if (!Array.isArray(page?.rows) || !page.query ||
+            (page.query.include_missing_charts ?? true) !== (query.include_missing_charts ?? true) ||
             ["schema", "exchange", "market", "action", "ticker_count", "ticker_limit"].some(key => page.query[key] !== query[key])) break;
         pages.push(page.rows);
         if (!result.query.cached_count) count += page.rows.length;
@@ -245,12 +246,17 @@ window.wirelogHosted = (() => {
       if (tickerLimit !== null && !["first_two", "all"].includes(tickerLimit) && !numericId(tickerLimit)) {
         throw new Error("Choose a ticker position, 1 & 2, or All.");
       }
+      const includeMissingCharts = url.searchParams.get("include_missing_charts");
+      if (includeMissingCharts !== null && !["true", "false"].includes(includeMissingCharts)) {
+        throw new Error("Choose whether to include signals without CryptoListing.ws charts.");
+      }
       const spec = {count};
       if (exchange) spec.exchange = exchange;
       if (market) spec.market = market;
       if (action) spec.action = action;
       if (tickerCount) spec.ticker_count = tickerCount;
       if (tickerLimit) spec.ticker_limit = numericId(tickerLimit) ? Number(tickerLimit) : tickerLimit;
+      if (includeMissingCharts === "false") spec.include_missing_charts = false;
       if (schema) spec.schema = schema;
       if (url.searchParams.has("oldest")) spec.oldest = url.searchParams.get("oldest");
       for (const name of ["before_listing", "before_delisting", "after_listing", "after_delisting", "cached_count", "base_run"]) {

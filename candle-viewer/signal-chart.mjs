@@ -133,7 +133,8 @@ export function makeChart(row, history, now = Date.now()) {
   const mk = encodeMarket(history, us, baseline);
   const resolution = history.resolutionSeconds ?? (mk.tr ? 0 : mk.a ? 1 : mk.b ? 10 : 60);
   return {
-    tk: row.ticker, cex: "Coinbase", type: row.market === "Roadmap" ? "Roadmap" : row.market + " " + row.action.toLowerCase(),
+    tk: row.ticker, cex: row.exchange,
+    type: row.market === "Roadmap" ? "Roadmap" : row.market ? row.market + " " + row.action.toLowerCase() : row.action,
     src: "candle-viewer", venue: history.venue, venueLabel: history.venueLabel, symbol: history.symbol,
     anchor: row.detected_at ? "detection" : "telegram", t0, us, short, mk, stats, min_entry_ms: resolution * 1000,
     encours: elapsed < DAY_MS, ...(elapsed < DAY_MS && {jusqua_ms: elapsed}),

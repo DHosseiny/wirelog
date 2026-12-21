@@ -1,4 +1,4 @@
-"""Generate and cache Coinbase chart documents with Candle Viewer's Node readers."""
+"""Generate and cache signal charts with Candle Viewer's Node readers."""
 
 import hashlib
 import json
@@ -23,6 +23,9 @@ def _chart_key(row):
     # Separate posts can name the same ticker on the same day. A corrected
     # detection time or headline must not reuse a chart with the old anchor.
     fields = [row["ticker"], row["market"], row["detected_at"], row["timestamp"]]
+    # Keep existing Coinbase cache keys valid.
+    if row["exchange"] != "Coinbase":
+        fields.append(row["exchange"])
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:24]
     return f"cb1-{row['action'].lower()}-{row['id']}-{digest}"
 
@@ -103,7 +106,7 @@ class SignalCharts:
             )
         process = self.process
         for row in rows:
-            query = {key: row[key] for key in ("ticker", "timestamp", "detected_at", "action", "market")}
+            query = {key: row[key] for key in ("ticker", "timestamp", "detected_at", "exchange", "action", "market")}
             process.stdin.write(json.dumps(query, ensure_ascii=False) + "\n")
         process.stdin.flush()
         for _ in rows:

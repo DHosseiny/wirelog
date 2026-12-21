@@ -84,7 +84,27 @@ test("hosted ticker positions are validated and sent with each lookup", async ()
   assert.deepEqual(limits, [2, "first_two", "all"]);
 });
 
-for (const filter of [{market: "Roadmap"}, {ticker_limit: 2}]) {
+test("hosted lookups generate missing charts by default and forward an explicit opt-out", async () => {
+  const requests = [];
+  const app = panel((url, options) => {
+    if (url.endsWith("signals.yml/dispatches")) {
+      requests.push(JSON.parse(JSON.parse(options.body).inputs.request));
+      return json({workflow_run_id: 123});
+    }
+    if (url.endsWith("actions/runs/123")) return json({status: "completed", conclusion: "success"});
+    return json({rows: []});
+  });
+  await app.initialize();
+  const path = "/api/signals?exchange=Upbit";
+  await assert.rejects(app.request(path + "&include_missing_charts=invalid"), /CryptoListing\.ws/);
+  await app.request(path);
+  await app.request(path + "&include_missing_charts=true");
+  await app.request(path + "&include_missing_charts=false");
+  const spec = {count: 20, exchange: "Upbit"};
+  assert.deepEqual(requests, [spec, spec, {...spec, include_missing_charts: false}]);
+});
+
+for (const filter of [{market: "Roadmap"}, {ticker_limit: 2}, {include_missing_charts: false}]) {
   test(`keeps ${Object.keys(filter)[0]} history separate when restoring a cached run`, async () => {
     const app = panel(url => {
       const query = {count: 2, exchange: "Coinbase", schema: "v4"};

@@ -74,7 +74,7 @@ def chart_index(*listings, day="2026-11-13"):
 
 
 def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None):
-    calls = SimpleNamespace(chart_index=0, cursors=[], delisting_cursors=[], listing_searches=[])
+    calls = SimpleNamespace(chart_index=0, upbit_catalog=0, chart_catalog=0, cursors=[], delisting_cursors=[], listing_searches=[])
     if index is None:
         index = chart_index("upbit-spot-listing-one")
     if delistings is None:
@@ -82,8 +82,10 @@ def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None)
 
     def get(self, url, params=None):
         if url == "https://newlistings.pro/upbit-websocket-listings":
+            calls.upbit_catalog += 1
             return SimpleNamespace(content=b"")
         if url == "https://cryptolisting.ws/data/recent-announcements.json":
+            calls.chart_catalog += 1
             return SimpleNamespace(json=lambda: {"events": chart_events})
         if url == "https://static.cryptolisting.ws/peaks.json":
             calls.chart_index += 1
@@ -119,7 +121,7 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
                  multi, before=37),
     }, chart_index("upbit-spot-listing-a", "bithumb-spot-listing-fight", "binance-spot-listing-new",
                    "robinhood-wallet-listing-old"))
-    rows = signals.collect_signals(3)["rows"]
+    rows = signals.collect_signals(3, include_missing_charts=False)["rows"]
     assert calls.chart_index == 1
     assert calls.cursors == [None, 40]
     assert [row["id"] for row in rows] == [42, 41, 38]
@@ -155,7 +157,7 @@ def test_schedules_loaded_for_requested_signals_even_with_known_currency(monkeyp
 
     monkeypatch.setattr(signals, "listing_details", details)
     monkeypatch.setattr(signals, "announcement_details", lookup)
-    rows = signals.collect_signals(2)["rows"]
+    rows = signals.collect_signals(2, include_missing_charts=False)["rows"]
     assert [(row["id"], row["currency"], row["announcement_url"]) for row in rows] == [
         (5, "KRW", source), (4, "BTC, USDT", source)]
     assert [row["newlistings_url"] for row in rows] == [known_detail, summary]
@@ -250,7 +252,7 @@ def test_exchange_selection_collects_requested_matches_across_pages(tmp_path, mo
         exchanges = client.get("/api/config").json()["signal_exchanges"]
         assert exchanges == ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit", "non-upbit"]
         assert client.get("/api/signals", params={"exchange": "unknown"}).status_code == 422
-        response = client.get("/api/signals", params={"count": 2, "exchange": "Binance"})
+        response = client.get("/api/signals", params={"count": 2, "exchange": "Binance", "include_missing_charts": False})
         assert response.status_code == 200
         assert [row["id"] for row in response.json()["rows"]] == [7, 5]
     assert calls.chart_index == 1
@@ -356,7 +358,7 @@ def test_action_selection_scopes_history_and_combines_with_exchange(tmp_path, mo
     })
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
         assert client.get("/api/signals?action=unknown").status_code == 422
-        response = client.get("/api/signals?count=1&exchange=Binance&action=Delisting")
+        response = client.get("/api/signals?count=1&exchange=Binance&action=Delisting&include_missing_charts=false")
         row, = response.json()["rows"]
         assert (row["ticker"], row["action"], row["market"]) == ("PTB", "Delisting", "Futures")
         assert row["trade_times"] is None and "_announcement_urls" not in row
@@ -373,7 +375,7 @@ def test_ticker_count_filters_headline_coins_before_limiting_results(tmp_path, m
         3: page(message(2, "$TWO, $三, $FOUR listed on Upbit spot (KRW)")),
     }, index)
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
-        params = {"count": 1, "exchange": "Upbit", "action": "Listing"}
+        params = {"count": 1, "exchange": "Upbit", "action": "Listing", "include_missing_charts": False}
         assert client.get("/api/signals", params={**params, "ticker_count": "unknown"}).status_code == 422
         single, = client.get("/api/signals", params={**params, "ticker_count": "single"}).json()["rows"]
         assert (single["ticker"], single["ticker_count"]) == ("ONE", 1)
@@ -411,10 +413,10 @@ def test_ticker_limit_precedes_chart_filter_and_keeps_per_coin_details(monkeypat
         2: page(message(1, "$TWO, $ONE listed on Binance spot<br>TWO/USDC and ONE/TRY")),
     }, index)
     rows = signals.collect_signals(3, "Binance", "Listing", after_listing=3, before_listing=2,
-                                   cached_count=1)["rows"]
+                                   cached_count=1, include_missing_charts=False)["rows"]
     assert [(r["id"], r["ticker"], r["ticker_position"], r["ticker_count"], r["currency"]) for r in rows] == [
         (4, "TWO", 2, 3, "USDT"), (1, "TWO", 1, 2, "USDC"), (1, "ONE", 2, 2, "TRY")]
-    rows = signals.collect_signals(1, "Binance", "Listing", ticker_limit="all")["rows"]
+    rows = signals.collect_signals(1, "Binance", "Listing", ticker_limit="all", include_missing_charts=False)["rows"]
     assert [(r["ticker"], r["ticker_position"], r["currency"]) for r in rows] == [
         ("TWO", 2, "USDT"), ("THREE", 3, "BTC")]
     rows = signals.collect_signals(2, "Binance", "Listing", ticker_limit=3)["rows"]
@@ -423,12 +425,18 @@ def test_ticker_limit_precedes_chart_filter_and_keeps_per_coin_details(monkeypat
     assert not signals.collect_signals(1, "Binance", "Listing", "multi", ticker_limit=4)["rows"]
 
 
-def test_missing_second_chart_skips_the_post_and_backfills_with_the_next_second_ticker(monkeypatch):
+def test_missing_second_chart_skips_the_post_and_backfills_with_the_next_second_ticker(tmp_path, monkeypatch):
     mock_feeds(monkeypatch, {
         None: page(message(3, "$ONE, $MISS, $THREE listed on Upbit spot"), before=3),
         3: page(message(2, "$ONE, $TWO listed on Upbit spot (KRW)")),
     }, chart_index("upbit-spot-listing-one", "upbit-spot-listing-two", "upbit-spot-listing-three"))
-    row, = signals.collect_signals(1, "Upbit", "Listing", "multi", ticker_limit=2)["rows"]
+
+    def generate(self, rows):
+        assert [row["ticker"] for row in rows] == ["MISS"]
+        yield None
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    row, = signals.collect_signals(1, "Upbit", "Listing", "multi", ticker_limit=2, chart_dir=tmp_path)["rows"]
     assert (row["id"], row["ticker"], row["ticker_position"], row["currency"]) == (2, "TWO", 2, "KRW")
 
 
@@ -448,20 +456,85 @@ def test_chart_matches_exchange_market_first_ticker_and_utc_day(monkeypatch):
         message(3, "$MISSING, $WRONGMARKET listed on Binance spot"),
         message(2, "$A\u0301, $B listed on Binance futures", "2026-11-13T00:15:00+03:30"),
     )}, index)
-    row, = signals.collect_signals(20, ticker_limit=1)["rows"]
+    row, = signals.collect_signals(20, ticker_limit=1, include_missing_charts=False)["rows"]
     assert (row["id"], row["ticker"], row["timestamp"]) == (2, "A\u0301", "2026-11-12T20:45:00Z")
 
 
 def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch):
     index = chart_index("upbit-spot-listing-sapien", "bithumb-spot-delisting-pyr")
     calls = mock_feeds(monkeypatch, {}, index)
-    assert signals.collect_signals(100, "Bithumb", "Listing") == {"rows": []}
+    assert signals.collect_signals(100, "Bithumb", "Listing", include_missing_charts=False) == {"rows": []}
     assert calls.cursors == calls.delisting_cursors == []
 
 
 def viewer_chart(row, **extra):
     anchor = datetime.fromisoformat(row["detected_at"] or row["timestamp"])
     return {"tk": row["ticker"], "us": round(anchor.timestamp() * 1_000_000), "mk": {"q": 0.001}, **extra}
+
+
+def test_upbit_before_first_published_chart_generates_and_serves_both_coins_by_default(tmp_path, monkeypatch):
+    calls = mock_feeds(monkeypatch, {
+        2271: page(message(2270, "$IN, $B3 listed on Upbit spot", "2025-09-24T08:10:02Z")),
+    }, chart_index("upbit-spot-listing-b3", day="2026-05-07"))
+    generated = []
+
+    def generate(self, rows):
+        for row in rows:
+            generated.append(row["ticker"])
+            yield viewer_chart(row, cex=row["exchange"])
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        params = dict(count=1, exchange="Upbit", action="Listing", before_listing=2271)
+        assert client.get("/api/signals", params={**params, "include_missing_charts": "bad"}).status_code == 422
+        rows = client.get("/api/signals", params=params).json()["rows"]
+        assert [(r["id"], r["ticker"], r["ticker_position"]) for r in rows] == [(2270, "IN", 1), (2270, "B3", 2)]
+        for row in rows:
+            chart = client.get(f"/api/signal-charts/{row['chart_key']}.json").json()
+            assert chart["tk"] == row["ticker"] and chart["cex"] == "Upbit"
+        assert client.get("/api/signals", params={**params, "include_missing_charts": False}).json()["rows"] == []
+        assert client.get("/api/signals", params={**params, "ticker_limit": 2}).json()["rows"] == rows[1:]
+    assert calls.cursors == [2271, 2271, 2271]
+    assert generated == ["IN", "B3"]
+
+
+def test_mixed_post_uses_published_chart_first_and_resolves_detection_before_generation(tmp_path, monkeypatch):
+    event = {"cex": "upbit", "type": "spot_listing", "ticker": "TWO", "detected_at_us": 1794545202123456}
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(5, "$ONE, $TWO listed on Upbit spot"), before=5),
+        5: page(message(4, "$MISS listed on Upbit spot")),
+    }, chart_events=[event])
+    generated = []
+
+    def generate(self, rows):
+        for row in rows:
+            generated.append((row["ticker"], row["detected_at"]))
+            yield None if row["ticker"] == "MISS" else viewer_chart(row)
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    options = dict(exchange="Upbit", action="Listing", after_listing=4, before_listing=5, cached_count=1,
+                   chart_dir=tmp_path)
+    first, second = signals.collect_signals(3, **options)["rows"]
+    assert "chart_key" not in first and first["ticker"] == "ONE"
+    assert second["chart_key"] and second["detected_source"] == "CryptoListing.ws"
+    assert calls.chart_catalog == calls.upbit_catalog == 1
+    assert signals.collect_signals(3, **options, include_missing_charts=False)["rows"] == [first]
+    assert generated == [("TWO", "2026-11-13T04:46:42.123456Z"), ("MISS", None)]
+
+
+def test_empty_index_still_scans_both_feeds_and_generates_charts_for_unmapped_markets(tmp_path, monkeypatch):
+    calls = mock_feeds(monkeypatch, {
+        None: page(message(4, "$A live on Binance Alpha 2.0"), message(3, "$B added to Coinbase roadmap")),
+    }, index={}, delistings={
+        None: page(message(4, "$C delisted from Bithumb spot", "2026-11-13T04:46:43Z", "DelistingsFeed")),
+    })
+    monkeypatch.setattr(SignalCharts, "_generate", lambda self, rows: map(viewer_chart, rows))
+    rows = signals.collect_signals(3, chart_dir=tmp_path)["rows"]
+    assert [(r["ticker"], r["action"]) for r in rows] == [("C", "Delisting"), ("A", "Listing"), ("B", "Listing")]
+    assert all(r["chart_key"] for r in rows)
+    assert signals.collect_signals(3, include_missing_charts=False) == {"rows": []}
+    assert signals.collect_signals(3, "Coinbase", include_missing_charts=False) == {"rows": []}
+    assert calls.listing_searches == [None] and calls.delisting_cursors == [None]
 
 
 def test_non_upbit_skips_upbit_before_counting_and_keeps_coinbase_history(tmp_path, monkeypatch):
@@ -587,7 +660,7 @@ def test_coinbase_chart_cache_separates_anchors_and_recovers_invalid_files(tmp_p
     monkeypatch.setattr(SignalCharts, "_generate", generate)
     monkeypatch.setenv("WIRELOG_SIGNAL_CHART_DIR", str(tmp_path))
     sample = {"id": 3599, "timestamp": "2026-11-03T22:08:52Z", "ticker": "CARDS", "action": "Listing",
-              "market": "Roadmap", "detected_at": None}
+              "market": "Roadmap", "exchange": "Coinbase", "detected_at": None}
     confirmed = {**sample, "detected_at": "2026-11-03T22:08:51.567891Z"}
     with SignalCharts(None) as viewer:
         viewer.attach([sample, confirmed])
@@ -608,7 +681,8 @@ def test_keeps_the_whole_oldest_indexed_utc_day_without_requesting_earlier_pages
         10: page(message(9, "$TWO listed on Upbit spot", "2026-11-13T00:00:00Z"),
                  message(8, "$OLD listed on Upbit spot", "2026-11-12T23:59:59Z"), before=8),
     }, index)
-    assert [row["ticker"] for row in signals.collect_signals(20, "Upbit")["rows"]] == ["ONE", "TWO"]
+    rows = signals.collect_signals(20, "Upbit", include_missing_charts=False)["rows"]
+    assert [row["ticker"] for row in rows] == ["ONE", "TWO"]
     assert calls.cursors == [None, 10]
 
 

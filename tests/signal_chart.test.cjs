@@ -144,6 +144,45 @@ test("hosted Coinbase chart preserves precise detection and only prices eligible
   controller.abort();
 });
 
+for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} Upbit fallback takes precedence over a possible CryptoListing URL`, async () => {
+    const action = hosted ? "Delisting" : "Listing";
+    const signal = {...row, action, chart_key: `cb1-${action.toLowerCase()}-2270-test`};
+    assert.ok(chartSlug({...row, action}));
+    assert.equal(chartSlug(signal), null);
+    const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
+    const anchor = Date.parse(signal.timestamp);
+    const chart = makeChart(signal, {...history, symbol: "sapien_usdt", trades: [
+      {timeMs: anchor - 1, price: "100", quantity: "1"}, {timeMs: anchor + 1000, price: "110", quantity: "1"},
+    ]}, anchor + 86_400_000);
+    assert.equal(chart.cex, "Upbit");
+    assert.equal(chart.type, "Spot " + action.toLowerCase());
+    const {api, controller, window, container, frame, calls} = renderer(assert.fail, () => Response.json(chart));
+    if (hosted) window.wirelogHosted = {signalChart: async key => {
+      assert.equal(key, signal.chart_key);
+      return chart;
+    }};
+    let result;
+    await api.preload([signal], controller.signal, (_, data) => { result = data; });
+    await api.mount(container, signal, controller.signal);
+    assert.deepEqual(calls, hosted ? ["/project/static/signal-chart.html.txt"] :
+      [`/api/signal-charts/${signal.chart_key}.json`, "/project/static/signal-chart.html.txt"]);
+    assert.equal(result.profitAt(1000), action === "Delisting" ? -0.1 : 0.1);
+    assert.equal(frame.title, "Candle Viewer chart for SAPIEN on Upbit");
+    controller.abort();
+  });
+}
+
+test("generated Robinhood charts omit the unspecified market from the event type", async () => {
+  const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
+  const signal = {...row, exchange: "Robinhood", market: null};
+  const anchor = Date.parse(signal.timestamp) / 1000;
+  const chart = makeChart(signal, {...history, seconds: [candle(anchor - 1, 100), candle(anchor, 101)]},
+    (anchor + 86400) * 1000);
+  assert.equal(chart.cex, "Robinhood");
+  assert.equal(chart.type, "Listing");
+});
+
 test("mounts the matching chart in an isolated frame under a hosted project path", async () => {
   const slug = chartSlug(row), data = {tk: row.ticker, title: "</script><script>1</script> $& $' {{slug}}"};
   const {api, controller, frame, container, window, calls} = renderer(path =>

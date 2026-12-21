@@ -60,6 +60,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     getElementById(id) {
       if (!fields.has(id)) {
         const element = {id, dataset: {}, classList: {toggle() {}}, parentElement: {}};
+        if (id === "signal-include-missing-charts") element.type = "checkbox";
         if (id.startsWith("signal-chart-")) {
           const container = {dataset: {}, replaceChildren() {}};
           const index = Number(id.slice("signal-chart-".length));
@@ -123,7 +124,8 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
-    change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id), {value})}),
+    change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id),
+      typeof value === "boolean" ? {checked: value} : {value})}),
     schema: vm.runInContext("signalCacheVersion", context),
     submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
 }
@@ -376,6 +378,7 @@ for (const hosted of [false, true]) {
 test("the former two-coin archive supplies a preview of position two only", async () => {
   const {schema} = await openPanel(false, new Map());
   const previous = JSON.parse(schema);
+  previous.pop();
   previous[previous.length - 1] = "2";
   const saved = {runId: "11", query: {schema: JSON.stringify(previous), count: 300}, rows: bithumbCoins};
   const check = deferred();
@@ -390,6 +393,22 @@ test("the former two-coin archive supplies a preview of position two only", asyn
   check.resolve({rows: []});
   await pending;
   assert.equal(field("signals-results").innerHTML, "");
+});
+
+test("a hosted lookup predating generated charts for all exchanges supplies a preview without its cursors", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const previous = JSON.stringify(JSON.parse(schema).slice(0, -1));
+  const saved = {runId: "20", query: {schema: previous, action: "Listing", count: 300}, rows: [row]};
+  let path;
+  const panel = await openPanel(true, new Map(), async url => {
+    path = url;
+    return {rows: [row]};
+  }, undefined, undefined, {latestSignals: async () => saved});
+  panel.document.getElementById("signal-count").value = "300";
+  const pending = panel.submit();
+  assert.match(panel.document.getElementById("signals-status").textContent, /Showing 1 cached signal/);
+  await pending;
+  assert.equal(path, "/api/signals?count=300&action=Listing");
 });
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
@@ -1160,6 +1179,27 @@ test("exchange changes immediately reuse measured rows while fresh lookups disca
   assert.deepEqual(summaries(), ["30 ms", "2 peak times", "40 ms", "1 peak time"]);
 });
 
+test("cached charts for the same coin keep each provider's measurements separate", async () => {
+  const generated = {...row, chart_key: "cb1-listing-42-test"};
+  const replies = [[generated], [row], []];
+  let report;
+  const panel = await openPanel(false, new Map(), async () => ({rows: replies.shift()}),
+    (_, data, signal, foreground, receive) => { report = receive; });
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = "1";
+  await panel.submit();
+  panel.change("signal-include-missing-charts", false);
+  await panel.submit();
+  report({peakTimes: {"10s": 500}});
+  assert.equal(field("signal-peak-median").textContent, "500 ms");
+  panel.change("signal-include-missing-charts", true);
+  await panel.submit();
+  assert.equal(panel.preloads.at(-1).rows[0].chart_key, generated.chart_key);
+  assert.equal(field("signal-peak-count").textContent, "0 peak times");
+  report({peakTimes: {"10s": 800}});
+  assert.equal(field("signal-peak-median").textContent, "800 ms");
+});
+
 test("scrolling near each batch end preloads the next 20 rows, including after a jump", async () => {
   const rows = Array.from({length: 84}, (_, i) => ({...row, id: i + 1, exchange: i % 2 ? "Binance" : "Upbit"}));
   const mounts = [];
@@ -1278,6 +1318,56 @@ test("settling an obsolete batch cannot release queued work after a filter chang
 });
 
 for (const isHosted of [false, true]) {
+  test(`${isHosted ? "hosted" : "local"} includes generated charts by default and keeps each checkbox setting's history separate`, async () => {
+    const storage = new Map(), localStore = new Map(), requests = [];
+    const missing = {...row, ticker: "B", ticker_position: 2, chart_key: "cb1-listing-42-b", detected_at: null};
+    const all = [roadmap, row, missing];
+    const replies = [{rows: all, runId: "40"}, {rows: [row], runId: "41"}, {rows: []}, {rows: []}];
+    const request = async path => {
+      requests.push(Object.fromEntries(new URL(path, "https://wirelog.test").searchParams));
+      return replies.shift();
+    };
+    const open = saved => openPanel(isHosted, storage, request, undefined, undefined, {localStore, latestSignals: async () => saved});
+    let panel = await open();
+    const field = id => panel.document.getElementById(id);
+    const table = () => field("signals-results").innerHTML;
+    const checkbox = "signal-include-missing-charts";
+    assert.match(panel.main.innerHTML, /type="checkbox" id="signal-include-missing-charts">Include signals without CryptoListing\.ws charts/);
+    assert.equal(field(checkbox).checked, true);
+    field("signal-count").value = "5";
+    await panel.submit();
+    assert.deepEqual(requests[0], {count: "5", action: "Listing"});
+    assert.match(table(), /Candle Viewer chart for B"/);
+    assert.match(table(), /Candle Viewer chart for CARDS/);
+    assert.equal((table().match(/href="https:\/\/cryptolisting\.ws\/listings\//g) || []).length, 1);
+    panel.change(checkbox, false);
+    assert.doesNotMatch(table(), /Candle Viewer chart/);
+    assert.match(table(), /CryptoListing\.ws chart for 甲/);
+    assert.match(field("signals-status").textContent, /Showing 1 of 2/);
+    panel.change(checkbox, true);
+    assert.match(table(), /Candle Viewer chart for B"/);
+    panel.change(checkbox, false);
+    const pending = panel.submit();
+    assert.doesNotMatch(table(), /Candle Viewer chart/);
+    await pending;
+    assert.deepEqual(requests[1], {count: "5", action: "Listing", include_missing_charts: "false"});
+    panel = await open({runId: "41", query: {schema: panel.schema, count: 5, action: "Listing", include_missing_charts: false}, rows: [row]});
+    assert.equal(field(checkbox).checked, false);
+    field("signal-count").value = "5";
+    await panel.submit();
+    assert.equal(requests[2].include_missing_charts, "false");
+    assert.equal(requests[2].cached_count, "1");
+    assert.equal(requests[2].after_listing, "42");
+    panel.change(checkbox, true);
+    assert.match(field("signals-status").textContent, /Load signals to include Candle Viewer charts/);
+    await panel.submit();
+    assert.equal(requests[3].include_missing_charts, undefined);
+    assert.equal(requests[3].cached_count, "2");
+    assert.equal(requests[3].after_listing, "3599");
+    assert.match(table(), /Candle Viewer chart for B"/);
+    if (isHosted) assert.deepEqual(requests.slice(2).map(query => query.base_run), ["41", "40"]);
+  });
+
   test(`${isHosted ? "hosted" : "local"} scopes the Market filter and its saved lookups to Coinbase`, async () => {
     const storage = new Map(), localStore = new Map(), requests = [];
     const spot = {...roadmap, id: 3603, text: "$CARDS listed on Coinbase spot", market: "Spot", chart_key: "listing-3603"};

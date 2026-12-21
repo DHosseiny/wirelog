@@ -2,6 +2,7 @@ import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import cache
 from heapq import merge
 from itertools import chain, islice
 from urllib.parse import urlsplit
@@ -13,9 +14,9 @@ from .announcement_currency import (
     DETAIL_HOST, announcement_details, announcement_urls, listing_details, resolve_announcement_url, revised_trade_times,
 )
 from .listing_currency import listing_currency
-from .newlistings_detection import fill_newlistings_detection_times
+from .newlistings_detection import fill_newlistings_detection_times, load_newlistings_times
 from .signal_charts import SignalCharts, SignalFeedError
-from .signal_detection import CHART_EVENTS, fill_chart_detection_times
+from .signal_detection import CHART_EVENTS, fill_chart_detection_times, load_chart_times
 from .sources.base import HTTP
 
 
@@ -211,18 +212,16 @@ def _fill_listing_details(row):
     return row
 
 
-def _feed_signals(http, exchange, action, charts, first_page, ticker_limit, before=None, after=None, market=None):
+def _feed_signals(http, exchange, action, required_charts, first_page, ticker_limit, before=None, after=None, market=None):
     url = f"https://t.me/s/{FEEDS[action]}"
-    # Coinbase charts are generated separately and can predate the published index.
-    first_chart_day = None
-    if not _matches_exchange("Coinbase", exchange):
-        first_chart_day = min((slug[-10:] for slug in charts), default=None)
+    # Candle Viewer can cover announcements older than the published index.
+    first_chart_day = min(slug[-10:] for slug in required_charts) if required_charts else None
     seen = set()
     while True:
         params = {"before": before} if before else {}
         # Telegram caps public text search at roughly 22 matches, even with
         # before=. Use it for the first page, then walk regular channel history.
-        if not before and (exchange == "Coinbase" or not charts):
+        if not before and exchange == "Coinbase":
             params["q"] = "Coinbase roadmap" if market else "Coinbase"
         try:
             response = http.get(url, params=params)
@@ -249,8 +248,8 @@ def _feed_signals(http, exchange, action, charts, first_page, ticker_limit, befo
                 continue
             others = row.pop("_other_coins")
             coins = [row, *({**row, **coin} for coin in others)]
-            if row["exchange"] != "Coinbase":
-                coins = [coin for coin in coins if _chart_slug(coin) in charts]
+            if required_charts is not None:
+                coins = [coin for coin in coins if _chart_slug(coin) in required_charts]
             if coins:
                 yield coins
         if older is None or (after and older <= after + 1):
@@ -260,7 +259,7 @@ def _feed_signals(http, exchange, action, charts, first_page, ticker_limit, befo
 
 def collect_signals(count, exchange=None, action=None, ticker_count=None, before_listing=None, before_delisting=None,
                     after_listing=None, after_delisting=None, cached_count=0, oldest=None, market=None, chart_dir=None,
-                    ticker_limit=DEFAULT_TICKER_LIMIT):
+                    ticker_limit=DEFAULT_TICKER_LIMIT, include_missing_charts=True):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
     if exchange is not None and exchange not in SIGNAL_EXCHANGES:
@@ -271,6 +270,8 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         raise ValueError("Choose a supported ticker count.")
     if ticker_limit not in ("first_two", "all") and (type(ticker_limit) is not int or ticker_limit < 1):
         raise ValueError("Choose a ticker position, 1 & 2, or All.")
+    if type(include_missing_charts) is not bool:
+        raise ValueError("Choose whether to include signals without CryptoListing.ws charts.")
     if market is not None and (market != "Roadmap" or exchange != "Coinbase"):
         raise ValueError("Choose Roadmap only for Coinbase.")
     before = {"Listing": before_listing, "Delisting": before_delisting}
@@ -300,9 +301,9 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         for kind in FEEDS:
             if (action and kind != action) or (market and kind != "Listing"):
                 continue
-            if kind not in charts and not _matches_exchange("Coinbase", exchange):
+            if not include_missing_charts and kind not in charts:
                 continue
-            matches = charts.get(kind, set())
+            matches = None if include_missing_charts else charts[kind]
             if after[kind]:
                 fresh = _feed_signals(http, exchange, kind, matches, first_page, ticker_limit, after=after[kind], market=market)
                 recent.extend(matching(fresh))
@@ -320,6 +321,12 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                     recent.append(coins)
             history.append(matching(older))
         posts = []
+        # Resolve chart anchors before generation, fetching each catalog at most once per lookup.
+        newlistings_times = cache(load_newlistings_times)
+        chart_times = cache(load_chart_times)
+
+        def has_published_chart(row):
+            return _chart_slug(row) in charts.get(row["action"], ())
 
         def append_matches(candidates, limit=None):
             # Count whole posts, even when only some of their coins have charts.
@@ -329,17 +336,18 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                 if not batch:
                     break
                 rows = list(pool.map(_fill_listing_details, chain.from_iterable(batch)))
-                viewer.attach([row for row in rows if row["exchange"] == "Coinbase"])
+                fill_newlistings_detection_times(rows, newlistings_times)
+                fill_chart_detection_times(rows, chart_times)
+                if include_missing_charts:
+                    viewer.attach([row for row in rows if not has_published_chart(row)])
                 for coins in batch:
-                    usable = [row for row in coins if row["exchange"] != "Coinbase" or "chart_key" in row]
+                    usable = [row for row in coins if "chart_key" in row or has_published_chart(row)]
                     if usable:
                         posts.append(usable)
 
         append_matches(iter(sorted(recent, key=published, reverse=True)))
         append_matches(merge(*history, key=published, reverse=True), count - cached_count)
     rows = list(chain.from_iterable(posts))
-    fill_newlistings_detection_times(rows)
-    fill_chart_detection_times(rows)
     # A channel with no matches has no row ID to resume from. Recheck its
     # latest page next time without walking all the older pages again.
     for row in rows:

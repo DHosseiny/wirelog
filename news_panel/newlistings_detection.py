@@ -40,18 +40,22 @@ def _catalog_times(content):
     return times
 
 
-def fill_newlistings_detection_times(rows):
+def load_newlistings_times():
+    try:
+        with HTTP() as http:
+            return _catalog_times(http.get(UPBIT_CATALOG).content)
+    except (requests.RequestException, ValueError, ParserRejectedMarkup):
+        return {}
+
+
+def fill_newlistings_detection_times(rows, load_times=load_newlistings_times):
     """Recover missing Upbit spot detection times from NewListings' recorded listings."""
     pending = [row for row in rows if not row.get("detected_at") and row["exchange"] == "Upbit"
                and row["action"] == "Listing" and row["market"] == "Spot"]
     if not pending:
         return
-    try:
-        with HTTP() as http:
-            times = _catalog_times(http.get(UPBIT_CATALOG).content)
-    except (requests.RequestException, ValueError, ParserRejectedMarkup):
-        return
 
+    times = load_times()
     for row in pending:
         headline = row["text"].lstrip().partition("\n")[0]
         symbols, notice, _ = headline.partition(" listed on Upbit spot")
