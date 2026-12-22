@@ -63,6 +63,15 @@ def test_ambiguous_mismatched_and_malformed_records_are_left_unresolved(monkeypa
     assert all(row["detected_at"] is None for row in rows)
 
 
+def test_coin_listing_matches_upbit_catalog_without_rewriting_the_message(monkeypatch):
+    serve(monkeypatch, catalog_item("$ONE, $TWO", "04:40:02.810044"))
+    text = "[UPBIT] $ONE, $TWO listed on Upbit (KRW, BTC)"
+    row = {**signal("TWO", "2026-09-10T04:40:03Z"), "channel": "coin_listing", "text": text}
+    detection.fill_newlistings_detection_times([row])
+    assert row["detected_at"] == "2026-09-10T04:40:02.810044Z"
+    assert row["text"] == text
+
+
 def test_catalog_is_optional_and_only_used_for_missing_upbit_spot_times(monkeypatch):
     calls = serve(monkeypatch, requests.Timeout())
     row = signal("BFC", "2026-09-10T04:40:03Z")

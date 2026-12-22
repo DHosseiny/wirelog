@@ -123,11 +123,12 @@ def create_app(root=None, sheets=None, adapters=None):
                 after_listing: int | None = None, after_delisting: int | None = None,
                 cached_count: int = 0, oldest: str | None = None, market: str | None = None,
                 ticker_limit: int | Literal["first_two", "all"] = DEFAULT_TICKER_LIMIT,
-                include_missing_charts: bool = True):
+                include_missing_charts: bool = True,
+                before_coin_listing: int | None = None, after_coin_listing: int | None = None):
         try:
             return collect_signals(count, exchange, action, ticker_count, before_listing, before_delisting,
                                    after_listing, after_delisting, cached_count, oldest, market, root / "signal-charts",
-                                   ticker_limit, include_missing_charts)
+                                   ticker_limit, include_missing_charts, before_coin_listing, after_coin_listing)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except SignalFeedError as exc:

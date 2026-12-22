@@ -4,7 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import cache
 from heapq import merge
-from itertools import chain, islice
+from itertools import chain, groupby, islice
+from operator import itemgetter
 from urllib.parse import urlsplit
 
 import requests
@@ -13,6 +14,7 @@ from bs4 import BeautifulSoup
 from .announcement_currency import (
     DETAIL_HOST, announcement_details, announcement_urls, listing_details, resolve_announcement_url, revised_trade_times,
 )
+from .coin_listing import coin_listing_headline
 from .listing_currency import listing_currency
 from .newlistings_detection import fill_newlistings_detection_times, load_newlistings_times
 from .signal_charts import SignalCharts, SignalFeedError
@@ -21,6 +23,7 @@ from .sources.base import HTTP
 
 
 FEEDS = {"Listing": "NewListingsFeed", "Delisting": "DelistingsFeed"}
+COIN_LISTING = "coin_listing"
 DEFAULT_TICKER_LIMIT = "first_two"
 CHART_INDEX_URL = "https://static.cryptolisting.ws/peaks.json"
 NOTICES = {
@@ -130,7 +133,21 @@ def parse_signal(text, ticker_limit=DEFAULT_TICKER_LIMIT):
             **coins[0], "_other_coins": coins[1:]}
 
 
-def _page(content, exchange=None, action="Listing", ticker_limit=DEFAULT_TICKER_LIMIT):
+def _published(message):
+    published = message.select_one(".tgme_widget_message_date time[datetime]")
+    try:
+        if published is None:
+            raise ValueError
+        timestamp = datetime.fromisoformat(published["datetime"].replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            raise ValueError
+        return timestamp.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        raise SignalFeedError("Telegram returned an invalid message timestamp.") from exc
+
+
+def _page(content, exchange=None, action="Listing", ticker_limit=DEFAULT_TICKER_LIMIT, channel=None):
+    channel = channel or FEEDS[action]
     history = BeautifulSoup(content, "lxml", from_encoding="utf-8").select_one(".tgme_channel_history")
     if history is None:
         raise SignalFeedError("Telegram did not return the channel history.")
@@ -138,10 +155,14 @@ def _page(content, exchange=None, action="Listing", ticker_limit=DEFAULT_TICKER_
     if not messages and not history.select_one(".tme_no_messages_found"):
         raise SignalFeedError("Telegram returned an unrecognized channel page.")
     rows = []
+    oldest = None
     for message in messages:
-        identity = re.fullmatch(rf"{FEEDS[action]}/([1-9][0-9]*)", message.get("data-post", ""))
+        identity = re.fullmatch(rf"{channel}/([1-9][0-9]*)", message.get("data-post", ""))
         if not identity:
             raise SignalFeedError("Telegram returned an invalid channel message ID.")
+        published = _published(message)
+        if oldest is None or published < oldest:
+            oldest = published
         body = message.select_one(".tgme_widget_message_text")
         if body is None:
             continue
@@ -150,33 +171,25 @@ def _page(content, exchange=None, action="Listing", ticker_limit=DEFAULT_TICKER_
         for image in body.find_all("img", alt=True):
             image.replace_with(image["alt"])
         text = body.get_text()
-        fields = parse_signal(text, ticker_limit)
-        if fields is None or fields["action"] != action or not _matches_exchange(fields["exchange"], exchange):
+        headline = coin_listing_headline(text) if channel == COIN_LISTING else text
+        fields = parse_signal(headline, ticker_limit)
+        if fields is None or (action and fields["action"] != action) or not _matches_exchange(fields["exchange"], exchange):
             continue
-        published = message.select_one(".tgme_widget_message_date time[datetime]")
-        try:
-            if published is None:
-                raise ValueError
-            timestamp = datetime.fromisoformat(published["datetime"].replace("Z", "+00:00"))
-            if timestamp.tzinfo is None:
-                raise ValueError
-            utc = timestamp.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        except (OverflowError, ValueError) as exc:
-            raise SignalFeedError("Telegram returned an invalid message timestamp.") from exc
+        utc = published.isoformat().replace("+00:00", "Z")
         links = (anchor["href"] for anchor in body.select("a[href]"))
         urls = announcement_urls(links, fields["exchange"])
         listing = next((url for url in urls if urlsplit(url).hostname == DETAIL_HOST), None)
-        row = {"id": int(identity[1]), "text": text, "timestamp": utc,
+        row = {"id": int(identity[1]), "channel": channel, "text": text, "timestamp": utc,
                "announcement_url": urls[0] if urls else None,
                "newlistings_url": listing, "_announcement_urls": [url for url in urls if url != listing], **fields}
         rows.append(row)
     more = history.select_one(".tme_messages_more:not([data-after])")
     if more is None:
-        return rows, None
+        return rows, None, oldest
     cursor = more.get("data-before", "")
     if not re.fullmatch(r"[1-9][0-9]*", cursor):
         raise SignalFeedError("Telegram returned an invalid history cursor.")
-    return rows, int(cursor)
+    return rows, int(cursor), oldest
 
 
 def _fill_listing_details(row):
@@ -212,8 +225,10 @@ def _fill_listing_details(row):
     return row
 
 
-def _feed_signals(http, exchange, action, required_charts, first_page, ticker_limit, before=None, after=None, market=None):
-    url = f"https://t.me/s/{FEEDS[action]}"
+def _feed_signals(http, channel, exchange, action, required_charts, resume_after, ticker_limit, before=None, after=None,
+                  market=None, ticker_count=None):
+    url = f"https://t.me/s/{channel}"
+    source = COIN_LISTING if channel == COIN_LISTING else action.lower()
     # Candle Viewer can cover announcements older than the published index.
     first_chart_day = min(slug[-10:] for slug in required_charts) if required_charts else None
     seen = set()
@@ -231,9 +246,9 @@ def _feed_signals(http, exchange, action, required_charts, first_page, ticker_li
             if exc.response is not None and exc.response.status_code == 429:
                 raise SignalFeedError("Telegram is rate limiting requests. Try again later.") from exc
             raise SignalFeedError("Could not retrieve the Telegram channel. Try again.") from exc
-        batch, older = _page(response.content, exchange, action, ticker_limit)
+        batch, older, oldest = _page(response.content, exchange, action, ticker_limit, channel)
         if not before and older:
-            first_page[action.lower()] = older
+            resume_after.setdefault(source, older)
         if older is not None and before is not None and older >= before:
             raise SignalFeedError("Telegram history pagination stopped advancing.")
         for row in sorted(batch, key=lambda row: row["id"], reverse=True):
@@ -246,20 +261,69 @@ def _feed_signals(http, exchange, action, required_charts, first_page, ticker_li
                 return
             if market and row["market"] != market:
                 continue
+            if ticker_count and (row["ticker_count"] == 1) != (ticker_count == "single"):
+                continue
             others = row.pop("_other_coins")
             coins = [row, *({**row, **coin} for coin in others)]
             if required_charts is not None:
                 coins = [coin for coin in coins if _chart_slug(coin) in required_charts]
             if coins:
-                yield coins
+                # Even a losing copy has been checked. Its channel must not
+                # reintroduce it as a new signal on the next refresh.
+                resume_after[source] = max(resume_after.get(source, 0), row["id"])
+                yield datetime.fromisoformat(row["timestamp"]), coins
         if older is None or (after and older <= after + 1):
             return
+        # A sparse channel can go many pages without a match. Let the merge
+        # finish newer days without searching this channel's entire history.
+        if oldest:
+            if first_chart_day and oldest.date().isoformat() < first_chart_day:
+                return
+            yield oldest, []
         before = older
+
+
+def _event_key(row):
+    ticker = unicodedata.normalize("NFC", row["ticker"].lower())
+    return row["exchange"], ticker, row["action"], row["market"], row["timestamp"][:10]
+
+
+def _earliest_posts(entries):
+    # Telegram IDs are local to a channel. Prefer the dedicated feed on a
+    # timestamp tie, then the smaller ID within the same channel.
+    winners = {}
+    posts = [(stamp, coins) for stamp, coins in entries if coins]
+    for published, coins in posts:
+        first = coins[0]
+        priority = (published, first["channel"] == COIN_LISTING, first["id"])
+        for row in coins:
+            key = _event_key(row)
+            if key not in winners or priority < winners[key][0]:
+                winners[key] = priority, row
+
+    def newest_first(entry):
+        stamp, coins = entry
+        row = coins[0]
+        return stamp, row["action"] == "Listing", row["channel"] != COIN_LISTING, row["id"]
+
+    for _, coins in sorted(posts, key=newest_first, reverse=True):
+        retained = [row for row in coins if winners[_event_key(row)][1] is row]
+        if retained:
+            yield retained
+
+
+def _history_posts(feeds):
+    # Finish each UTC day, including page boundaries, before counting posts.
+    # A slightly earlier copy can change which posts make the cutoff.
+    history = merge(*feeds, key=itemgetter(0), reverse=True)
+    for _, entries in groupby(history, key=lambda entry: entry[0].date()):
+        yield from _earliest_posts(entries)
 
 
 def collect_signals(count, exchange=None, action=None, ticker_count=None, before_listing=None, before_delisting=None,
                     after_listing=None, after_delisting=None, cached_count=0, oldest=None, market=None, chart_dir=None,
-                    ticker_limit=DEFAULT_TICKER_LIMIT, include_missing_charts=True):
+                    ticker_limit=DEFAULT_TICKER_LIMIT, include_missing_charts=True,
+                    before_coin_listing=None, after_coin_listing=None):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
     if exchange is not None and exchange not in SIGNAL_EXCHANGES:
@@ -274,8 +338,8 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         raise ValueError("Choose whether to include signals without CryptoListing.ws charts.")
     if market is not None and (market != "Roadmap" or exchange != "Coinbase"):
         raise ValueError("Choose Roadmap only for Coinbase.")
-    before = {"Listing": before_listing, "Delisting": before_delisting}
-    after = {"Listing": after_listing, "Delisting": after_delisting}
+    before = {FEEDS["Listing"]: before_listing, FEEDS["Delisting"]: before_delisting, COIN_LISTING: before_coin_listing}
+    after = {FEEDS["Listing"]: after_listing, FEEDS["Delisting"]: after_delisting, COIN_LISTING: after_coin_listing}
     for cursor in (*before.values(), *after.values()):
         if cursor is not None and (type(cursor) is not int or cursor < 1):
             raise ValueError("Invalid signal history cursor.")
@@ -286,40 +350,37 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
     if oldest is not None and (not isinstance(oldest, str) or not datetime.fromisoformat(oldest).tzinfo):
         raise ValueError("Invalid oldest signal timestamp.")
 
-    def matching(feed):
-        for coins in feed:
-            if ticker_count is None or (coins[0]["ticker_count"] == 1) == (ticker_count == "single"):
-                yield coins
-
-    def published(coins):
-        return datetime.fromisoformat(coins[0]["timestamp"])
-
     with HTTP() as http, SignalCharts(chart_dir) as viewer, ThreadPoolExecutor(max_workers=4) as pool:
         charts = {} if exchange == "Coinbase" else _published_charts(http, exchange, action)
         recent, history = [], []
-        first_page = {}
-        for kind in FEEDS:
-            if (action and kind != action) or (market and kind != "Listing"):
-                continue
-            if not include_missing_charts and kind not in charts:
-                continue
-            matches = None if include_missing_charts else charts[kind]
-            if after[kind]:
-                fresh = _feed_signals(http, exchange, kind, matches, first_page, ticker_limit, after=after[kind], market=market)
-                recent.extend(matching(fresh))
+        resume_after = {name: cursor for name, cursor in (
+            ("listing", after_listing), ("delisting", after_delisting), (COIN_LISTING, after_coin_listing)
+        ) if cursor}
+        feeds = {channel: kind for kind, channel in FEEDS.items()
+                 if (not action or kind == action) and (not market or kind == "Listing")
+                 and (include_missing_charts or kind in charts)}
+        if feeds:
+            # The mixed channel has one history and one cursor for both actions.
+            feeds[COIN_LISTING] = action
+        for channel, kind in feeds.items():
+            matches = None if include_missing_charts else (charts[kind] if kind else set().union(*charts.values()))
+            args = http, channel, exchange, kind, matches, resume_after, ticker_limit
+            if after[channel]:
+                fresh = _feed_signals(*args, after=after[channel], market=market, ticker_count=ticker_count)
+                recent.extend(fresh)
                 # An after cursor alone requests only posts newer than the cache.
-                if not before[kind]:
+                if not before[channel]:
                     continue
-            older = _feed_signals(http, exchange, kind, matches, first_page, ticker_limit, before[kind], market=market)
-            if not after[kind] and cached_count and oldest:
+            older = _feed_signals(*args, before=before[channel], market=market, ticker_count=ticker_count)
+            if not after[channel] and cached_count and oldest:
                 # The combined cache may contain no posts yet from this channel.
                 boundary = datetime.fromisoformat(oldest)
-                for coins in matching(older):
-                    if published(coins) < boundary:
-                        older = chain([coins], older)
+                for entry in older:
+                    if entry[0] < boundary:
+                        older = chain([entry], older)
                         break
-                    recent.append(coins)
-            history.append(matching(older))
+                    recent.append(entry)
+            history.append(older)
         posts = []
         # Resolve chart anchors before generation, fetching each catalog at most once per lookup.
         newlistings_times = cache(load_newlistings_times)
@@ -335,7 +396,8 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                 batch = list(islice(candidates, size))
                 if not batch:
                     break
-                rows = list(pool.map(_fill_listing_details, chain.from_iterable(batch)))
+                pending = (row for row in chain.from_iterable(batch) if "_announcement_urls" in row)
+                rows = list(pool.map(_fill_listing_details, pending))
                 fill_newlistings_detection_times(rows, newlistings_times)
                 fill_chart_detection_times(rows, chart_times)
                 if include_missing_charts:
@@ -345,11 +407,16 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                     if usable:
                         posts.append(usable)
 
-        append_matches(iter(sorted(recent, key=published, reverse=True)))
-        append_matches(merge(*history, key=published, reverse=True), count - cached_count)
+        append_matches(_earliest_posts(recent))
+        target = count - cached_count
+        if len(posts) < target:
+            # One channel's fresh reports can overlap another's older pages.
+            # Reuse the enriched rows and resolve those events together.
+            history.append([(datetime.fromisoformat(coins[0]["timestamp"]), coins) for coins in posts])
+            posts.clear()
+            append_matches(_history_posts(history), target)
     rows = list(chain.from_iterable(posts))
-    # A channel with no matches has no row ID to resume from. Recheck its
-    # latest page next time without walking all the older pages again.
-    for row in rows:
-        first_page.pop(row["action"].lower(), None)
-    return {"rows": rows, **({"empty_after": first_page} if first_page else {})}
+    result = {"rows": rows}
+    if resume_after:
+        result["resume_after" if rows else "empty_after"] = resume_after
+    return result

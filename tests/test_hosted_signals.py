@@ -53,11 +53,12 @@ def test_hosted_coinbase_roadmap_query_preserves_filter(monkeypatch, limit):
 
 
 def test_incremental_lookup_archives_prefix_reference_and_forwards_only_feed_parameters(monkeypatch):
-    query = {"count": 3, "before_listing": 42, "before_delisting": 12, "include_missing_charts": False,
-             "base_run": "99", "schema": "v3"}
+    feed_params = {"count": 3, "before_listing": 42, "before_delisting": 12, "include_missing_charts": False,
+                   "before_coin_listing": 12380, "after_coin_listing": 12393}
+    query = {**feed_params, "base_run": "99", "schema": "v3"}
 
     def collect(**params):
-        assert params == {"count": 3, "before_listing": 42, "before_delisting": 12, "include_missing_charts": False}
+        assert params == feed_params
         return {"rows": []}
 
     monkeypatch.setattr(hosted_signals, "collect_signals", collect)

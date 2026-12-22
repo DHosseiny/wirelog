@@ -73,12 +73,15 @@ def chart_index(*listings, day="2026-11-13"):
     return {f"{listing}-{day}": [12.4, 54000, 0] for listing in listings}
 
 
-def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None):
-    calls = SimpleNamespace(chart_index=0, upbit_catalog=0, chart_catalog=0, cursors=[], delisting_cursors=[], listing_searches=[])
+def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None, coin_listing=None):
+    calls = SimpleNamespace(chart_index=0, upbit_catalog=0, chart_catalog=0,
+                            cursors=[], delisting_cursors=[], coin_cursors=[], listing_searches=[])
     if index is None:
         index = chart_index("upbit-spot-listing-one")
     if delistings is None:
         delistings = {None: page('<div class="tme_no_messages_found">No posts found</div>')}
+    if coin_listing is None:
+        coin_listing = {None: page('<div class="tme_no_messages_found">No posts found</div>')}
 
     def get(self, url, params=None):
         if url == "https://newlistings.pro/upbit-websocket-listings":
@@ -96,7 +99,10 @@ def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None)
             response._content = index if isinstance(index, bytes) else json.dumps(index).encode()
             return response
         cursor = (params or {}).get("before")
-        if url == "https://t.me/s/DelistingsFeed":
+        if url == "https://t.me/s/coin_listing":
+            calls.coin_cursors.append(cursor)
+            result = coin_listing[cursor]
+        elif url == "https://t.me/s/DelistingsFeed":
             calls.delisting_cursors.append(cursor)
             result = delistings[cursor]
         else:
@@ -117,8 +123,7 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
                     "2026-11-13T08:16:42+03:30")
     calls = mock_feeds(monkeypatch, {
         None: page(message(40, "Service"), message(41, "$FIGHT listed on Bithumb spot"), multi, multi, before=40),
-        40: page(message(37, "$OLD added to Robinhood assets"), message(38, "$NEW listed on Binance spot"),
-                 multi, before=37),
+        40: page(message(37, "$OLD added to Robinhood assets"), message(38, "$NEW listed on Binance spot"), multi),
     }, chart_index("upbit-spot-listing-a", "bithumb-spot-listing-fight", "binance-spot-listing-new",
                    "robinhood-wallet-listing-old"))
     rows = signals.collect_signals(3, include_missing_charts=False)["rows"]
@@ -126,7 +131,7 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     assert calls.cursors == [None, 40]
     assert [row["id"] for row in rows] == [42, 41, 38]
     assert rows[1]["exchange"] == "Bithumb" and rows[1]["ticker"] == "FIGHT"
-    assert rows[0] == {"id": 42, "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
+    assert rows[0] == {"id": 42, "channel": "NewListingsFeed", "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
                        "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "ticker_count": 2, "exchange": "Upbit",
                        "action": "Listing", "market": "Spot", "currency": "KRW", "ticker_position": 1,
                        "announcement_url": None, "newlistings_url": None, "detected_at": None, "trade_times": None}
@@ -159,7 +164,7 @@ def test_schedules_loaded_for_requested_signals_even_with_known_currency(monkeyp
     monkeypatch.setattr(signals, "announcement_details", lookup)
     rows = signals.collect_signals(2, include_missing_charts=False)["rows"]
     assert [(row["id"], row["currency"], row["announcement_url"]) for row in rows] == [
-        (5, "KRW", source), (4, "BTC, USDT", source)]
+        (5, "KRW", source), (3, "BTC, USDT", source)]
     assert [row["newlistings_url"] for row in rows] == [known_detail, summary]
     assert all(row["detected_at"] == "2026-11-13T04:46:41.123Z" for row in rows)
     assert sorted(detail_lookups) == [(summary, "ONE", "Upbit"), (known_detail, "THREE", "Upbit")]
@@ -175,7 +180,7 @@ def test_newlistings_link_selects_the_exchange_listing_detail():
               "https://newlistings.pro.example/listings/binance/other"]
     body = "".join(f'<a href="{url}"></a>' for url in others)
     body += f'<a href="{detail}">$AXIS live on Binance Alpha 2.0</a><a href="{source}">・</a>'
-    rows, _ = signals._page(page(message(5, body)).encode())
+    rows, _, _ = signals._page(page(message(5, body)).encode())
     assert rows[0]["newlistings_url"] == detail
     assert rows[0]["announcement_url"] == source
 
@@ -246,7 +251,7 @@ def test_exchange_selection_collects_requested_matches_across_pages(tmp_path, mo
     calls = mock_feeds(monkeypatch, {
         None: page(message(9, "$FHE listed on Binance futures"), message(8, "$B listed on Upbit spot"), before=8),
         8: page(message(7, "$C listed on Binance futures"), message(6, "$D listed on Upbit spot"), before=6),
-        6: page(message(5, "$E listed on Binance spot"), before=5),
+        6: page(message(5, "$E listed on Binance spot")),
     }, chart_index("binance-futures-listing-c", "binance-spot-listing-e", "upbit-spot-listing-b"))
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
         exchanges = client.get("/api/config").json()["signal_exchanges"]
@@ -261,10 +266,10 @@ def test_exchange_selection_collects_requested_matches_across_pages(tmp_path, mo
 
 def test_cached_lookup_collects_all_new_posts_before_filling_only_the_gap(tmp_path, monkeypatch):
     calls = mock_feeds(monkeypatch, {
-        None: page(message(15, "$ONE listed on Upbit spot"), before=15),
-        15: page(message(14, "$ONE listed on Upbit spot"), message(12, "$ONE listed on Upbit spot"), before=12),
-        8: page(message(7, "$ONE listed on Upbit spot"), message(6, "$ONE listed on Upbit spot")),
-    })
+        None: page(message(15, "$THREE listed on Upbit spot"), before=15),
+        15: page(message(14, "$TWO listed on Upbit spot"), message(12, "$ONE listed on Upbit spot"), before=12),
+        8: page(message(7, "$ONE listed on Upbit spot"), message(6, "$FOUR listed on Upbit spot")),
+    }, chart_index(*("upbit-spot-listing-" + ticker for ticker in ("one", "two", "three", "four"))))
     params = {"exchange": "Upbit", "action": "Listing", "after_listing": 12, "before_listing": 8, "cached_count": 5}
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
         small = client.get("/api/signals", params={**params, "count": 1})
@@ -277,9 +282,9 @@ def test_cached_lookup_collects_all_new_posts_before_filling_only_the_gap(tmp_pa
 
 def test_exhausted_history_only_checks_for_newer_signals(tmp_path, monkeypatch):
     calls = mock_feeds(monkeypatch, {
-        None: page(message(15, "$ONE listed on Upbit spot"), before=15),
+        None: page(message(15, "$TWO listed on Upbit spot"), before=15),
         15: page(message(14, "$ONE listed on Upbit spot"), message(12, "$ONE listed on Upbit spot"), before=12),
-    })
+    }, chart_index("upbit-spot-listing-one", "upbit-spot-listing-two"))
     params = {"count": 300, "exchange": "Upbit", "action": "Listing", "after_listing": 12, "cached_count": 5}
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
         response = client.get("/api/signals", params=params)
@@ -307,13 +312,13 @@ def test_exhausted_channel_without_matches_can_resume_on_the_first_page(monkeypa
 
 
 def test_cached_lookup_checks_both_channels_when_only_one_was_cached(monkeypatch):
-    index = chart_index("upbit-spot-listing-one", "upbit-spot-delisting-two")
+    index = chart_index("upbit-spot-listing-one", "upbit-spot-delisting-two", "upbit-spot-delisting-three")
     calls = mock_feeds(monkeypatch, {
         None: page(message(12, "$ONE listed on Upbit spot"), before=12),
         12: page(message(9, "$ONE listed on Upbit spot", "2026-11-13T00:00:00Z")),
     }, index, delistings={
         None: page(message(12, "$TWO delisted from Upbit spot", "2026-11-13T05:00:00Z", "DelistingsFeed"),
-                   message(11, "$TWO delisted from Upbit spot", "2026-11-13T01:00:00Z", "DelistingsFeed")),
+                   message(11, "$THREE delisted from Upbit spot", "2026-11-13T01:00:00Z", "DelistingsFeed")),
     })
     params = dict(after_listing=12, before_listing=12, cached_count=1, oldest="2026-11-13T04:46:42Z")
     assert [row["id"] for row in signals.collect_signals(1, **params)["rows"]] == [12]
@@ -339,9 +344,9 @@ def test_all_merges_channels_by_time_before_limiting_and_keeps_overlapping_ids(m
     index = chart_index("upbit-spot-listing-one", "upbit-spot-listing-two", "bithumb-spot-delisting-pyr")
     calls = mock_feeds(monkeypatch, {
         None: page(message(41, "$TWO listed on Upbit spot"), message(42, "$ONE listed on Upbit spot",
-                   "2026-11-13T05:30:00Z"), before=41),
+                   "2026-11-13T05:30:00Z")),
     }, index, delistings={
-        None: page(message(42, "$PYR delisted from Bithumb spot", "2026-11-13T05:00:00Z", "DelistingsFeed"), before=42),
+        None: page(message(42, "$PYR delisted from Bithumb spot", "2026-11-13T05:00:00Z", "DelistingsFeed")),
     })
     rows = signals.collect_signals(2)["rows"]
     assert [(row["id"], row["action"], row["ticker"]) for row in rows] == [
@@ -354,7 +359,7 @@ def test_action_selection_scopes_history_and_combines_with_exchange(tmp_path, mo
     calls = mock_feeds(monkeypatch, {None: page(message(9, "$ONE listed on Binance spot"))}, index, delistings={
         None: page(message(8, "$PYR delisted from Bithumb spot", channel="DelistingsFeed"),
                    message(7, "$ONE delisted from Binance spot", channel="DelistingsFeed"), before=7),
-        7: page(message(6, "$PTB, $MITO delisted from Binance perps", channel="DelistingsFeed"), before=6),
+        7: page(message(6, "$PTB, $MITO delisted from Binance perps", channel="DelistingsFeed")),
     })
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
         assert client.get("/api/signals?action=unknown").status_code == 422
@@ -381,7 +386,7 @@ def test_ticker_count_filters_headline_coins_before_limiting_results(tmp_path, m
         assert (single["ticker"], single["ticker_count"]) == ("ONE", 1)
         multi, = client.get("/api/signals", params={**params, "ticker_count": "multi"}).json()["rows"]
         assert (multi["ticker"], multi["ticker_count"]) == ("TWO", 3)
-    assert calls.cursors == [None, None, 3]
+    assert calls.cursors == [None, 3, None, 3]
 
 
 def test_ticker_position_selects_one_coin_or_the_first_pair_in_original_order(tmp_path, monkeypatch):
@@ -389,7 +394,7 @@ def test_ticker_position_selects_one_coin_or_the_first_pair_in_original_order(tm
     text = "$AHT, $CVC delisted from Bithumb spot"
     multi = message(628, f'<a href="{source}">{text}</a>', "2026-12-18T07:00:00Z", "DelistingsFeed")
     index = chart_index("bithumb-spot-delisting-cvc", "bithumb-spot-delisting-aht", day="2026-12-18")
-    mock_feeds(monkeypatch, {}, index, delistings={None: page(multi, multi, before=628)})
+    mock_feeds(monkeypatch, {}, index, delistings={None: page(multi, multi)})
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
         params = dict(count=1, exchange="Bithumb", action="Delisting", ticker_count="multi")
         for invalid in ("0", "-1", "1.5", "other", "1,2,3"):
@@ -407,10 +412,11 @@ def test_ticker_position_selects_one_coin_or_the_first_pair_in_original_order(tm
 
 def test_ticker_limit_precedes_chart_filter_and_keeps_per_coin_details(monkeypatch):
     index = chart_index("binance-spot-listing-one", "binance-spot-listing-two", "binance-spot-listing-three")
+    index.update(chart_index("binance-spot-listing-one", "binance-spot-listing-two", day="2026-11-12"))
     mock_feeds(monkeypatch, {
         None: page(message(4, "$MISS, $TWO, $TWO, $THREE listed on Binance spot<br>TWO/USDT and THREE/BTC"),
                    message(3, "$ONE listed on Binance spot")),
-        2: page(message(1, "$TWO, $ONE listed on Binance spot<br>TWO/USDC and ONE/TRY")),
+        2: page(message(1, "$TWO, $ONE listed on Binance spot<br>TWO/USDC and ONE/TRY", "2026-11-12T10:00:00Z")),
     }, index)
     rows = signals.collect_signals(3, "Binance", "Listing", after_listing=3, before_listing=2,
                                    cached_count=1, include_missing_charts=False)["rows"]
@@ -575,7 +581,7 @@ def test_coinbase_market_and_ticker_filters_backfill_and_serve_cached_chart(tmp_
     calls = mock_feeds(monkeypatch, {
         None: page(message(10, "$A, $B listed on Coinbase spot"), message(9, "$PEARL added to Coinbase roadmap"),
                    message(8, "$MISS, $ON added to Coinbase roadmap"), before=8),
-        8: page(message(7, f'<a href="{detail}">$AXIS, $PEARL added to Coinbase roadmap・</a>'), before=7),
+        8: page(message(7, f'<a href="{detail}">$AXIS, $PEARL added to Coinbase roadmap・</a>')),
     }, index=requests.Timeout())
     generated = []
 

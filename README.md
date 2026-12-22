@@ -12,7 +12,9 @@ Wirelog can read timestamps from X/Twitter posts, Discord messages, Truth Social
 
 **Listing Signals** opens with the last successful query. The hosted panel reads the shared GitHub archive. The local panel restores the last query saved in your browser.
 
-Open **Listing Signals**, enter a count (default **20**), and choose an exchange and a **Signal type**. The default is **Listings**. Choose **Delistings** for removals or **All** to combine the [listings](https://t.me/s/NewListingsFeed) and [delistings](https://t.me/s/DelistingsFeed) feeds, newest first.
+Open **Listing Signals**, enter a count (default **20**), and choose an exchange and a **Signal type**. The default is **Listings**. Choose **Delistings** for removals or **All** for both, newest first. Wirelog reads [Coin Listing](https://t.me/s/coin_listing) alongside [New Listings Feed](https://t.me/s/NewListingsFeed) and [Delistings Feed](https://t.me/s/DelistingsFeed).
+
+When multiple posts report the same ticker on the same exchange, Wirelog keeps the earliest Telegram post for that signal type, market and UTC announcement date. Ticker matching ignores case. If the publication times tie, Wirelog prefers the dedicated listing or delisting feed. Wirelog checks each ticker separately before counting posts, so a later report can still contribute its other tickers in their original positions.
 
 **Ticker count** defaults to **All**. Choose **Single ticker** for headlines naming one coin or **Multi ticker** for headlines naming two or more distinct coins. Changing a filter updates the current rows immediately. **Load signals** shows the cached rows for that combination of filters and checks Telegram for newer posts. Wirelog skips posts without usable charts and searches older posts until it reaches the requested count or runs out of history. Once it reaches the end, repeat loads show the available rows immediately and check for new posts in the background.
 

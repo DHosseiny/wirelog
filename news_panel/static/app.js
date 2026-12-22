@@ -219,10 +219,15 @@ const signalCacheKey = "wirelog.listingSignals";
 // A table change invalidates every saved lookup, including the last-view snapshot.
 const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker", "ticker_count", "market",
   "currency", "announcement_url", "newlistings_url", "detected_at", "trade_times"];
-// Older lookups can preview individual rows, but their history cursors skip missing charts.
+// Older lookups can preview individual rows, but their cursors skip newer sources or chart types.
 const signalSchema = [signalHeaders, metricHeaders, signalFields, "chart_key"];
-const signalCacheVersion = JSON.stringify([...signalSchema, defaultTickerLimit, "include_missing_charts"]);
-const previewSignalVersions = new Set(["2", defaultTickerLimit].map(limit => JSON.stringify([...signalSchema, limit])));
+const signalCacheVersion = JSON.stringify([...signalSchema, defaultTickerLimit, "include_missing_charts", "coin_listing"]);
+const previewSignalVersions = new Set([
+  JSON.stringify([...signalSchema, "2"]),
+  JSON.stringify([...signalSchema, defaultTickerLimit]),
+  JSON.stringify([...signalSchema, defaultTickerLimit, "include_missing_charts"]),
+]);
+const signalFeeds = ["listing", "delisting", "coin_listing"];
 const signalLookups = new Map();
 let previousSignalRows = [];
 
@@ -257,9 +262,19 @@ function firstSignalPosts(rows, count) {
 }
 
 function mergeSignalRows(rows) {
-  const coins = new Map(rows.map(row => [signalCoinKey(row), row]));
-  return [...coins.values()].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp) ||
-    (a.action === b.action ? b.id - a.id : a.action === "Listing" ? -1 : 1) ||
+  // Cached pages and fresh results may contain different reports of one event.
+  // Server timestamps are UTC. On a tie prefer the dedicated Telegram feed.
+  const events = new Map();
+  for (const row of rows) {
+    const key = JSON.stringify([row.exchange, row.ticker.toLowerCase().normalize(), row.action, row.market, row.timestamp.slice(0, 10)]);
+    const current = events.get(key);
+    if (!current || (Date.parse(row.timestamp) - Date.parse(current.timestamp) ||
+        Number(row.channel === "coin_listing") - Number(current.channel === "coin_listing") ||
+        row.id - current.id) <= 0) events.set(key, row);
+  }
+  return [...events.values()].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp) ||
+    (a.action === b.action ? 0 : a.action === "Listing" ? -1 : 1) ||
+    Number(a.channel === "coin_listing") - Number(b.channel === "coin_listing") || b.id - a.id ||
     (a.ticker_position ?? 1) - (b.ticker_position ?? 1));
 }
 
@@ -277,9 +292,9 @@ function savedLookup(key, preview = false) {
   return null;
 }
 
-function rememberLookup(key, rows, runId, exhausted, emptyAfter) {
+function rememberLookup(key, rows, runId, exhausted, resumeAfter) {
   if (!validSignalRows(rows)) return;
-  const entry = {rows, runId, exhausted, emptyAfter, version: signalCacheVersion, savedAt: Date.now()};
+  const entry = {rows, runId, exhausted, resumeAfter, version: signalCacheVersion, savedAt: Date.now()};
   signalLookups.set(key, entry);
   try { localStorage.setItem(key, JSON.stringify(entry)); } catch { /* Keep the in-memory copy. */ }
 }
@@ -315,7 +330,7 @@ function restoreLocalSignals() {
       includeMissingCharts: saved.loadedIncludeMissingCharts});
     const cached = savedLookup(key);
     if (!cached || (cached.exhausted === undefined && cached.rows.length === saved.rows.length)) {
-      rememberLookup(key, saved.rows, undefined, signalPostCount(saved.rows) < saved.requested, saved.emptyAfter);
+      rememberLookup(key, saved.rows, undefined, signalPostCount(saved.rows) < saved.requested, saved.resumeAfter);
     }
   } else {
     try { sessionStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
@@ -338,7 +353,8 @@ function restoreLocalSignals() {
 }
 
 function signalPost(row) {
-  const channel = row.action === "Delisting" ? "DelistingsFeed" : "NewListingsFeed";
+  const channel = row.channel === "coin_listing" ? "coin_listing" :
+    row.action === "Delisting" ? "DelistingsFeed" : "NewListingsFeed";
   return `${channel}/${query(row.id)}`;
 }
 
@@ -1027,8 +1043,9 @@ async function signalsPage(version) {
         const key = signalLookupKey();
         const cached = savedLookup(key);
         if (cached?.runId !== runId || cached?.exhausted === undefined) {
-          const newerOnly = (query.after_listing || query.after_delisting) && !query.before_listing && !query.before_delisting;
-          rememberLookup(key, rows, runId, signalPostCount(rows) < query.count || Boolean(newerOnly), saved.empty_after);
+          const newerOnly = signalFeeds.some(feed => query["after_" + feed]) && !signalFeeds.some(feed => query["before_" + feed]);
+          rememberLookup(key, rows, runId, signalPostCount(rows) < query.count || Boolean(newerOnly),
+            saved.resume_after ?? saved.empty_after);
         }
         signals.result = {rows: firstSignalPosts(rows, query.count), runId, requested: query.count, loadedExchange: signals.exchange,
           loadedMarket: signals.market, loadedAction: signals.action, loadedTickerCount: signals.tickerCount,
@@ -1116,6 +1133,7 @@ async function loadSignals() {
     if (tickerCount) params.set("ticker_count", tickerCount);
     if (tickerLimit !== defaultTickerLimit) params.set("ticker_limit", tickerLimit);
     if (!includeMissingCharts) params.set("include_missing_charts", "false");
+    const fullPath = `/api/signals?${params}`;
     if (cached || preview.length) {
       // Show the saved slice immediately while checking for changes.
       signals.result = {...scope, rows: cached ? firstSignalPosts(rows, count) : preview, preview: !cached,
@@ -1125,33 +1143,47 @@ async function loadSignals() {
     if (cached && !refreshCharts) {
       if (cachedCount) params.set("cached_count", cachedCount);
       for (const row of rows) {
-        const channel = row.action.toLowerCase();
+        const channel = row.channel === "coin_listing" ? row.channel : row.action.toLowerCase();
         if (!params.has("after_" + channel)) params.set("after_" + channel, row.id);
         if (!cached.exhausted) params.set("before_" + channel, row.id);
       }
-      if (cached.exhausted) {
-        for (const channel of ["listing", "delisting"]) {
-          const cursor = cached.emptyAfter?.[channel];
-          if (cursor && !params.has("after_" + channel)) params.set("after_" + channel, cursor);
-        }
+      for (const channel of signalFeeds) {
+        const cursor = cached.resumeAfter?.[channel];
+        if (!cursor) continue;
+        if (cursor > Number(params.get("after_" + channel))) params.set("after_" + channel, cursor);
+        // All of this channel's newest reports may have lost to earlier copies.
+        // Keep its older history available when expanding the cached lookup.
+        if (!cached.exhausted && !params.has("before_" + channel)) params.set("before_" + channel, cursor + 1);
       }
-      if (rows.length && !action && (!params.has("after_listing") || !params.has("after_delisting"))) {
+      if (rows.length && signalFeeds.some(feed => (feed === "coin_listing" || !action || feed === action.toLowerCase()) &&
+          !params.has("after_" + feed))) {
         params.set("oldest", rows.at(-1).timestamp);
       }
       if (hosted && rows.length && cached.runId) params.set("base_run", cached.runId);
     }
-    const path = `/api/signals?${params}`;
-    const next = hosted ? await hosted.request(path, undefined, signalCacheVersion) : await request(path);
+    const lookup = path => hosted ? hosted.request(path, undefined, signalCacheVersion) : request(path);
+    let next = await lookup(`/api/signals?${params}`);
     if (signals.pending !== pending) return;
-    const merged = rows.length && !refreshCharts ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
+    let merged = rows.length && !refreshCharts ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
+    fresh = !cached || refreshCharts;
+    // A duplicate spanning the cache boundary can consume the last requested
+    // post. Refill from all feeds before declaring history exhausted.
+    if (!fresh && !cached.exhausted && signalPostCount(merged) < count &&
+        signalPostCount(merged) < cachedCount + signalPostCount(next.rows)) {
+      next = await lookup(fullPath);
+      if (signals.pending !== pending) return;
+      merged = next.rows;
+      fresh = true;
+    }
     // A successful lookup that couldn't fill the request reached the end of history.
     const exhausted = signalPostCount(merged) < count || (!refreshCharts && cached?.exhausted === true);
     // Keep an unchanged archive from growing a chain of empty refreshes.
-    const unchanged = !refreshCharts && !next.rows.length && cached?.exhausted === exhausted;
-    rememberLookup(key, merged, unchanged ? cached.runId : next.runId, exhausted, next.empty_after);
-    fresh = !cached || refreshCharts;
+    const unchanged = !fresh && cached.exhausted === exhausted && merged.length === rows.length &&
+      merged.every((row, i) => row === rows[i]);
+    const resumeAfter = next.resume_after ?? next.empty_after;
+    rememberLookup(key, merged, unchanged ? cached.runId : next.runId, exhausted, resumeAfter);
     if (fresh) signalCharts.measurementsById.clear();
-    signals.result = {...scope, rows: firstSignalPosts(merged, count), runId: next.runId, emptyAfter: next.empty_after, savedAt: Date.now()};
+    signals.result = {...scope, rows: firstSignalPosts(merged, count), runId: next.runId, resumeAfter, savedAt: Date.now()};
     cacheSignals(true);
   } catch (error) {
     if (signals.pending === pending) signals.error = message(error);

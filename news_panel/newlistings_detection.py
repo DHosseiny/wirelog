@@ -6,6 +6,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup, ParserRejectedMarkup
 
+from .coin_listing import coin_listing_headline
 from .sources.base import HTTP
 
 
@@ -57,7 +58,8 @@ def fill_newlistings_detection_times(rows, load_times=load_newlistings_times):
 
     times = load_times()
     for row in pending:
-        headline = row["text"].lstrip().partition("\n")[0]
+        text = coin_listing_headline(row["text"]) if row.get("channel") == "coin_listing" else row["text"]
+        headline = text.lstrip().partition("\n")[0]
         symbols, notice, _ = headline.partition(" listed on Upbit spot")
         tickers = tuple(re.findall(r"\$([^,\s]+)", symbols))
         if not notice or row["ticker"] not in tickers:

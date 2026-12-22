@@ -259,7 +259,8 @@ window.wirelogHosted = (() => {
       if (includeMissingCharts === "false") spec.include_missing_charts = false;
       if (schema) spec.schema = schema;
       if (url.searchParams.has("oldest")) spec.oldest = url.searchParams.get("oldest");
-      for (const name of ["before_listing", "before_delisting", "after_listing", "after_delisting", "cached_count", "base_run"]) {
+      for (const name of ["before_listing", "before_delisting", "before_coin_listing",
+                          "after_listing", "after_delisting", "after_coin_listing", "cached_count", "base_run"]) {
         const value = url.searchParams.get(name);
         if (value === null) continue;
         if (!numericId(value)) throw new Error("Invalid signal history cursor.");

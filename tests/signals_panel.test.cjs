@@ -317,9 +317,9 @@ test("a hosted All selection filters by exact position and leaves single-ticker 
   const [first, second] = bithumbCoins;
   const triple = [first, second, {...first, ticker: "XYZ", ticker_position: 3}].map(r =>
     ({...r, ticker_count: 3, text: "$AHT, $CVC, $XYZ delisted from Bithumb spot"}));
-  const single = {...first, id: 627, text: "$AHT delisted from Bithumb spot", ticker_count: 1};
+  const single = {...first, id: 627, timestamp: "2026-12-17T07:00:00Z", text: "$AHT delisted from Bithumb spot", ticker_count: 1};
   const saved = {runId: "20", query: {schema, count: 2, action: "Delisting", ticker_limit: "all"},
-    rows: [triple[1], ...triple, single, {...single, id: 626}]};
+    rows: [triple[1], ...triple, single, {...single, id: 626, timestamp: "2026-12-16T07:00:00Z"}]};
   const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: async () => saved});
   assert.equal(panel.document.getElementById("signal-ticker-limit").value, "all");
   const visible = () => Array.from(panel.preloads.at(-1).rows, r => [r.id, r.ticker]);
@@ -377,8 +377,7 @@ for (const hosted of [false, true]) {
 
 test("the former two-coin archive supplies a preview of position two only", async () => {
   const {schema} = await openPanel(false, new Map());
-  const previous = JSON.parse(schema);
-  previous.pop();
+  const previous = JSON.parse(schema).slice(0, -2);
   previous[previous.length - 1] = "2";
   const saved = {runId: "11", query: {schema: JSON.stringify(previous), count: 300}, rows: bithumbCoins};
   const check = deferred();
@@ -395,21 +394,23 @@ test("the former two-coin archive supplies a preview of position two only", asyn
   assert.equal(field("signals-results").innerHTML, "");
 });
 
-test("a hosted lookup predating generated charts for all exchanges supplies a preview without its cursors", async () => {
-  const {schema} = await openPanel(false, new Map());
-  const previous = JSON.stringify(JSON.parse(schema).slice(0, -1));
-  const saved = {runId: "20", query: {schema: previous, action: "Listing", count: 300}, rows: [row]};
-  let path;
-  const panel = await openPanel(true, new Map(), async url => {
-    path = url;
-    return {rows: [row]};
-  }, undefined, undefined, {latestSignals: async () => saved});
-  panel.document.getElementById("signal-count").value = "300";
-  const pending = panel.submit();
-  assert.match(panel.document.getElementById("signals-status").textContent, /Showing 1 cached signal/);
-  await pending;
-  assert.equal(path, "/api/signals?count=300&action=Listing");
-});
+for (const [feature, offset] of [["generated charts for all exchanges", -2], ["Coin Listing", -1]]) {
+  test(`a hosted lookup predating ${feature} supplies a preview without its cursors`, async () => {
+    const {schema} = await openPanel(false, new Map());
+    const previous = JSON.stringify(JSON.parse(schema).slice(0, offset));
+    const saved = {runId: "20", query: {schema: previous, action: "Listing", count: 300}, rows: [row]};
+    let path;
+    const panel = await openPanel(true, new Map(), async url => {
+      path = url;
+      return {rows: [row]};
+    }, undefined, undefined, {latestSignals: async () => saved});
+    panel.document.getElementById("signal-count").value = "300";
+    const pending = panel.submit();
+    assert.match(panel.document.getElementById("signals-status").textContent, /Showing 1 cached signal/);
+    await pending;
+    assert.equal(path, "/api/signals?count=300&action=Listing");
+  });
+}
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
   const {schema} = await openPanel(false, new Map());
@@ -1829,7 +1830,7 @@ for (const hosted of [false, true]) {
     check.resolve({rows: []});
     await pending;
     assert.match(field("load-signals").textContent, /Loading/);
-    more.resolve({rows: [{...row, id: 41}]});
+    more.resolve({rows: [{...row, id: 41, ticker: "OTHER"}]});
     await larger;
     assert.equal(field("load-signals").textContent, "Load signals");
     assert.match(field("signals-results").innerHTML, /NewListingsFeed\/41/);
@@ -1873,6 +1874,85 @@ for (const hosted of [false, true]) {
   });
 }
 
+for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} refresh keeps the earliest report and resumes each Telegram channel`, async () => {
+    const coin = {...row, channel: "coin_listing", ticker: "TWO", text: "[UPBIT] $TWO listed on Upbit"};
+    const duplicate = {...coin, id: 40, ticker: row.ticker, timestamp: "2026-12-02T21:15:06Z"};
+    const other = {...row, ticker: "OTHER", id: 41, timestamp: "2026-12-02T20:00:00Z"};
+    const replies = [[row, coin, other], [duplicate], []], requests = [];
+    const panel = await openPanel(hosted, new Map(), async path => {
+      requests.push(Object.fromEntries(new URL(path, "https://wirelog.test").searchParams));
+      return {rows: replies.shift(), runId: String(requests.length)};
+    });
+    const field = id => panel.document.getElementById(id);
+    field("signal-count").value = "3";
+    await panel.submit();
+    assert.match(field("signals-status").textContent, /3 listing signals/);
+    await panel.submit();
+    const table = field("signals-results").innerHTML;
+    assert.doesNotMatch(table, /NewListingsFeed\/42/);
+    assert.match(table, /coin_listing\/42[\s\S]*coin_listing\/40[\s\S]*NewListingsFeed\/41/);
+    assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["TWO", row.ticker, "OTHER"]);
+    assert.equal(requests[1].after_listing, "42");
+    assert.equal(requests[1].before_listing, "41");
+    assert.equal(requests[1].after_coin_listing, "42");
+    assert.equal(requests[1].before_coin_listing, "42");
+    await panel.submit();
+    assert.equal(requests[2].after_listing, "41");
+    assert.equal(requests[2].after_coin_listing, "42");
+    assert.equal(requests[2].before_coin_listing, "40");
+  });
+
+  test(`${hosted ? "hosted" : "local"} refills a gap consumed by a duplicate from another feed`, async () => {
+    const duplicate = {...row, channel: "coin_listing", id: 101, timestamp: "2026-12-02T21:15:08Z"};
+    const other = {...row, id: 41, ticker: "OTHER", timestamp: "2026-12-01T10:00:00Z"};
+    const replies = [[row], [duplicate], [row, other]], requests = [];
+    const panel = await openPanel(hosted, new Map(), async path => {
+      requests.push(Object.fromEntries(new URL(path, "https://wirelog.test").searchParams));
+      return {rows: replies.shift(), runId: String(requests.length)};
+    });
+    const field = id => panel.document.getElementById(id);
+    panel.change("signal-include-missing-charts", false);
+    field("signal-count").value = "1";
+    await panel.submit();
+    field("signal-count").value = "2";
+    await panel.submit();
+    assert.equal(requests[1].oldest, row.timestamp);
+    assert.deepEqual(requests[2], {count: "2", action: "Listing", include_missing_charts: "false"});
+    assert.match(field("signals-status").textContent, /2 listing signals/);
+    assert.doesNotMatch(field("signals-results").innerHTML, /coin_listing/);
+  });
+}
+
+test("hosted archive merges duplicate reports per event and keeps other ticker positions", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const early = {...bithumbCoins[0], channel: "coin_listing", id: 12394, ticker: "aht", timestamp: "2026-12-18T06:59:59Z"};
+  const otherAction = {...bithumbCoins[0], id: 103, action: "Listing"};
+  const earlierDate = {...early, id: 12360, timestamp: "2026-12-17T06:59:59Z"};
+  const saved = {runId: "20", query: {schema, count: 4}, rows: [...bithumbCoins, early, earlierDate, otherAction]};
+  const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {latestSignals: async () => saved});
+  assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => [r.id, r.ticker, r.ticker_position]), [
+    [103, "AHT", 1], [628, "CVC", 2], [12394, "aht", 1], [12360, "aht", 1],
+  ]);
+});
+
+test("refresh skips known duplicates while allowing older results from a channel with no winning row", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const saved = {runId: "20", query: {schema, count: 1, action: "Listing"}, rows: [row],
+    resume_after: {listing: 45, coin_listing: 512}};
+  let query;
+  const panel = await openPanel(true, new Map(), async path => {
+    query = Object.fromEntries(new URL(path, "https://wirelog.test").searchParams);
+    return {rows: [], runId: "21"};
+  }, undefined, undefined, {latestSignals: async () => saved});
+  panel.document.getElementById("signal-count").value = "2";
+  await panel.submit();
+  assert.equal(query.after_listing, "45");
+  assert.equal(query.before_listing, "42");
+  assert.equal(query.after_coin_listing, "512");
+  assert.equal(query.before_coin_listing, "513");
+});
+
 test("a short hosted archive restores immediately and keeps both feeds current", async () => {
   const {schema} = await openPanel(false, new Map());
   const saved = {runId: "91", query: {count: 300, exchange: "Upbit", schema}, rows: [row, {...row, action: "Delisting"}]};
@@ -1887,7 +1967,7 @@ test("a short hosted archive restores immediately and keeps both feeds current",
   assert.match(field("signals-status").textContent, /Found 2 of 300.*Checking for new posts/);
   await pending;
   assert.deepEqual(Object.fromEntries(params), {count: "300", exchange: "Upbit", cached_count: "2",
-    after_listing: "42", after_delisting: "42", base_run: "91"});
+    after_listing: "42", after_delisting: "42", oldest: row.timestamp, base_run: "91"});
 });
 
 test("an empty cached query checks for new matches without starting over", async () => {

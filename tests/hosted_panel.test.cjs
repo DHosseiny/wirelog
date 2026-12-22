@@ -66,6 +66,23 @@ test("dispatches the Coinbase market filter and reads its separate chart from th
   }
 });
 
+test("hosted lookups validate and forward independent Coin Listing cursors", async () => {
+  const requests = [];
+  const app = panel((url, options) => {
+    if (url.endsWith("signals.yml/dispatches")) {
+      requests.push(JSON.parse(JSON.parse(options.body).inputs.request));
+      return json({workflow_run_id: 123});
+    }
+    if (url.endsWith("actions/runs/123")) return json({status: "completed", conclusion: "success"});
+    return json({rows: []});
+  });
+  await app.initialize();
+  await assert.rejects(app.request("/api/signals?before_coin_listing=0"), /history cursor/);
+  await assert.rejects(app.request("/api/signals?after_coin_listing=1.5"), /history cursor/);
+  await app.request("/api/signals?count=3&before_listing=42&before_coin_listing=12380&after_coin_listing=12393");
+  assert.deepEqual(requests, [{count: 3, before_listing: 42, before_coin_listing: 12380, after_coin_listing: 12393}]);
+});
+
 test("hosted ticker positions are validated and sent with each lookup", async () => {
   const limits = [];
   const app = panel((url, options) => {
