@@ -98,6 +98,16 @@ function candle(time, price, high = price, low = price) {
     volume: "10.5", complete: true};
 }
 
+test("published minute bars alone are distinguished from mixed charts", async () => {
+  for (const [extra, expected] of [[{}, true], [{b: {s: [0], c: [3]}}, false], [{tr: {t: [1], p: [3]}}, false]]) {
+    const doc = {mk: {q: 1, d: {s: [0], c: [3]}, ...extra}, stats: {p0: 2}};
+    const {api, controller} = renderer(() => Response.json(doc));
+    let result;
+    await api.preload([row], controller.signal, (_, data) => { result = data; });
+    assert.equal(result.minuteOnly, expected);
+  }
+});
+
 test("local Coinbase charts use measured trade times and hide candle-only peak times", async () => {
   const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
   const anchor = Date.parse(coinbase.timestamp);

@@ -74,7 +74,7 @@ def chart_index(*listings, day="2026-11-13"):
 
 
 def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None, coin_listing=None):
-    calls = SimpleNamespace(chart_index=0, upbit_catalog=0, chart_catalog=0,
+    calls = SimpleNamespace(chart_index=0, upbit_catalog=0, chart_catalog=0, charts={},
                             cursors=[], delisting_cursors=[], coin_cursors=[], listing_searches=[])
     if index is None:
         index = chart_index("upbit-spot-listing-one")
@@ -84,6 +84,9 @@ def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None,
         coin_listing = {None: page('<div class="tme_no_messages_found">No posts found</div>')}
 
     def get(self, url, params=None):
+        if url.startswith("https://static.cryptolisting.ws/charts/"):
+            slug = url.rsplit("/", 1)[1].removesuffix(".json")
+            return SimpleNamespace(json=lambda: calls.charts.get(slug, {"mk": {"tr": {"t": [1]}}}))
         if url == "https://newlistings.pro/upbit-websocket-listings":
             calls.upbit_catalog += 1
             return SimpleNamespace(content=b"")
@@ -477,6 +480,46 @@ def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch):
 def viewer_chart(row, **extra):
     anchor = datetime.fromisoformat(row.get("start_at") or row["detected_at"] or row["timestamp"])
     return {"tk": row["ticker"], "us": round(anchor.timestamp() * 1_000_000), "mk": {"q": 0.001}, **extra}
+
+
+def test_minute_only_charts_skip_coins_and_refill_posts_on_generation_and_cache_hit(tmp_path, monkeypatch):
+    mock_feeds(monkeypatch, {None: page(
+        message(8, "$MIN listed on Coinbase spot"),
+        message(7, "$OLD, $TEN listed on Coinbase spot"),
+        message(6, "$SEC listed on Coinbase spot"),
+        message(5, "$TRADE listed on Coinbase spot"),
+    )})
+    generated = []
+
+    def generate(self, rows):
+        for row in rows:
+            ticker = row["ticker"]
+            generated.append(ticker)
+            if ticker == "MIN":
+                yield viewer_chart(row, min_entry_ms=60000)
+                continue
+            market = {"d": {"s": [-60, 60]}, "tr": {"t": []}}
+            market.update({"OLD": {}, "TEN": {"b": {"s": [0]}}, "SEC": {"a": {"s": [0]}},
+                           "TRADE": {"tr": {"t": [1]}}}[ticker])
+            yield viewer_chart(row, mk=market)
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    for _ in range(2):
+        rows = signals.collect_signals(3, "Coinbase", "Listing", chart_dir=tmp_path)["rows"]
+        assert [(r["ticker"], r["ticker_position"]) for r in rows] == [("TEN", 2), ("SEC", 1), ("TRADE", 1)]
+    assert generated == ["MIN", "OLD", "TEN", "SEC", "TRADE"]
+
+
+@pytest.mark.parametrize("include_missing", [True, False])
+def test_minute_only_published_chart_does_not_count_toward_limit(monkeypatch, include_missing):
+    calls = mock_feeds(monkeypatch, {None: page(message(3, "$MIN listed on Binance spot"),
+                                               message(2, "$FINE listed on Binance spot"))},
+                       chart_index("binance-spot-listing-min", "binance-spot-listing-fine"))
+    minute = {"d": {"s": [-60, 60]}}
+    calls.charts["binance-spot-listing-min-2026-11-13"] = {"mk": minute}
+    calls.charts["binance-spot-listing-fine-2026-11-13"] = {"mk": {**minute, "c": {"s": [0]}}}
+    rows = signals.collect_signals(1, "Binance", "Listing", include_missing_charts=include_missing)["rows"]
+    assert [r["ticker"] for r in rows] == ["FINE"]
 
 
 def test_upbit_before_first_published_chart_generates_and_serves_both_coins_by_default(tmp_path, monkeypatch):

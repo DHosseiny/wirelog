@@ -60,12 +60,24 @@ def _pending(chart):
     return chart.get("encours") or chart.get("incomplete")
 
 
+def minute_only(chart):
+    # Generated charts record the finest usable resolution across the signal
+    # start. Published and older charts may only have the encoded price series.
+    if chart.get("min_entry_ms") == 60_000:
+        return True
+    market = chart.get("mk") or {}
+    if not market.get("d"):
+        return False
+    return not any((market.get(tier) or {}).get(column)
+                   for tier, column in (("tr", "t"), ("a", "s"), ("b", "s"), ("c", "s")))
+
+
 def _completed(path, row):
     try:
         chart = json.loads(path.read_bytes())
     except (FileNotFoundError, ValueError):
-        return False
-    return _valid_chart(chart, row) and not _pending(chart)
+        return None
+    return chart if _valid_chart(chart, row) and not _pending(chart) else None
 
 
 _write_lock = Lock()
@@ -151,11 +163,14 @@ class SignalCharts:
         try:
             pending = []
             for row in rows:
+                row.pop("chart_key", None)
+                row.pop("chart_pending", None)
                 key = _chart_key(row)
-                if _completed(self.directory / f"{key}.json", row):
-                    row["chart_key"] = key
-                else:
+                chart = _completed(self.directory / f"{key}.json", row)
+                if chart is None:
                     pending.append(row)
+                elif not minute_only(chart):
+                    row["chart_key"] = key
             if not pending:
                 return
             for row, chart in zip(pending, self._generate(pending), strict=True):
@@ -165,6 +180,8 @@ class SignalCharts:
                     raise SignalFeedError("Candle Viewer returned an invalid chart.")
                 key = _chart_key(row)
                 _save(self.directory / f"{key}.json", chart, row)
+                if minute_only(chart):
+                    continue
                 row["chart_key"] = key
                 if _pending(chart):
                     row["chart_pending"] = True

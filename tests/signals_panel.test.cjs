@@ -131,6 +131,21 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
 }
 
+test("a minute-only chart discovered during loading leaves the table and calculations", async () => {
+  const mount = async (_, signalRow, signal, expanded, report) => {
+    await flush();
+    if (!signal.aborted) report({minuteOnly: signalRow === roadmap, peakTimes: {"10s": 500}});
+  };
+  const panel = await openPanel(true, new Map(), async () => ({rows: [row, roadmap]}), mount);
+  panel.document.getElementById("signal-count").value = "2";
+  await panel.submit();
+  await flush();
+  await flush();
+  assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), [row.ticker]);
+  assert.doesNotMatch(panel.document.getElementById("signals-results").innerHTML, /CARDS/);
+  assert.match(panel.document.getElementById("signal-peak-count").textContent, /1/);
+});
+
 test("opening Signals restores compatible hosted results without dispatching a lookup", async () => {
   const delisting = {...row, action: "Delisting"};
   const {schema} = await openPanel(false, new Map());
@@ -378,7 +393,7 @@ for (const hosted of [false, true]) {
 
 test("the former two-coin archive supplies a preview of position two only", async () => {
   const {schema} = await openPanel(false, new Map());
-  const previous = JSON.parse(schema).slice(0, -4);
+  const previous = JSON.parse(schema).slice(0, -5);
   previous[previous.length - 1] = "2";
   const saved = {runId: "11", query: {schema: JSON.stringify(previous), count: 300}, rows: bithumbCoins};
   const check = deferred();
@@ -395,12 +410,12 @@ test("the former two-coin archive supplies a preview of position two only", asyn
   assert.equal(field("signals-results").innerHTML, "");
 });
 
-for (const [feature, offset] of [["generated charts for all exchanges", -4], ["Coin Listing", -3],
-  ["feed detection", -2], ["Coin Listing announcement times", -1]]) {
+for (const [feature, offset] of [["generated charts for all exchanges", -5], ["Coin Listing", -4],
+  ["feed detection", -3], ["Coin Listing announcement times", -2], ["subminute filtering", -1]]) {
   test(`a hosted lookup predating ${feature} supplies a preview without its cursors`, async () => {
     const {schema} = await openPanel(false, new Map());
     const previous = JSON.stringify(JSON.parse(schema).slice(0, offset));
-    const saved = {runId: "20", query: {schema: previous, action: "Listing", count: 300}, rows: [row]};
+    const saved = {runId: "20", query: {schema: previous, action: "Listing", count: 300}, rows: [row, roadmap]};
     let path;
     const panel = await openPanel(true, new Map(), async url => {
       path = url;

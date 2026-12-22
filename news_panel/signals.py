@@ -18,7 +18,7 @@ from .announcement_time import reuse_announcement_times
 from .coin_listing import coin_listing_headline
 from .listing_currency import listing_currency
 from .newlistings_detection import fill_newlistings_detection_times, load_newlistings_times
-from .signal_charts import SignalCharts, SignalFeedError, coin_listing_start
+from .signal_charts import SignalCharts, SignalFeedError, coin_listing_start, minute_only
 from .signal_detection import CHART_EVENTS, fill_chart_detection_times, load_chart_times
 from .sources.base import HTTP
 
@@ -91,6 +91,17 @@ def _chart_slug(row, day=None):
         ticker = "u-" + ticker.encode("utf-8").hex()
     day = day or row.get("chart_day") or row["timestamp"][:10]
     return f"{event}-{ticker}-{day}"
+
+
+def _published_minute_only(slug):
+    # peaks.json identifies available charts but omits their candle intervals.
+    try:
+        with HTTP() as http:
+            chart = http.get(f"https://static.cryptolisting.ws/charts/{slug}.json").json()
+    except (requests.RequestException, ValueError):
+        # A transient download failure alone does not establish a minute-only chart.
+        return False
+    return isinstance(chart, dict) and minute_only(chart)
 
 
 def _ticker_positions(count, ticker_limit):
@@ -472,6 +483,7 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         # Resolve chart anchors before generation, fetching each catalog at most once per lookup.
         newlistings_times = cache(load_newlistings_times)
         chart_times = cache(load_chart_times)
+        published_minute_only = cache(_published_minute_only)
 
         def has_published_chart(row):
             return _chart_slug(row) in charts.get(row["action"], ())
@@ -495,10 +507,13 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                             row["chart_day"] = day
                 fill_newlistings_detection_times(rows, newlistings_times)
                 fill_chart_detection_times(rows, chart_times)
+                published = {_chart_slug(row) for row in chain.from_iterable(batch) if has_published_chart(row)}
+                usable_slugs = {slug for slug, skip in zip(published, pool.map(published_minute_only, published))
+                                if not skip}
                 if include_missing_charts:
                     viewer.attach([row for row in rows if not has_published_chart(row)])
                 for coins in batch:
-                    usable = [row for row in coins if "chart_key" in row or has_published_chart(row)]
+                    usable = [row for row in coins if "chart_key" in row or _chart_slug(row) in usable_slugs]
                     if usable:
                         posts.append(usable)
 

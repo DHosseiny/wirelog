@@ -222,13 +222,15 @@ const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker",
 // Older lookups can preview individual rows, but their cursors skip newer sources or chart types.
 const signalSchema = [signalHeaders, metricHeaders, signalFields, "chart_key"];
 const previousSignalSchema = [...signalSchema, defaultTickerLimit, "include_missing_charts", "coin_listing"];
-const signalCacheVersion = JSON.stringify([...previousSignalSchema, "feed_detection", "coin_listing_start"]);
+const startTimeSchema = [...previousSignalSchema, "feed_detection", "coin_listing_start"];
+const signalCacheVersion = JSON.stringify([...startTimeSchema, "subminute"]);
 const previewSignalVersions = new Set([
   JSON.stringify([...signalSchema, "2"]),
   JSON.stringify([...signalSchema, defaultTickerLimit]),
   JSON.stringify([...signalSchema, defaultTickerLimit, "include_missing_charts"]),
   JSON.stringify(previousSignalSchema),
   JSON.stringify([...previousSignalSchema, "feed_detection"]),
+  JSON.stringify(startTimeSchema),
 ]);
 const signalFeeds = ["listing", "delisting", "coin_listing"];
 const signalLookups = new Map();
@@ -320,7 +322,10 @@ function savedLookup(key, preview = false) {
     const stored = JSON.parse(localStorage.getItem(key));
     if (stored && (!entry || stored.savedAt >= entry.savedAt)) entry = stored;
   } catch { /* Storage is optional. */ }
-  if (previewSignalVersions.has(entry?.version)) return preview && validSignalRows(entry.rows) ? entry : null;
+  if (previewSignalVersions.has(entry?.version)) {
+    // Older lookups never verified the resolution of generated charts.
+    return preview && validSignalRows(entry.rows) ? {...entry, rows: entry.rows.filter(row => !row.chart_key)} : null;
+  }
   if (entry?.version === signalCacheVersion && validSignalRows(entry.rows)) return entry;
   if (preview) return null;
   signalLookups.delete(key);
@@ -827,6 +832,7 @@ function syncSignalTickerLimit(rows) {
 
 function matchingSignalRows(rows) {
   return rows.filter(row => matchesSignalExchange(row.exchange, signals.exchange) &&
+    !signalCharts.measurementsById.get(signalMeasurementKey(row))?.minuteOnly &&
     (signals.includeMissingCharts || !row.chart_key) &&
     (!signals.market || row.market === signals.market) &&
     (!signals.action || row.action === signals.action) && matchesTickerCount(row, signals.tickerCount) &&
@@ -962,6 +968,12 @@ function recordSignalMeasurement(index, measurement) {
   const key = signalMeasurementKey(signals.visibleRows[index]);
   if (signalCharts.measurementsById.get(key) === measurement) return;
   signalCharts.measurementsById.set(key, measurement);
+  // An older preview or a published chart unavailable during collection
+  // can first reveal its resolution when the browser fetches it.
+  if (measurement?.minuteOnly) {
+    updateSignalResults();
+    return;
+  }
   updateSignalMetrics(byId(`signal-chart-${index}`), measurement?.metrics);
   updateSignalSummaries();
 }
@@ -1076,7 +1088,7 @@ async function signalsPage(version) {
       const saved = await hosted.latestSignals(signals.result?.runId);
       if (version !== state.version) return;
       if (previewSignalVersions.has(saved?.query?.schema) && validSignalRows(saved.rows)) {
-        previousSignalRows = saved.rows;
+        previousSignalRows = saved.rows.filter(row => !row.chart_key);
       }
       if (saved && saved.query?.schema === signalCacheVersion && validSignalRows(saved.rows)) {
         const {runId, query} = saved;

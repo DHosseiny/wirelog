@@ -461,6 +461,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
   }
 
   function prepareChart(doc, startUs, anchor) {
+    const minuteOnly = doc.min_entry_ms === 60000 || Boolean(doc.mk?.d && !doc.mk.tr?.t?.length &&
+      !barSteps.some(([tier, step]) => step < 60 && doc.mk[tier]?.s?.length));
     const moved = startUs != null ? alignStart(doc, startUs, anchor) : null;
     const {firstUpdateMs = Infinity, ...prices} = chartProfitLookup(doc, moved);
     // The panel and the embedded chart both read these stats, which can repeat the detection price.
@@ -474,7 +476,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     }
     return {
       json: JSON.stringify(doc).replaceAll("<", "\\u003c"),
-      measurement: {...chartMeasurement(doc), ...prices, short: Boolean(doc.short)},
+      measurement: {...chartMeasurement(doc), ...prices, short: Boolean(doc.short), minuteOnly},
     };
   }
 

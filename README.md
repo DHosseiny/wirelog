@@ -30,6 +30,8 @@ Wirelog also recognizes Bithumb spot listings, Binance spot, futures and Alpha 2
 
 Generated charts require price history on both sides of the signal start. Wirelog looks for trades first, then 1-second, 10-second and 1-minute candles. At equal resolution it prefers LBank, then CryptoListing.ws, then Binance, with futures preferred over spot on the same exchange. Each chart shows its source and pair and uses that market for both price and volume. When the start time is unavailable, the generated chart marks the Telegram post time. Candle highs and lows have no exact peak time and do not contribute to peak-time medians. A delay shorter than the available resolution cannot supply an entry price.
 
+Listing Signals skips tickers with only 1-minute candles and checks older posts to fill the requested count. Charts with trades or shorter candles remain eligible even when they also contain 1-minute candles. This applies to published and generated charts, including saved charts.
+
 Wirelog saves generated charts under `signal-charts/` in its local data folder or on the hosted archive branch. Completed charts are reused across queries.
 
 For **Coin Listing**, **Signal start** shows the earlier of the linked announcement’s original publication time and the Telegram post time. The source appears below the time. Wirelog reuses a saved publication time for the same announcement URL when a lookup fails. If it cannot verify a publication time, it uses Telegram. The local app keeps verified times in `signal-charts/announcement-times.sqlite3`.
