@@ -12,12 +12,13 @@ import requests
 from bs4 import BeautifulSoup
 
 from .announcement_currency import (
-    DETAIL_HOST, announcement_details, announcement_urls, listing_details, resolve_announcement_url, revised_trade_times,
+    DETAIL_HOST, announcement_details, announcement_urls, listing_details, resolve_announcement, revised_trade_times,
 )
+from .announcement_time import reuse_announcement_times
 from .coin_listing import coin_listing_headline
 from .listing_currency import listing_currency
 from .newlistings_detection import fill_newlistings_detection_times, load_newlistings_times
-from .signal_charts import SignalCharts, SignalFeedError
+from .signal_charts import SignalCharts, SignalFeedError, coin_listing_start
 from .signal_detection import CHART_EVENTS, fill_chart_detection_times, load_chart_times
 from .sources.base import HTTP
 
@@ -81,15 +82,24 @@ def _published_charts(http, exchange, action):
     return charts
 
 
-def _chart_slug(row):
+def _chart_slug(row, day=None):
     event = CHART_EVENTS.get((row["exchange"], row["market"], row["action"]))
     if not event:
         return None
     ticker = row["ticker"].lower()
     if not ticker.isascii():
         ticker = "u-" + ticker.encode("utf-8").hex()
-    # _page normalizes the publication timestamp to UTC.
-    return f"{event}-{ticker}-{row['timestamp'][:10]}"
+    day = day or row.get("chart_day") or row["timestamp"][:10]
+    return f"{event}-{ticker}-{day}"
+
+
+def _ticker_positions(count, ticker_limit):
+    # Positions refer to the distinct headline tickers, before chart filtering.
+    if count == 1 or ticker_limit == "all":
+        return range(1, count + 1)
+    if ticker_limit == "first_two":
+        return (1, 2)
+    return (ticker_limit,) if ticker_limit <= count else ()
 
 
 def parse_signal(text, ticker_limit=DEFAULT_TICKER_LIMIT):
@@ -115,14 +125,8 @@ def parse_signal(text, ticker_limit=DEFAULT_TICKER_LIMIT):
     quotes = None
     if upbit and upbit["quotes"]:
         quotes = ", ".join(dict.fromkeys(code.strip() for code in upbit["quotes"].split(",")))
-    # Select positions in the original distinct headline before testing chart availability.
-    if len(tickers) == 1 or ticker_limit == "all":
-        positions = range(1, len(tickers) + 1)
-    elif ticker_limit == "first_two":
-        positions = (1, 2)
-    elif ticker_limit <= len(tickers):
-        positions = (ticker_limit,)
-    else:
+    positions = _ticker_positions(len(tickers), ticker_limit)
+    if not positions:
         return None
     coins = []
     for position in positions:
@@ -176,12 +180,13 @@ def _page(content, exchange=None, action="Listing", ticker_limit=DEFAULT_TICKER_
         if fields is None or (action and fields["action"] != action) or not _matches_exchange(fields["exchange"], exchange):
             continue
         utc = published.isoformat().replace("+00:00", "Z")
-        links = (anchor["href"] for anchor in body.select("a[href]"))
+        links = (anchor["href"].replace("&amp;", "&") for anchor in body.select("a[href]"))
         urls = announcement_urls(links, fields["exchange"])
         listing = next((url for url in urls if urlsplit(url).hostname == DETAIL_HOST), None)
         row = {"id": int(identity[1]), "channel": channel, "text": text, "timestamp": utc,
                "announcement_url": urls[0] if urls else None,
-               "newlistings_url": listing, "_announcement_urls": [url for url in urls if url != listing], **fields}
+               "newlistings_url": listing,
+               "_announcement_urls": [url for url in urls if urlsplit(url).hostname != DETAIL_HOST], **fields}
         rows.append(row)
     more = history.select_one(".tme_messages_more:not([data-after])")
     if more is None:
@@ -192,29 +197,47 @@ def _page(content, exchange=None, action="Listing", ticker_limit=DEFAULT_TICKER_
     return rows, int(cursor), oldest
 
 
-def _fill_listing_details(row):
+def _linked_listing(row):
+    return listing_details(row["newlistings_url"], row["ticker"], row["exchange"], row["market"], row["timestamp"])
+
+
+def _fill_listing_details(row, pages):
     urls = row.pop("_announcement_urls").copy()
-    if row["action"] == "Delisting":
-        # Trading start times apply only to listing announcements.
-        row.update(detected_at=None, trade_times=None)
-        return row
     ticker, exchange = row["ticker"], row["exchange"]
     market, published = row["market"], row["timestamp"]
-    listing_url = row["newlistings_url"]
-    listing = listing_details(listing_url, ticker, exchange, market, published) if listing_url else None
+    coin_listing = row["channel"] == COIN_LISTING
+    delisting = row["action"] == "Delisting"
+    if coin_listing:
+        # Telegram remains the sorting/cursor timestamp. A later notice, edit,
+        # schedule or independent feed detection must never delay entry.
+        row.setdefault("announcement_at", None)
+    if delisting and not coin_listing:
+        row.update(detected_at=None, trade_times=None)
+        return row
+    listing = _linked_listing(row) if row["newlistings_url"] and not delisting else None
     if listing and listing.notice_url and listing.notice_url not in urls:
         urls.append(listing.notice_url)
     row["detected_at"] = listing.detected_at if listing else None
     times = None
     for index, source in enumerate(urls):
-        url = resolve_announcement_url(source, ticker, exchange, market, published)
+        # A catalog URL can resolve differently for each ticker in the post.
+        key = (source, ticker if "/support/announcement/list/" in source else None)
+        if key not in pages:
+            pages[key] = resolve_announcement(source, ticker, exchange, market, None if delisting else published)
+        page = pages[key]
+        url = page.url
         if index == 0:
             row["announcement_url"] = url
-        currency, schedule = announcement_details(url, ticker, exchange, market, published,
-                                                  need_currency=not row["currency"])
-        row["currency"] = row["currency"] or currency
-        times = times or schedule
-        if times is not None and row["currency"]:
+        if not delisting:
+            currency, schedule = announcement_details(url, ticker, exchange, market, published,
+                                                      need_currency=not row["currency"], page=page)
+            row["currency"] = row["currency"] or currency
+            times = times or schedule
+        if coin_listing and not row["announcement_at"] and page.published_at:
+            row["announcement_at"] = page.published_at
+            row["announcement_url"] = url
+        complete = delisting or (times is not None and row["currency"])
+        if complete and (not coin_listing or row["announcement_at"]):
             break
     if listing:
         row["currency"] = row["currency"] or listing.currency
@@ -225,12 +248,69 @@ def _fill_listing_details(row):
     return row
 
 
-def _feed_signals(http, channel, exchange, action, required_charts, resume_after, ticker_limit, before=None, after=None,
-                  market=None, ticker_count=None):
+def _fill_post(coins):
+    # All tickers in a post share a copy of the publisher's response, but can
+    # have different markets and trading schedules.
+    pages = {}
+    return [_fill_listing_details(row, pages) for row in coins if "_announcement_urls" in row]
+
+
+def _enrich_posts(batch, listing_links, detections, pool):
+    pending = []
+    linked = []
+    for row in chain.from_iterable(batch):
+        fresh = "_announcement_urls" in row
+        url = listing_links.get(_event_key(row))
+        if url and (fresh or url != row["newlistings_url"]):
+            linked.append((row, url, fresh))
+
+    # Currency and trading schedules belong to the winning post. Detection is
+    # shared by all tickers on a feed page, including those won by another post.
+    for row in chain.from_iterable(pool.map(_fill_post, batch)):
+        pending.append(row)
+        url = row["newlistings_url"]
+        if url and row["action"] == "Listing":
+            # Each ticker has its own schedule lookup. A failed one must not
+            # erase a detection already read from the same announcement.
+            if url not in detections or not detections[url]:
+                detections[url] = row["detected_at"]
+
+    missing = {}
+    for row, url, _ in linked:
+        row["newlistings_url"] = url
+        if url not in detections:
+            missing[url] = row
+    for url, details in zip(missing, pool.map(_linked_listing, missing.values()), strict=True):
+        detections[url] = details.detected_at
+    for row, url, fresh in linked:
+        if detections[url]:
+            row["detected_at"] = detections[url]
+            if not fresh:
+                row.pop("detected_source", None)
+                if row["channel"] == COIN_LISTING:
+                    # The detected time is context only for this channel.
+                    continue
+                # Older pages can reveal a link after a fallback chart was generated.
+                row.pop("chart_key", None)
+                row.pop("chart_pending", None)
+                pending.append(row)
+    return pending
+
+
+def _feed_signals(http, channel, exchange, action, required_charts, resume_after, ticker_limit, listing_links,
+                  before=None, after=None, market=None, ticker_count=None):
     url = f"https://t.me/s/{channel}"
     source = COIN_LISTING if channel == COIN_LISTING else action.lower()
     # Candle Viewer can cover announcements older than the published index.
     first_chart_day = min(slug[-10:] for slug in required_charts) if required_charts else None
+    # An announcement and its Telegram copy can straddle UTC midnight. Until
+    # the notice is read, allow exact event/ticker candidates from other days.
+    possible_charts = {slug[:-11] for slug in required_charts} if required_charts and channel == COIN_LISTING else set()
+
+    def candidate(coin):
+        slug = _chart_slug(coin)
+        return slug in required_charts or (slug and coin["_announcement_urls"] and slug[:-11] in possible_charts)
+
     seen = set()
     while True:
         params = {"before": before} if before else {}
@@ -246,7 +326,7 @@ def _feed_signals(http, channel, exchange, action, required_charts, resume_after
             if exc.response is not None and exc.response.status_code == 429:
                 raise SignalFeedError("Telegram is rate limiting requests. Try again later.") from exc
             raise SignalFeedError("Could not retrieve the Telegram channel. Try again.") from exc
-        batch, older, oldest = _page(response.content, exchange, action, ticker_limit, channel)
+        batch, older, oldest = _page(response.content, exchange, action, "all", channel)
         if not before and older:
             resume_after.setdefault(source, older)
         if older is not None and before is not None and older >= before:
@@ -261,12 +341,18 @@ def _feed_signals(http, channel, exchange, action, required_charts, resume_after
                 return
             if market and row["market"] != market:
                 continue
-            if ticker_count and (row["ticker_count"] == 1) != (ticker_count == "single"):
-                continue
             others = row.pop("_other_coins")
             coins = [row, *({**row, **coin} for coin in others)]
+            # A different post can win the event or name this ticker at a different
+            # position. Retain the feed's link independently of display filters.
+            if channel == FEEDS["Listing"] and row["newlistings_url"]:
+                for coin in coins:
+                    listing_links[_event_key(coin)] = coin["newlistings_url"]
+            if ticker_count and (row["ticker_count"] == 1) != (ticker_count == "single"):
+                continue
+            coins = [coins[i - 1] for i in _ticker_positions(len(coins), ticker_limit)]
             if required_charts is not None:
-                coins = [coin for coin in coins if _chart_slug(coin) in required_charts]
+                coins = [coin for coin in coins if candidate(coin)]
             if coins:
                 # Even a losing copy has been checked. Its channel must not
                 # reintroduce it as a new signal on the next refresh.
@@ -353,6 +439,7 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
     with HTTP() as http, SignalCharts(chart_dir) as viewer, ThreadPoolExecutor(max_workers=4) as pool:
         charts = {} if exchange == "Coinbase" else _published_charts(http, exchange, action)
         recent, history = [], []
+        listing_links, detections = {}, {}
         resume_after = {name: cursor for name, cursor in (
             ("listing", after_listing), ("delisting", after_delisting), (COIN_LISTING, after_coin_listing)
         ) if cursor}
@@ -364,7 +451,7 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
             feeds[COIN_LISTING] = action
         for channel, kind in feeds.items():
             matches = None if include_missing_charts else (charts[kind] if kind else set().union(*charts.values()))
-            args = http, channel, exchange, kind, matches, resume_after, ticker_limit
+            args = http, channel, exchange, kind, matches, resume_after, ticker_limit, listing_links
             if after[channel]:
                 fresh = _feed_signals(*args, after=after[channel], market=market, ticker_count=ticker_count)
                 recent.extend(fresh)
@@ -396,8 +483,16 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                 batch = list(islice(candidates, size))
                 if not batch:
                     break
-                pending = (row for row in chain.from_iterable(batch) if "_announcement_urls" in row)
-                rows = list(pool.map(_fill_listing_details, pending))
+                rows = _enrich_posts(batch, listing_links, detections, pool)
+                reuse_announcement_times(rows, viewer.directory if chart_dir else None)
+                for row in rows:
+                    if row["channel"] != COIN_LISTING:
+                        continue
+                    row["start_at"] = coin_listing_start(row)
+                    if row["start_at"][:10] != row["timestamp"][:10]:
+                        day = row["start_at"][:10]
+                        if _chart_slug(row, day) in charts.get(row["action"], ()):
+                            row["chart_day"] = day
                 fill_newlistings_detection_times(rows, newlistings_times)
                 fill_chart_detection_times(rows, chart_times)
                 if include_missing_charts:
@@ -407,12 +502,15 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                     if usable:
                         posts.append(usable)
 
-        append_matches(_earliest_posts(recent))
+        fresh = list(_earliest_posts(recent))
         target = count - cached_count
+        if len(fresh) >= target:
+            append_matches(iter(fresh))
         if len(posts) < target:
             # One channel's fresh reports can overlap another's older pages.
-            # Reuse the enriched rows and resolve those events together.
-            history.append([(datetime.fromisoformat(coins[0]["timestamp"]), coins) for coins in posts])
+            # When the gap already requires older pages, resolve those events together
+            # before fetching their details or generating any charts.
+            history.append([(datetime.fromisoformat(coins[0]["timestamp"]), coins) for coins in fresh])
             posts.clear()
             append_matches(_history_posts(history), target)
     rows = list(chain.from_iterable(posts))

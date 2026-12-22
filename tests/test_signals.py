@@ -156,7 +156,8 @@ def test_schedules_loaded_for_requested_signals_even_with_known_currency(monkeyp
         return ListingDetails("2026-11-13T04:46:41.123Z", "BTC, USDT")
 
     schedule = {"current": ["2026-11-13T08:00:00Z"], "previous": ["2026-11-13T07:00:00Z"]}
-    def lookup(url, ticker, exchange, market, published, *, need_currency):
+    def lookup(url, ticker, exchange, market, published, *, need_currency, page):
+        assert page.url == url
         lookups.append((url, ticker, exchange, need_currency))
         return None, schedule
 
@@ -474,7 +475,7 @@ def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch):
 
 
 def viewer_chart(row, **extra):
-    anchor = datetime.fromisoformat(row["detected_at"] or row["timestamp"])
+    anchor = datetime.fromisoformat(row.get("start_at") or row["detected_at"] or row["timestamp"])
     return {"tk": row["ticker"], "us": round(anchor.timestamp() * 1_000_000), "mk": {"q": 0.001}, **extra}
 
 

@@ -221,11 +221,14 @@ const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker",
   "currency", "announcement_url", "newlistings_url", "detected_at", "trade_times"];
 // Older lookups can preview individual rows, but their cursors skip newer sources or chart types.
 const signalSchema = [signalHeaders, metricHeaders, signalFields, "chart_key"];
-const signalCacheVersion = JSON.stringify([...signalSchema, defaultTickerLimit, "include_missing_charts", "coin_listing"]);
+const previousSignalSchema = [...signalSchema, defaultTickerLimit, "include_missing_charts", "coin_listing"];
+const signalCacheVersion = JSON.stringify([...previousSignalSchema, "feed_detection", "coin_listing_start"]);
 const previewSignalVersions = new Set([
   JSON.stringify([...signalSchema, "2"]),
   JSON.stringify([...signalSchema, defaultTickerLimit]),
   JSON.stringify([...signalSchema, defaultTickerLimit, "include_missing_charts"]),
+  JSON.stringify(previousSignalSchema),
+  JSON.stringify([...previousSignalSchema, "feed_detection"]),
 ]);
 const signalFeeds = ["listing", "delisting", "coin_listing"];
 const signalLookups = new Map();
@@ -261,16 +264,49 @@ function firstSignalPosts(rows, count) {
   return end < 0 ? rows : rows.slice(0, end);
 }
 
+function reuseAnnouncementTimes(rows, saved) {
+  const notices = new Map();
+  for (const row of saved) {
+    if (row.channel === "coin_listing" && row.announcement_url && Number.isFinite(signalTimestampMicros(row.announcement_at))) {
+      notices.set(row.announcement_url, row.announcement_at);
+    }
+  }
+  if (!notices.size) return rows;
+  return rows.map(row => {
+    if (row.channel !== "coin_listing" || row.announcement_at || !notices.has(row.announcement_url)) return row;
+    const restored = {...row, announcement_at: notices.get(row.announcement_url), start_at: null};
+    restored.start_at = signalStart(restored);
+    return restored;
+  });
+}
+
 function mergeSignalRows(rows) {
   // Cached pages and fresh results may contain different reports of one event.
   // Server timestamps are UTC. On a tie prefer the dedicated Telegram feed.
   const events = new Map();
-  for (const row of rows) {
+  for (const row of reuseAnnouncementTimes(rows, rows)) {
     const key = JSON.stringify([row.exchange, row.ticker.toLowerCase().normalize(), row.action, row.market, row.timestamp.slice(0, 10)]);
     const current = events.get(key);
-    if (!current || (Date.parse(row.timestamp) - Date.parse(current.timestamp) ||
+    const earlier = !current || (Date.parse(row.timestamp) - Date.parse(current.timestamp) ||
         Number(row.channel === "coin_listing") - Number(current.channel === "coin_listing") ||
-        row.id - current.id) <= 0) events.set(key, row);
+        row.id - current.id) <= 0;
+    const winner = earlier ? row : current, other = earlier ? current : row;
+    // A feed link can arrive in a later refresh than the first Telegram report.
+    // Coin Listing charts follow their own announcement or Telegram clock.
+    if (winner.action === "Listing" && other?.detected_at && !other.detected_source &&
+        (!winner.detected_at || winner.detected_source || (!winner.newlistings_url && other.newlistings_url))) {
+      const merged = {...winner, detected_at: other.detected_at, newlistings_url: other.newlistings_url};
+      delete merged.detected_source;
+      if (winner.chart_key && winner.channel !== "coin_listing") {
+        delete merged.chart_key;
+        delete merged.chart_pending;
+        if (other.chart_key) merged.chart_key = other.chart_key;
+        if (other.chart_pending) merged.chart_pending = true;
+      }
+      events.set(key, merged);
+    } else {
+      events.set(key, winner);
+    }
   }
   return [...events.values()].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp) ||
     (a.action === b.action ? 0 : a.action === "Listing" ? -1 : 1) ||
@@ -363,7 +399,7 @@ function signalCoinKey(row) {
 }
 
 function signalMeasurementKey(row) {
-  return row.chart_key || signalCoinKey(row);
+  return (row.chart_key || signalCoinKey(row)) + "/" + signalStart(row);
 }
 
 function matchesTickerPosition(row, selection) {
@@ -623,7 +659,7 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
   const unit = signals.visibleRows.length > signalPostCount(signals.visibleRows) ? "coins" : "signals";
   summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} ${unit} with entry and exit data. ` +
     "Each second averages trades with an exit price.";
-  renderSignalProfitChart(plot, points, delayMs);
+  renderSignalProfitChart(plot, points, delayMs, signals.visibleRows);
   signalCharts.exits = {trades, trailing: {close: closeStops, shadows: {}}, delayMs, deadlineMs, duration, displayedCount: measurements.length};
   showTargetAndStopCharts();
 }
@@ -667,14 +703,16 @@ function updateSignalMetrics(detail, metrics, state = "unavailable", reset = fal
 }
 
 function signalRow(row, index) {
-  const at = postTimestamp(row.timestamp).slice(0, 19);
+  const start = signalStart(row);
+  const at = postTimestamp(start).slice(0, 19);
+  const coinListing = row.channel === "coin_listing";
   const params = new URLSearchParams({coin: row.ticker, at, interval: "1m"});
   const href = esc(`${hosted ? "#candles" : "./candles/"}?${params}`);
   const schedule = row.trade_times;
   const tradingTime = t => (schedule.qualifiers?.[t] === "on_or_after" ? "From " : "") + signalTime(t);
   const latest = schedule?.current?.map(tradingTime).join("\n") || (schedule ? "Time pending" : "—");
   const previous = schedule?.previous?.map(tradingTime).join("\n") || "—";
-  const cells = [row.text, signalTime(row.detected_at), at.replace("T", " "), row.exchange, row.ticker,
+  const cells = [row.text, signalTime(coinListing ? start : row.detected_at), signalTime(row.timestamp), row.exchange, row.ticker,
     latest, previous, row.action, row.market || "—", row.currency || "—"];
   const chartId = `signal-chart-${index}`;
   const metrics = metricHeaders.map(() =>
@@ -689,7 +727,12 @@ function signalRow(row, index) {
     const content = i === 0 ? `<div class="signal-summary">${toggle}<div>${signalMessage(row)}</div></div>`
       : `<span class="signal-copy" role="button" tabindex="0" title="Copy text">${esc(value)}</span>`;
     let source = "";
-    if (i === 1 && row.detected_source === "CryptoListing.ws" && value !== "—") {
+    if (i === 1 && coinListing) {
+      const label = signalAnchorKind(row) === "announcement" ? "Announcement" : "Telegram";
+      const hint = row.announcement_at ? `Announcement published ${signalTime(row.announcement_at)} ${displayZone}`
+        : "Announcement time unavailable";
+      source = `<small class="signal-detection-source" title="${esc(hint)}">${label}</small>`;
+    } else if (i === 1 && row.detected_source === "CryptoListing.ws" && value !== "—") {
       source = '<small class="signal-detection-source">CryptoListing.ws</small>';
     } else if (i === 1 && row.chart_key && !row.detected_at) {
       source = '<small class="signal-detection-source">Chart uses Telegram post time</small>';
@@ -700,6 +743,11 @@ function signalRow(row, index) {
 
 function signalTable(rows) {
   if (!rows.length) return "";
+  const headers = [...signalHeaders, ...metricHeaders];
+  if (rows.some(row => row.channel === "coin_listing")) {
+    headers[1] = "Signal start";
+    headers[signalHeaders.length] = "Price at start";
+  }
   function candleSource(chart, source) {
     return `<label for="signal-${chart}-source">Candle price
       <select id="signal-${chart}-source">
@@ -719,7 +767,7 @@ function signalTable(rows) {
       `Total best peak time (${header.replace("Peak ", "")})`, `Median elapsed time in the ${header} column for eligible signals`)).join("")}
     </div>
     <div class="table-wrap results-scroll panel signal-scroll" role="region" aria-label="Listing signals" tabindex="0">
-    <table class="signals-table"><thead><tr>${[...signalHeaders, ...metricHeaders].map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
+    <table class="signals-table"><thead><tr>${headers.map(h => `<th scope="col">${esc(h)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(signalRow).join("")}</tbody></table></div>
     <section class="panel signal-profit-chart" aria-labelledby="signal-trailing-heading">
     <div class="panel-head"><h2 id="signal-trailing-heading">Profit by trailing stop</h2>
@@ -1164,7 +1212,7 @@ async function loadSignals() {
     const lookup = path => hosted ? hosted.request(path, undefined, signalCacheVersion) : request(path);
     let next = await lookup(`/api/signals?${params}`);
     if (signals.pending !== pending) return;
-    let merged = rows.length && !refreshCharts ? mergeSignalRows([...rows, ...next.rows]) : next.rows;
+    let merged = rows.length && !refreshCharts ? mergeSignalRows([...rows, ...next.rows]) : reuseAnnouncementTimes(next.rows, rows);
     fresh = !cached || refreshCharts;
     // A duplicate spanning the cache boundary can consume the last requested
     // post. Refill from all feeds before declaring history exhausted.
@@ -1172,7 +1220,7 @@ async function loadSignals() {
         signalPostCount(merged) < cachedCount + signalPostCount(next.rows)) {
       next = await lookup(fullPath);
       if (signals.pending !== pending) return;
-      merged = next.rows;
+      merged = reuseAnnouncementTimes(next.rows, merged);
       fresh = true;
     }
     // A successful lookup that couldn't fill the request reached the end of history.

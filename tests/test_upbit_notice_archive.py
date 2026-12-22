@@ -54,6 +54,13 @@ def test_archived_upbit_notice_reads_only_the_requested_asset(monkeypatch, ticke
     assert notices.announcement_currency(NOTICE_URL, ticker, "Upbit") == expected
 
 
+def test_verified_archived_publication_is_reused_when_the_live_notice_is_unavailable(monkeypatch):
+    mock_unavailable_notice(monkeypatch)
+    page = notices.AnnouncementPage(NOTICE_URL, "Upbit")
+    notices.announcement_details(NOTICE_URL, "OUSD", "Upbit", "Spot", None, page=page)
+    assert page.published_at == ARCHIVE_ENTRY["publishedAt"]
+
+
 @pytest.mark.parametrize("changes", [
     {"telegram_id": "f44da668-4caa-45e2-ac09-1807191862b6"},
     {"archive_entry": {"publishedAt": "2026-12-05T04:22:54Z"}},

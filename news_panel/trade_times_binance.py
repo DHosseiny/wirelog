@@ -161,9 +161,11 @@ def binance_index_article(url, ticker, market, published_at, get_json):
                     and ("perpetual contract" in title.lower()) == (market == "Futures")
                     and re.search(r"\bwill launch\b" if market == "Futures" else r"\bwill list\b", title, re.I)
                     and re.fullmatch(r"[a-f0-9]{32}", code)):
-                hits.append(code)
+                hits.append(item)
         if hits:
-            return f"https://www.binance.com/en/support/announcement/detail/{hits[0]}" if len(hits) == 1 else None
+            if len(hits) != 1:
+                return None
+            return f"https://www.binance.com/en/support/announcement/detail/{hits[0]['code']}", hits[0]
         if last is None:
             total = category.get("total")
             if type(total) is not int or total < 1:

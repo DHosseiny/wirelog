@@ -19,10 +19,29 @@ class SignalFeedError(RuntimeError):
     """An upstream source could not supply the data needed for a signal lookup."""
 
 
+def coin_listing_start(row):
+    if row.get("channel") != "coin_listing":
+        return None
+    # Older saved rows can have only the original publication or Telegram time.
+    message = row["timestamp"]
+    announcement = row.get("start_at") or row.get("announcement_at")
+    if announcement:
+        try:
+            if datetime.fromisoformat(announcement) < datetime.fromisoformat(message):
+                return announcement
+        except (ValueError, TypeError):
+            pass
+    return message
+
+
 def _chart_key(row):
     # Separate posts can name the same ticker on the same day. A corrected
     # detection time or headline must not reuse a chart with the old anchor.
-    fields = [row["ticker"], row["market"], row["detected_at"], row["timestamp"]]
+    start = coin_listing_start(row)
+    fields = [row["ticker"], row["market"], start or row.get("detected_at"), row["timestamp"]]
+    if start:
+        # A simultaneous detection and announcement still need distinct chart labels.
+        fields.append("coin_listing")
     # Keep existing Coinbase cache keys valid.
     if row["exchange"] != "Coinbase":
         fields.append(row["exchange"])
@@ -31,7 +50,7 @@ def _chart_key(row):
 
 
 def _valid_chart(chart, row):
-    anchor = datetime.fromisoformat(row["detected_at"] or row["timestamp"])
+    anchor = datetime.fromisoformat(coin_listing_start(row) or row.get("detected_at") or row["timestamp"])
     micros = (anchor - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
     return (isinstance(chart, dict) and chart.get("tk") == row["ticker"] and chart.get("us") == micros
             and isinstance(chart.get("mk"), dict) and bool(chart["mk"]))
@@ -106,7 +125,9 @@ class SignalCharts:
             )
         process = self.process
         for row in rows:
-            query = {key: row[key] for key in ("ticker", "timestamp", "detected_at", "exchange", "action", "market")}
+            query = {key: row.get(key) for key in ("ticker", "timestamp", "detected_at", "exchange", "action", "market")}
+            if start := coin_listing_start(row):
+                query["start_at"] = start
             process.stdin.write(json.dumps(query, ensure_ascii=False) + "\n")
         process.stdin.flush()
         for _ in rows:

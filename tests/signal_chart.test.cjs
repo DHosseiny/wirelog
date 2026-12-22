@@ -4,11 +4,24 @@ const {readFileSync} = require("node:fs");
 const {join} = require("node:path");
 const vm = require("node:vm");
 
-const script = readFileSync(join(__dirname, "../news_panel/static/signal-chart.js"), "utf8");
+const script = ["signal-statistics.js", "signal-chart.js"]
+  .map(file => readFileSync(join(__dirname, "../news_panel/static", file), "utf8")).join("\n");
 const chartSlug = vm.runInNewContext(script + "\nsignalChartSlug", {
   TextEncoder, URL, window: {}, document: {currentScript: {src: "http://localhost/static/signal-chart.js"}},
 });
 const row = {ticker: "SAPIEN", exchange: "Upbit", action: "Listing", market: "Spot", timestamp: "2026-12-07T07:30:03Z"};
+
+test("the profit plot describes elapsed time from the signal start when Coin Listing is visible", () => {
+  const context = {URL, window: {}, document: {currentScript: {src: "http://localhost/static/signal-chart.js"}}};
+  const render = vm.runInNewContext(script + "\nrenderSignalProfitChart", context);
+  let description;
+  context.renderProfitPlot = (_, points, options) => { description = options.describe(1, "+1%", 1); };
+  const coin = {...row, channel: "coin_listing"};
+  for (const [rows, origin] of [[[row], "detection"], [[coin], "signal start"], [[row, coin], "signal start"]]) {
+    render(null, [{tradeCount: 1}], 500, rows);
+    assert.ok(description.endsWith(`0:01 after entry · 0:01.5 since ${origin}`));
+  }
+});
 
 test("matches the CryptoListing event for each supported signal type", () => {
   for (const [exchange, market, type] of [
@@ -25,6 +38,9 @@ test("matches the CryptoListing event for each supported signal type", () => {
 });
 
 test("matches UTC dates across midnight and CryptoListing's UTF-8 ticker encoding", () => {
+  const coin = {...row, channel: "coin_listing", start_at: "2026-12-06T23:59:59Z", timestamp: "2026-12-07T00:00:01Z"};
+  assert.equal(chartSlug({...coin, chart_day: "2026-12-06"}), "upbit-spot-listing-sapien-2026-12-06");
+  assert.equal(chartSlug(coin), "upbit-spot-listing-sapien-2026-12-07");
   assert.equal(chartSlug({...row, ticker: "牛来", timestamp: "2026-12-08T02:00:00.123456+03:30"}),
     "upbit-spot-listing-u-e7899be69da5-2026-12-07");
   assert.equal(chartSlug({...row, ticker: "A\u0301"}), "upbit-spot-listing-u-61cc81-2026-12-07");
@@ -183,6 +199,40 @@ test("generated Robinhood charts omit the unspecified market from the event type
   assert.equal(chart.type, "Listing");
 });
 
+test("cached Coin Listing rows compare the announcement and post down to microseconds", () => {
+  const {signalStart, signalAnchorKind} = require("../news_panel/static/signal-statistics.js");
+  const posted = "2026-12-07T07:30:03.123456Z";
+  const signal = {...row, timestamp: posted, channel: "coin_listing", detected_at: "2026-12-07T07:30:01Z"};
+  const earlier = {...signal, announcement_at: "2026-12-07T07:30:03.123455Z"};
+  assert.equal(signalStart(earlier), earlier.announcement_at);
+  assert.equal(signalAnchorKind(earlier), "announcement");
+  for (const other of [signal, {...earlier, start_at: posted}, {...signal, announcement_at: posted},
+    {...signal, announcement_at: "2026-12-07T07:30:03.123457Z"}, {...signal, announcement_at: "invalid"}]) {
+    assert.equal(signalStart(other), posted);
+    assert.equal(signalAnchorKind(other), "telegram");
+  }
+});
+
+test("generated Coin Listing charts ignore a separate detection and use the exact start or legacy Telegram time", async () => {
+  const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
+  const posted = Date.parse(row.timestamp);
+  const signal = {...row, channel: "coin_listing", detected_at: "2026-12-07T07:30:01Z"};
+  const trades = [[-2500, 70], [-1000, 100], [-800, 120], [100, 130]]
+    .map(([offset, price]) => ({timeMs: posted + offset, price: String(price), quantity: "1"}));
+  const build = fields => makeChart({...signal, ...fields}, {...history, trades}, posted + 86400000);
+  const announcement = build({start_at: "2026-12-07T07:30:02.123456Z"});
+  assert.equal(announcement.anchor, "announcement");
+  assert.equal(announcement.us, posted * 1000 - 876544);
+  assert.equal(announcement.stats.p0, 100);
+  assert.equal(announcement.stats.last_before_ms, -123.456);
+  for (const fields of [{start_at: row.timestamp}, {}, {detected_at: null}]) {
+    const telegram = build(fields);
+    assert.equal(telegram.anchor, "telegram");
+    assert.equal(telegram.us, posted * 1000);
+    assert.equal(telegram.stats.p0, 120);
+  }
+});
+
 test("mounts the matching chart in an isolated frame under a hosted project path", async () => {
   const slug = chartSlug(row), data = {tk: row.ticker, title: "</script><script>1</script> $& $' {{slug}}"};
   const {api, controller, frame, container, window, calls} = renderer(path =>
@@ -213,6 +263,111 @@ test("mounts the matching chart in an isolated frame under a hosted project path
   controller.abort();
   reportHeight(frame.contentWindow, 500);
   assert.equal(frame.height, "450");
+});
+
+test("published chart prices, peaks, profit windows and frame use the feed's microsecond clock", async () => {
+  const signal = {...row, detected_at: "2026-12-07T11:00:02.123456+03:30"};
+  const us = Date.parse("2026-12-07T07:30:02Z") * 1000 + 123456;
+  // The provider detected the listing 600.321 ms later, after the price rose to 130.
+  const doc = {us: us + 600321, t0: Math.floor((us + 600321) / 1000),
+    stats: {p0: 130, last_before_ms: -0.321, coverage_s: 86460, peak_10s: {price: 200, at_ms: 9449.679}},
+    mk: {q: 1, pre: [-1650.321, 90], tr: {
+      t: [-620321, 620000, 300000, 9050000, 100000, 279950000, 10000000, 3300000000, 82800000000],
+      p: [100, 30, -10, 20, 60, -75, -15, 40, -70],
+    }}};
+  const {api, controller, frame, container, calls} = renderer(() => Response.json(doc));
+  const results = [];
+  await api.preload([row, signal], controller.signal, (i, measurement) => { results[i] = measurement; });
+  assert.equal(results[0].metrics[0].value, "130.00");
+  const chart = results[1];
+  assert.equal(chart.metrics[0].value, "100.00");
+  assert.equal(chart.metrics[1].value, "−25.0%");
+  assert.deepEqual({...chart.peakTimes}, {"10s": 9950, "1m": 10050, "1h": 10050, "24h": 10050});
+  assert.deepEqual(Array.from(chart.metrics.slice(-3), m => m.value), ["+10.0%", "+50.0%", "−20.0%"]);
+  assert.equal(chart.profitAt(599.999, 500), null);
+  assert.equal(chart.profitAt(600, 500), 0.30);
+  assert.deepEqual({...chart.takeProfitWindow(500, 10000)}, {peakProfit: 0.4, timeoutProfit: 0.4});
+  assert.equal(Array.from(chart.shadowCandles(500, 10000, 1))[0].best, 0.3);
+  await api.mount(container, signal, controller.signal);
+  const payload = JSON.parse(frame.srcdoc.match(/id="chart-data">([^<]+)<\/script>/)[1]);
+  assert.equal(payload.us, us);
+  assert.equal(payload.t0, Math.floor(us / 1000));
+  assert.equal(payload.stats.last_before_ms, -20);
+  assert.equal(payload.stats.peak_10s.price, 140);
+  assert.equal(payload.mk.tr.t[0], -20000);
+  assert.equal(payload.mk.tr.t[1], 620000);
+  assert.ok(frame.srcdoc.includes(`data-sec="${Math.floor(us / 1e6)}"`));
+  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 2);
+  controller.abort();
+});
+
+test("later feed detection shifts completed bars and live coverage without including pre-signal wicks", async () => {
+  const signal = {...row, detected_at: "2026-12-07T07:30:03.123456Z"};
+  const us = Date.parse(row.timestamp) * 1000;
+  const doc = {us, encours: true, jusqua_ms: 11000, stats: {p0: 100, coverage_s: 11},
+    mk: {q: 1, a: {s: [-1, 1, 1, 1, 1, 1], c: [100, 10, 10, 40, -20, -10],
+      h: [100, 800, -770, 270, -260, 10], v: [1, 0, 0, -1, 1, 0]},
+      b: {s: [-10, 10], c: [100, 40]}, c: {s: [-30], c: [100]}, d: {s: [-60], c: [100]}}};
+  const {api, controller, frame, container} = renderer(() => Response.json(doc));
+  let chart;
+  await api.mount(container, signal, controller.signal, true, data => { chart = data; });
+  const payload = JSON.parse(frame.srcdoc.match(/id="chart-data">([^<]+)<\/script>/)[1]);
+  assert.equal(payload.jusqua_ms, 10876.544);
+  assert.equal(payload.stats.last_close_ms, -123.456);
+  for (const tier of ["a", "b", "c", "d"]) {
+    assert.equal(payload.mk[tier].s[0], doc.mk[tier].s[0] - 0.123456);
+  }
+  assert.equal(payload.stats.peak_10s.price, 150);
+  assert.equal(chart.peakTimes["10s"], undefined);
+  assert.equal(chart.profitAt(1876.544, 500), null);
+  assert.equal(chart.profitAt(1876.543, 1000), null);
+  assert.equal(chart.profitAt(1876.544, 1000), 10 / 110);
+  assert.equal(chart.profitAt(2876.544, 1876.544), null);
+  assert.equal(chart.takeProfitWindow(1000, 4876.544).peakProfit, 40 / 110);
+  controller.abort();
+});
+
+test("a provider baseline after feed detection cannot supply a starting price", async () => {
+  const signal = {...row, detected_at: "2026-12-07T07:30:02Z"};
+  const doc = {us: Date.parse(row.timestamp) * 1000, stats: {p0: 100, last_before_ms: -500},
+    mk: {q: 1, pre: [-500, 100], tr: {t: [-500000, 1000000], p: [100, 10]}}};
+  const {api, controller} = renderer(() => Response.json(doc));
+  let result;
+  await api.preload([signal], controller.signal, (_, data) => { result = data; });
+  assert.equal(result, null);
+  controller.abort();
+});
+
+test("published Coin Listing charts use the selected clock and distinguish simultaneous events in cache", async () => {
+  const us = Date.parse(row.timestamp) * 1000;
+  const doc = {us, stats: {p0: 120, last_before_ms: -800}, mk: {q: 1,
+    tr: {t: [-1000000, 200000, 900000, 1000000], p: [100, 20, 10, 5]}}};
+  const signal = {...row, channel: "coin_listing", detected_at: "2026-12-07T07:30:01Z"};
+  const announced = {...signal, detected_at: null, start_at: "2026-12-07T07:30:02.123456Z"};
+  const telegram = {...signal, start_at: signal.timestamp};
+  const feed = {...row, detected_at: row.timestamp};
+  const {api, controller, frame, container, calls} = renderer(() => Response.json(doc));
+  const results = [];
+  await api.preload([feed, announced, telegram, {...signal, detected_at: null}], controller.signal,
+    (i, measurement) => { results[i] = measurement; });
+  assert.equal(results[0].metrics[0].label, "Price at detection");
+  assert.equal(results[1].metrics[0].label, "Price at announcement");
+  assert.equal(results[1].metrics[0].value, "100.00");
+  assert.equal(results[1].profitAt(76.543), null);
+  assert.equal(results[1].profitAt(76.544), 0.2);
+  assert.equal(results[2].metrics[0].label, "Price at Telegram post");
+  assert.equal(results[2].metrics[0].value, "120.00");
+  assert.equal(results[2].profitAt(100), 10 / 120);
+  assert.equal(results[3], results[2]);
+  for (const [source, kind, expected] of [[announced, "announcement", us - 876544], [telegram, "telegram", us]]) {
+    await api.mount(container, source, controller.signal);
+    const payload = JSON.parse(frame.srcdoc.match(/id="chart-data">([^<]+)<\/script>/)[1]);
+    assert.equal(payload.us, expected);
+    assert.equal(payload.anchor, kind);
+    assert.ok(frame.srcdoc.includes(`data-sec="${Math.floor(expected / 1e6)}"`));
+  }
+  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 3);
+  controller.abort();
 });
 
 test("overlapping preload batches share the queue, prioritize clicked rows and reuse completed requests", async () => {

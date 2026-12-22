@@ -5,7 +5,8 @@ const {join} = require("node:path");
 const vm = require("node:vm");
 
 const script = readFileSync(join(__dirname, "../news_panel/static/app.js"), "utf8");
-const chartScript = readFileSync(join(__dirname, "../news_panel/static/signal-chart.js"), "utf8");
+const chartScript = ["signal-statistics.js", "signal-chart.js"]
+  .map(file => readFileSync(join(__dirname, "../news_panel/static", file), "utf8")).join("\n");
 const config = {date_range: true, google: {}, sources: [],
   signal_exchanges: ["Binance", "Bithumb", "Coinbase", "Robinhood", "Upbit", "non-upbit"]};
 const row = {id: 42, ticker_count: 2, text: "$甲, $B listed on Upbit spot・\n<details>", timestamp: "2026-12-02T21:15:07Z",
@@ -377,7 +378,7 @@ for (const hosted of [false, true]) {
 
 test("the former two-coin archive supplies a preview of position two only", async () => {
   const {schema} = await openPanel(false, new Map());
-  const previous = JSON.parse(schema).slice(0, -2);
+  const previous = JSON.parse(schema).slice(0, -4);
   previous[previous.length - 1] = "2";
   const saved = {runId: "11", query: {schema: JSON.stringify(previous), count: 300}, rows: bithumbCoins};
   const check = deferred();
@@ -394,7 +395,8 @@ test("the former two-coin archive supplies a preview of position two only", asyn
   assert.equal(field("signals-results").innerHTML, "");
 });
 
-for (const [feature, offset] of [["generated charts for all exchanges", -2], ["Coin Listing", -1]]) {
+for (const [feature, offset] of [["generated charts for all exchanges", -4], ["Coin Listing", -3],
+  ["feed detection", -2], ["Coin Listing announcement times", -1]]) {
   test(`a hosted lookup predating ${feature} supplies a preview without its cursors`, async () => {
     const {schema} = await openPanel(false, new Map());
     const previous = JSON.stringify(JSON.parse(schema).slice(0, offset));
@@ -428,6 +430,7 @@ test("cached signals without valid announcement URLs still show Telegram and cop
   assert.equal(detectionCells.length, 2);
   for (const cells of detectionCells) {
     assert.match(cells[1][1], />—<\/span>$/);
+    assert.match(cells[1][1], /at=2026-12-03T00%3A45%3A07/);
     assert.match(cells[9][1], />—<\/span>$/);
   }
   assert.match(detectionCells[0][5][1], />—<\/span>$/);
@@ -776,9 +779,10 @@ test("the TP chart averages filled targets and timed exits across participating 
 
 async function preloadMeasurement(doc) {
   const window = {};
+  const us = Date.parse(row.detected_at) * 1000 + 456;
   vm.runInNewContext(chartScript, {window, URL, TextEncoder, AbortSignal,
     document: {currentScript: {src: "http://localhost/static/signal-chart.js"}},
-    fetch: async () => Response.json(doc)});
+    fetch: async () => Response.json({us, ...doc})});
   let measurement;
   await window.wirelogSignalChart.preload([row], new AbortController().signal, (_, data) => { measurement = data; });
   return measurement;
@@ -1750,7 +1754,7 @@ for (const isHosted of [false, true]) {
     const target = links[0][1].replaceAll("&amp;", "&");
     const [path, params] = target.split("?");
     assert.equal(path, isHosted ? "#candles" : "./candles/");
-    assert.deepEqual(Object.fromEntries(new URLSearchParams(params)), {coin: "甲", at: "2026-12-03T00:45:07", interval: "1m"});
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(params)), {coin: "甲", at: "2026-12-03T00:45:06", interval: "1m"});
     let returned;
     if (isHosted) {
       panel.location.hash = target;
@@ -1875,6 +1879,64 @@ for (const hosted of [false, true]) {
 }
 
 for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} refresh preserves the earlier announcement when a feed detection arrives`, async () => {
+    const early = {...row, channel: "coin_listing", id: 501, timestamp: "2026-12-02T21:15:05Z",
+      start_at: "2026-12-02T21:15:03.123456Z", announcement_at: "2026-12-02T21:15:03.123456Z",
+      detected_at: "2026-12-02T21:15:04.800Z", detected_source: "CryptoListing.ws", newlistings_url: null,
+      chart_key: "cb1-listing-501-old"};
+    const feed = {...row, channel: "NewListingsFeed", chart_key: "cb1-listing-42-feed"};
+    const replies = [[early], [feed]];
+    const panel = await openPanel(hosted, new Map(), async () => ({rows: replies.shift()}));
+    const field = id => panel.document.getElementById(id);
+    field("signal-count").value = "1";
+    await panel.submit();
+    await panel.submit();
+    const [merged] = panel.preloads.at(-1).rows;
+    assert.equal(merged.id, early.id);
+    assert.equal(merged.timestamp, early.timestamp);
+    assert.equal(merged.detected_at, feed.detected_at);
+    assert.equal(merged.newlistings_url, feed.newlistings_url);
+    assert.equal(merged.chart_key, early.chart_key);
+    assert.equal(merged.detected_source, undefined);
+    const table = field("signals-results").innerHTML;
+    assert.match(table, /coin_listing\/501/);
+    assert.match(table, /Signal start/);
+    assert.match(table, /Price at start/);
+    assert.match(table, /2026-12-03 00:45:03\.123456/);
+    assert.match(table, />Announcement<\/small>/);
+    assert.match(table, /at=2026-12-03T00%3A45%3A03/);
+    assert.match(table, /2026-12-03 00:45:05/);
+  });
+
+  test(`${hosted ? "hosted" : "local"} Coin Listing uses Telegram when the announcement is later or absent`, async () => {
+    const saved = {...row, channel: "coin_listing", start_at: row.timestamp, announcement_at: "2026-12-02T21:15:08Z"};
+    const older = {...saved, id: 41, ticker: "TWO", announcement_at: null, announcement_url: null};
+    const panel = await openPanel(hosted, new Map(), async () => ({rows: [saved, older]}));
+    panel.document.getElementById("signal-count").value = "2";
+    await panel.submit();
+    const table = panel.document.getElementById("signals-results").innerHTML;
+    assert.equal(table.match(/>Telegram<\/small>/g).length, 2);
+    assert.match(table, /Announcement published 2026-12-03 00:45:08/);
+    assert.match(table, /Announcement time unavailable/);
+    assert.match(table, /at=2026-12-03T00%3A45%3A07/);
+    assert.doesNotMatch(table, /at=2026-12-03T00%3A45%3A06/);
+  });
+
+  test(`${hosted ? "hosted" : "local"} refresh reuses a saved announcement when the same notice is unavailable`, async () => {
+    const start = "2026-12-02T21:15:03Z";
+    const saved = {...row, channel: "coin_listing", start_at: start, announcement_at: start};
+    const fallback = {...saved, start_at: row.timestamp, announcement_at: null};
+    const replies = [[saved], [fallback]];
+    const panel = await openPanel(hosted, new Map(), async () => ({rows: replies.shift()}));
+    panel.document.getElementById("signal-count").value = "1";
+    await panel.submit();
+    await panel.submit();
+    const [merged] = panel.preloads.at(-1).rows;
+    assert.equal(merged.start_at, start);
+    assert.equal(merged.announcement_at, start);
+    assert.match(panel.document.getElementById("signals-results").innerHTML, />Announcement<\/small>/);
+  });
+
   test(`${hosted ? "hosted" : "local"} refresh keeps the earliest report and resumes each Telegram channel`, async () => {
     const coin = {...row, channel: "coin_listing", ticker: "TWO", text: "[UPBIT] $TWO listed on Upbit"};
     const duplicate = {...coin, id: 40, ticker: row.ticker, timestamp: "2026-12-02T21:15:06Z"};

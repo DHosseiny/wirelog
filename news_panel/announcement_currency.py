@@ -2,7 +2,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from html import escape
 from threading import Lock
 from time import monotonic
@@ -11,6 +11,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import requests
 from bs4 import BeautifulSoup, ParserRejectedMarkup
 
+from .announcement_time import bithumb_feed_published_at, bithumb_published_at, upbit_published_at, x_published_at
+from .announcement_time_binance import binance_announcement_time, binance_article_code
 from .listing_currency import listing_currency
 from .trade_times_binance import binance_index_article, binance_trade_time_updates, parse_binance_trade_times
 from .trade_times_korea import KST, bithumb_channel_trade_times, bithumb_preview_trade_times, parse_korean_trade_times
@@ -183,7 +185,8 @@ def _archived_upbit_article(notice_id, title, posted_at):
             article = _json(f"{PAPER_NOTICES}/{item['id']}")
             if (isinstance(article, dict) and article.get("link") == link and article.get("title") == title
                     and isinstance(article.get("content"), str)):
-                return BeautifulSoup(article["content"], "lxml")
+                stamp = published.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                return BeautifulSoup(article["content"], "lxml"), stamp
         if index.get("last") or page + 1 >= index.get("totalPages", 0):
             return None
         page += 1
@@ -220,8 +223,8 @@ def _upbit_calendar_times(notice_id, ticker, title, months):
     return {"current": list(dict.fromkeys(current)), "previous": []} if current else None
 
 
-def _upbit_fallback(notice_id, ticker, need_times):
-    posts = _upbit_channel_posts(notice_id)
+def _upbit_fallback(page, ticker, need_times):
+    posts = page.upbit_posts
     if not posts:
         return None, None
     posted_at, title = posts[0]
@@ -232,8 +235,10 @@ def _upbit_fallback(notice_id, ticker, need_times):
     # means that original alone cannot establish the latest opening.
     original = None
     try:
-        article = _archived_upbit_article(notice_id, title, posted_at)
-        if article is not None:
+        if page.upbit_archive is not None:
+            article, published = page.upbit_archive
+            if not page.published_at:
+                page.published_at = published
             currency = _market_table_currency(article, ticker) or currency
             if need_times:
                 original = parse_korean_trade_times(article, ticker, "Upbit", posted_at.isoformat())
@@ -246,7 +251,7 @@ def _upbit_fallback(notice_id, ticker, need_times):
         local = updated_at.astimezone(KST)
         months = {local.strftime("%Y-%m"), (local + timedelta(days=1)).strftime("%Y-%m")}
         try:
-            latest = _upbit_calendar_times(notice_id, ticker, latest_title, sorted(months))
+            latest = _upbit_calendar_times(page.upbit_id, ticker, latest_title, sorted(months))
         except NOTICE_ERRORS:
             pass
     if latest:
@@ -255,12 +260,15 @@ def _upbit_fallback(notice_id, ticker, need_times):
 
 
 @lru_cache(maxsize=1)
-def _bithumb_titles(minute):
+def _bithumb_notices(minute):
     # Bithumb serves the latest 20 titles together. Share one snapshot across
     # simultaneous row lookups, and expire it for subsequent listings.
     notices = _json("https://feed-api.bithumb.com/v1/notices?count=20")
-    if not isinstance(notices, list):
-        return {}
+    return notices if isinstance(notices, list) else []
+
+
+def _bithumb_titles(minute):
+    notices = _bithumb_notices(minute)
     return {notice["pc_url"]: notice["title"] for notice in notices if isinstance(notice, dict)
             and isinstance(notice.get("pc_url"), str) and isinstance(notice.get("title"), str)}
 
@@ -398,31 +406,91 @@ def _html_currency(soup, ticker, host):
             or _text_currency(soup, ('meta[property="og:description"]', "article", "main"), ticker))
 
 
-def _publisher_article(parts, upbit_notice_id):
+def _publisher_notice(upbit_notice_id, binance_code):
     data = None
     if upbit_notice_id:
         data = _json(f"https://api-manager.upbit.com/api/v1/announcements/{upbit_notice_id}")
-    elif parts.hostname in EXCHANGE_HOSTS["Binance"] and "/support/announcement/" in parts.path:
-        code = re.search(r"([0-9a-f]{32})/?$", parts.path, re.I)
-        if code:
-            data = _json("https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
-                         f"?articleCode={code[1]}")
-    elif parts.hostname in {"x.com", "twitter.com"}:
+    elif binance_code:
+        data = _json("https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
+                     f"?articleCode={binance_code}")
+    return data["data"] if isinstance(data, dict) and isinstance(data.get("data"), dict) else None
+
+
+def _publisher_article(parts, upbit_notice_id, notice):
+    if parts.hostname in {"x.com", "twitter.com"}:
         query = urlencode({"url": f"https://x.com{parts.path}", "omit_script": "true"})
         data = _json(f"https://publish.x.com/oembed?{query}")
         if isinstance(data, dict) and isinstance(data.get("html"), str):
             return BeautifulSoup(data["html"], "lxml").select_one("blockquote p")
         return None
-    if isinstance(data, dict) and isinstance(data.get("data"), dict):
-        notice = data["data"]
+    if notice is not None:
         body = notice.get("body")
         if not upbit_notice_id and isinstance(body, str) and body.lstrip().startswith("{"):
             body = json.loads(body)
         if isinstance(body, dict):
             body = _binance_html(body)
-        title = escape(notice.get("title") or "")
+        title = escape(notice["title"]) if isinstance(notice.get("title"), str) else ""
         return BeautifulSoup(f"<article><h1>{title}</h1>\n{body if isinstance(body, str) else ''}</article>", "lxml").article
     return None
+
+
+class AnnouncementPage:
+    """Share the linked notice across publication, currency and trading-time lookups for one post."""
+
+    def __init__(self, url, exchange):
+        if not _supported(url, exchange) or urlsplit(url).hostname == DETAIL_HOST:
+            raise ValueError("Unsupported exchange announcement.")
+        self.url = url
+        self.parts = urlsplit(url)
+        self.upbit_id = _upbit_notice_id(self.parts)
+        self.binance_code = binance_article_code(url)
+        self.bithumb = (self.parts.hostname == "feed.bithumb.com"
+                        and bool(re.fullmatch(r"/notice/[0-9]+", self.parts.path)))
+
+    @cached_property
+    def notice(self):
+        return _publisher_notice(self.upbit_id, self.binance_code)
+
+    @cached_property
+    def article(self):
+        return _publisher_article(self.parts, self.upbit_id, self.notice)
+
+    @cached_property
+    def upbit_posts(self):
+        return _upbit_channel_posts(self.upbit_id)
+
+    @cached_property
+    def upbit_archive(self):
+        posted_at, title = self.upbit_posts[0]
+        return _archived_upbit_article(self.upbit_id, title, posted_at)
+
+    @cached_property
+    def html(self):
+        try:
+            return BeautifulSoup(_download(self.url), "lxml", from_encoding="utf-8")
+        except NOTICE_ERRORS:
+            return BeautifulSoup("", "lxml")
+
+    @cached_property
+    def published_at(self):
+        try:
+            if self.parts.hostname in {"x.com", "twitter.com"}:
+                return x_published_at(self.parts.path)
+            if self.upbit_id:
+                return upbit_published_at(self.notice, self.upbit_id)
+            if self.bithumb:
+                stamp = bithumb_published_at(self.html, self.parts.path)
+                if stamp:
+                    return stamp
+                with _BITHUMB_LOCK:
+                    notices = _bithumb_notices(int(monotonic() // 60))
+                return bithumb_feed_published_at(notices, self.parts.path)
+            if self.binance_code:
+                return (binance_announcement_time(self.url, notice=self.notice)
+                        or binance_announcement_time(self.url, soup=self.html))
+        except NOTICE_ERRORS:
+            pass
+        return None
 
 
 def _html_notice_body(soup, parts, exchange, upbit_notice_id, bithumb_notice):
@@ -438,23 +506,30 @@ def _html_notice_body(soup, parts, exchange, upbit_notice_id, bithumb_notice):
     return body or (soup if upbit_notice_id or bithumb_notice or is_binance_notice else None)
 
 
-def resolve_announcement_url(url, ticker, exchange, market, published_at):
+def resolve_announcement(url, ticker, exchange, market, published_at):
     if exchange == "Binance":
-        return binance_index_article(url, ticker, market, published_at, _json) or url
-    return url
+        match = binance_index_article(url, ticker, market, published_at, _json)
+        if match:
+            url, entry = match
+            page = AnnouncementPage(url, exchange)
+            # The catalog already supplied the release time for this exact article.
+            stamp = binance_announcement_time(url, notice=entry)
+            if stamp:
+                page.published_at = stamp
+            return page
+    return AnnouncementPage(url, exchange)
 
 
-def announcement_details(url, ticker, exchange, market, published_at, *, need_currency=True):
+def announcement_details(url, ticker, exchange, market, published_at, *, need_currency=True, page=None):
     """Read both fields from the same copy of the publisher's announcement."""
     if not _supported(url, exchange) or urlsplit(url).hostname == DETAIL_HOST:
         return None, None
-    parts = urlsplit(url)
-    upbit_notice_id = _upbit_notice_id(parts)
-    bithumb = parts.hostname == "feed.bithumb.com" and re.fullmatch(r"/notice/[0-9]+", parts.path)
+    page = page or AnnouncementPage(url, exchange)
+    parts, upbit_notice_id, bithumb = page.parts, page.upbit_id, page.bithumb
     need_times = bool(published_at) and not (exchange == "Coinbase" and market != "Spot")
     currency = times = None
     try:
-        article = _publisher_article(parts, upbit_notice_id)
+        article = page.article
         if article is not None:
             if need_currency:
                 title = article.select_one("h1")
@@ -471,7 +546,7 @@ def announcement_details(url, ticker, exchange, market, published_at, *, need_cu
         pass
     if (need_currency and not currency) or (need_times and times is None):
         try:
-            soup = BeautifulSoup(_download(url), "lxml", from_encoding="utf-8")
+            soup = page.html
             if need_currency and not currency:
                 currency = _html_currency(soup, ticker, parts.hostname)
             if need_times and times is None:
@@ -489,7 +564,7 @@ def announcement_details(url, ticker, exchange, market, published_at, *, need_cu
             pass
     if upbit_notice_id and ((need_times and times is None) or (need_currency and not currency)):
         try:
-            fallback_currency, fallback_times = _upbit_fallback(upbit_notice_id, ticker, need_times and times is None)
+            fallback_currency, fallback_times = _upbit_fallback(page, ticker, need_times and times is None)
             currency = currency or fallback_currency
             times = times or fallback_times
         except (*NOTICE_ERRORS, KeyError):

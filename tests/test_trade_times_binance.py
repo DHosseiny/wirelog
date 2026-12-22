@@ -124,7 +124,9 @@ def test_catalog_link_requires_matching_publication_ticker_and_market():
         return {"data": {"catalogs": [{"catalogId": 48, "total": 70, "articles": entries}]}}
 
     url = "https://www.binance.com/en/support/announcement/list/48"
-    assert binance_index_article(url, "牛来", "Futures", "2026-08-30T08:35:15Z", catalog).endswith("b" * 32)
+    article, notice = binance_index_article(url, "牛来", "Futures", "2026-08-30T08:35:15Z", catalog)
+    assert article.endswith("b" * 32)
+    assert notice["releaseDate"] == 1788078914398
     assert binance_index_article(url, "牛", "Futures", "2026-08-30T08:35:15Z", catalog) is None
 
 

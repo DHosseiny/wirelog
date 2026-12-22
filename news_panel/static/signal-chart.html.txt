@@ -280,16 +280,20 @@ footer,footer a{color:var(--accent-light);font-size:13px}
 
     // Serve the two native data requests from the parent's warmed result set.
     const slug = host.dataset.slug, chartData = document.getElementById("chart-data").textContent;
-    const viewer = slug.startsWith("viewer-") && JSON.parse(chartData);
-    const telegram = viewer && viewer.anchor === "telegram";
-    if (viewer) {
-      const source = viewer.venueLabel + " · " + viewer.symbol;
+    const rawChart = JSON.parse(chartData);
+    const eventLabel = rawChart?.anchor === "telegram" ? "Telegram post" :
+      rawChart?.anchor === "announcement" ? "Announcement" : null;
+    const aligned = rawChart && (slug.startsWith("viewer-") || eventLabel || rawChart.anchor === "detection");
+    if (rawChart && slug.startsWith("viewer-")) {
+      const source = rawChart.venueLabel + " · " + rawChart.symbol;
       document.title = source;
-      document.querySelector("footer").textContent = source + (telegram ? " · Telegram post time" : " · Detection time");
+      document.querySelector("footer").textContent = source + " · " + (eventLabel || "Detection") + " time";
       document.querySelector(".missing").textContent = "Candle Viewer chart unavailable.";
+    }
+    if (aligned && rawChart.stats) {
       // The provider's headline always formats a time. Candle extremes have no exact timestamp.
-      for (const [name, peak] of Object.entries(viewer.stats)) {
-        if (name.startsWith("peak_") && !Number.isFinite(peak?.at_ms)) delete viewer.stats[name];
+      for (const [name, peak] of Object.entries(rawChart.stats)) {
+        if (name.startsWith("peak_") && !Number.isFinite(peak?.at_ms)) delete rawChart.stats[name];
       }
     }
     const fetchResource = window.fetch.bind(window);
@@ -298,7 +302,7 @@ footer,footer a{color:var(--accent-light);font-size:13px}
         return Promise.resolve(Response.json(chartData === "null" ? {} : {[slug]: true}));
       }
       if (url === "/data/charts/" + slug + ".json") {
-        return Promise.resolve(viewer ? Response.json(viewer) : new Response(chartData));
+        return Promise.resolve(Response.json(rawChart));
       }
       if (typeof url === "string" && url.startsWith("/data/")) {
         url = "https://static.cryptolisting.ws/" + url.slice("/data/".length);
@@ -324,15 +328,19 @@ footer,footer a{color:var(--accent-light);font-size:13px}
       const offsetMs = 210 * 60 * 1000;
       const formatUTC = core.fmtUsAbs;
       const renderSVG = core.svg;
-      if (viewer) {
+      if (eventLabel) {
+        const formatRelative = core.fmtRel;
+        core.fmtRel = (x, unit) => x === 0 ? eventLabel : formatRelative(x, unit);
+      }
+      if (aligned) {
         // Keep 10 s available on second-resolution charts without inventing trade prints.
-        if (!viewer.mk.tr) core.SPEC["10s"] = {unit: "s", lead: 1, span: 10};
+        if (!rawChart.mk.tr) core.SPEC["10s"] = {unit: "s", lead: 1, span: 10};
         const buildSeries = core.buildSeries;
         core.buildSeries = raw => {
           const result = buildSeries(raw);
           for (const [name, range] of Object.entries(result.ranges)) {
             if (!range) continue;
-            if (range.kind === "trades" && (viewer.min_entry_ms || !range.t.some(ms => ms > 0))) {
+            if (range.kind === "trades" && (rawChart.min_entry_ms || !range.t.some(ms => ms > 0))) {
               delete result.ranges[name];
             }
             // An announcement can fall inside an exchange candle. Its earlier wick
@@ -342,7 +350,7 @@ footer,footer a{color:var(--accent-light);font-size:13px}
               if (i >= 0 && range.s[i] < range.step) {
                 range.h[i] = range.l[i] = range.o[i] = range.c[i];
               }
-              if (!viewer.mk.tr && name === "5m" && range.step <= 10 && i >= 0 && range.s[i] <= 10) {
+              if (!rawChart.mk.tr && name === "5m" && range.step <= 10 && i >= 0 && range.s[i] <= 10) {
                 const start = range.s.findIndex(end => end >= -1);
                 const end = range.s.findIndex(end => end > 10);
                 const small = {...range, mix: null};
@@ -359,22 +367,26 @@ footer,footer a{color:var(--accent-light);font-size:13px}
       }
       core.fmtUsAbs = (us, digits) => {
         const label = formatUTC(us + offsetMs * 1000, digits).replace(" UTC", " UTC+03:30");
-        return telegram && us === viewer.us ? label.replace(/\.0+ UTC/, " UTC") : label;
+        return eventLabel && us === rawChart.us ? label.replace(/\.0+ UTC/, " UTC") : label;
       };
       core.svg = (data, range, options) => {
         const chart = renderSVG(data, range, options);
         const us = data.t0_us;
         if (us) {
           chart.inner = chart.inner.replace(formatUTC(us, 6), core.fmtUsAbs(us, 6));
-          if (telegram) chart.inner = chart.inner.replaceAll(/(?:announcement )?detected/g, "Telegram post");
-          if (viewer) {
+          if (eventLabel) {
+            chart.inner = chart.inner.replaceAll(/(?:announcement )?detected/g, eventLabel);
+            if (chart.label) chart.label = chart.label.replaceAll(/announcement|detection/g,
+              eventLabel === "Announcement" ? "announcement" : eventLabel);
+          }
+          if (aligned) {
             const series = data.ranges[range];
-            const tier = series.kind === "trades" ? "tr" : ({1: "a", 10: "b", 60: "d"})[series.step];
-            if (viewer.mk[tier]?.missingVolume || (series.mix && viewer.mk.d?.missingVolume)) {
+            const tier = series.kind === "trades" ? "tr" : ({1: "a", 10: "b", 30: "c", 60: "d"})[series.step];
+            if (rawChart.mk[tier]?.missingVolume || (series.mix && rawChart.mk.d?.missingVolume)) {
               chart.inner = chart.inner.replace(/(vol(?:ume in view)? )<tspan[^>]*>[^<]*<\/tspan>[^<]*/, "$1n/a");
             }
           }
-          if (viewer && data.ranges[range]?.kind === "bars") {
+          if (aligned && data.ranges[range]?.kind === "bars") {
             chart.inner = chart.inner.replace(/((?:peak|low) [^<]+?%) · \+[^<]+/g, "$1");
             chart.inner = chart.inner.replace("1 s bars", core.barLabel(data.ranges[range]));
           }

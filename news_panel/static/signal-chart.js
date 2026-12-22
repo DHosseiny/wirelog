@@ -10,7 +10,7 @@ function signalChartSlug(row) {
   else if (row.exchange === "Robinhood" && row.market === null && row.action === "Listing") market = "wallet";
   else return null;
 
-  const timestamp = row.timestamp;
+  const timestamp = row.channel === "coin_listing" && row.chart_day ? row.chart_day + "T00:00:00Z" : row.timestamp;
   if (typeof timestamp !== "string" ||
       !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp)) return null;
   const day = timestamp.slice(0, 10);
@@ -27,8 +27,9 @@ function signalChartSlug(row) {
 const profitPercent = new Intl.NumberFormat("en", {style: "percent", signDisplay: "exceptZero",
   minimumFractionDigits: 2, maximumFractionDigits: 2});
 
-function renderSignalProfitChart(container, points, delayMs) {
+function renderSignalProfitChart(container, points, delayMs, rows = []) {
   const enteredTrades = points[0].tradeCount;
+  const origin = rows.some(row => row.channel === "coin_listing") ? "signal start" : "detection";
   const showHours = points.length - 1 >= 3600;
   const secondsFormat = new Intl.NumberFormat("en", {minimumIntegerDigits: 2, maximumFractionDigits: 9});
   function duration(seconds) {
@@ -39,7 +40,7 @@ function renderSignalProfitChart(container, points, delayMs) {
   renderProfitPlot(container, points, {
     axisTitle: showHours ? "Time after entry (hr:min:sec)" : "Time after entry (min:sec)",
     sliderLabel: "Exit time after entry in seconds", initialIndex: 0, formatTick: duration,
-    describe: (second, value, count) => `Profit ${value} · Trades ${count}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since detection`,
+    describe: (second, value, count) => `Profit ${value} · Trades ${count}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since ${origin}`,
   });
 }
 
@@ -183,7 +184,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     return response.json();
   }
   const peakPeriods = {"10s": "10 s", "1m": "1 min", "1h": "1 h", "24h": "24 h"};
-  const periodMs = {"10s": 10000, "1m": 60000, "5m": 300000, "1h": 3600000, "24h": 86400000};
+  const barSteps = [["d", 60], ["c", 30], ["b", 10], ["a", 1]];
   let templateRequest, current;
 
   function template() {
@@ -197,46 +198,92 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
 
   const unavailablePrices = {profitAt: null, takeProfitWindow: () => null};
 
-  function chartProfitLookup(doc) {
+  function alignStart(doc, us, anchor) {
+    const origin = doc.us ?? doc.t0 * 1000;
+    if (!Number.isSafeInteger(origin)) throw new Error("The chart is missing its original detection time.");
+    // The provider can agree on the instant but name a different event.
+    doc.anchor = anchor;
+    doc.us = us;
+    doc.t0 = Math.floor(us / 1000);
+    if (origin === us) return null;
+    // The provider encodes only the first value relative to its detection.
+    // Moving that value keeps every print and candle at its real UTC instant.
+    const shift = origin - us;
+    const market = doc.mk;
+    if (!(market?.q > 0) || !Number.isFinite(market.q)) throw new Error("The chart has no usable price history.");
+    const shiftMs = ms => (Math.round(ms * 1000) + shift) / 1000;
+    if (market.tr?.t?.length) market.tr.t[0] += shift;
+    for (const [tier] of barSteps) {
+      const offsets = market[tier]?.s;
+      if (offsets?.length) offsets[0] = (Math.round(offsets[0] * 1e6) + shift) / 1e6;
+    }
+    if (Number.isFinite(doc.jusqua_ms)) doc.jusqua_ms = shiftMs(doc.jusqua_ms);
+
+    // A quiet market may only record the last pre-event print in the metadata.
+    const points = [];
+    function prior(ms, price, trade) {
+      if (Number.isFinite(ms) && Number.isFinite(price) && price > 0) {
+        points.push({ms, start: ms, price, extreme: price, trade});
+      }
+    }
+    if (market.pre) {
+      market.pre[0] = shiftMs(market.pre[0]);
+      prior(market.pre[0], market.pre[1] * market.q, doc.stats?.last_close_ms == null);
+    }
+    const stats = doc.stats || {};
+    const before = stats.last_before_ms ?? stats.last_close_ms;
+    if (Number.isFinite(before)) prior(shiftMs(before), stats.p0, Number.isFinite(stats.last_before_ms));
+    const coverage = Number.isFinite(stats.coverage_s) ? shiftMs(stats.coverage_s * 1000) : Infinity;
+    const elapsed = Math.min(coverage, doc.encours ? doc.jusqua_ms ?? Infinity : Infinity);
+    return {points, elapsed};
+  }
+
+  function chartProfitLookup(doc, moved) {
     const market = doc?.mk, unit = market?.q;
     if (!Number.isFinite(unit) || unit <= 0) return unavailablePrices;
 
-    function readPrices(offsets, deltas, volumes, stepSeconds, visit, throughMs = Infinity) {
+    function readPrices(offsets, deltas, volumes, stepSeconds, visit, throughMs = Infinity, extremes) {
       if (!Array.isArray(offsets) || !Array.isArray(deltas) || offsets.length !== deltas.length) return;
-      let offset = 0, price = 0;
+      let offset = 0, price = 0, extreme = 0;
       let volume = Array.isArray(volumes) ? 0 : null;
       for (let i = 0; i < offsets.length; i++) {
-        const delta = stepSeconds && doc.src === "candle-viewer"
-          ? Math.round(offsets[i] * 1_000_000) : offsets[i];
+        if (!Number.isFinite(offsets[i])) break;
+        const delta = stepSeconds ? Math.round(offsets[i] * 1_000_000) : offsets[i];
         if (!Number.isSafeInteger(delta) || !Number.isSafeInteger(deltas[i]) || (i && delta < 0)) break;
         offset += delta;
         price += deltas[i];
+        if (extremes) extreme += Number.isSafeInteger(extremes[i]) ? extremes[i] : NaN;
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(price)) break;
         // Bars are stamped at their start. Their close becomes known at the end.
-        const ms = stepSeconds && doc.src !== "candle-viewer"
-          ? (offset + stepSeconds) * 1000 : (offset + stepSeconds * 1_000_000) / 1000;
+        const ms = (offset + stepSeconds * 1_000_000) / 1000;
         if (ms > throughMs) break;
         // Empty candles can repeat a previous close. Volume uses its own delta column.
         if (volume !== null) {
           volume = Number.isSafeInteger(volumes[i]) ? volume + volumes[i] : null;
           if (volume === 0) continue;
         }
-        if (price > 0) visit(ms, price * unit, offset);
+        if (price > 0) visit(ms, price * unit, offset / 1000,
+          (Number.isSafeInteger(extreme) && extreme > 0 ? extreme : price) * unit);
       }
     }
     const quotes = new Map(), barExtremes = [], sameTimeTrades = new Map();
     const best = doc.short ? Math.min : Math.max;
     const worst = doc.short ? Math.max : Math.min;
     // At a shared timestamp prefer the finer close, then the last actual trade.
-    for (const [tier, step] of [["d", 60], ["c", 30], ["b", 10], ["a", 1]]) {
+    if (moved) for (const {ms, price} of moved.points) quotes.set(ms, price);
+    for (const [tier, step] of barSteps) {
       const bars = market[tier];
       if (!bars) continue;
       const volumes = bars.missingVolume ? null : bars.v;
-      readPrices(bars.s, bars.c, volumes, step, (ms, price) => quotes.set(ms, price));
+      readPrices(bars.s, bars.c, volumes, step, (ms, price, start, extreme) => {
+        quotes.set(ms, price);
+        if (moved) moved.points.push({ms, price, start, extreme});
+      }, Infinity, moved && (doc.short ? bars.l : bars.h));
       barExtremes.push({bars, volumes, step});
     }
     let lastTradeMs;
     readPrices(market.tr?.t, market.tr?.p, null, 0, (ms, price) => {
+      if (moved) moved.points.push({ms, price, start: ms, extreme: price, trade: true});
       if (ms === lastTradeMs) {
         const range = sameTimeTrades.get(ms);
         sameTimeTrades.set(ms, {
@@ -247,6 +294,16 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       quotes.set(ms, price);
       lastTradeMs = ms;
     });
+    if (moved) {
+      const result = signalStatistics(moved.points, Boolean(doc.short), moved.elapsed);
+      moved.points.length = 0;
+      if (!result) throw new Error("The chart needs prices before and after the signal start time.");
+      doc.stats = result.stats;
+      market.pre = [result.baseline.ms, Math.round(result.baseline.price / unit)];
+      if (!market.tr?.t?.length && barExtremes.length) {
+        doc.min_entry_ms ??= barExtremes.at(-1).step * 1000;
+      }
+    }
     const detectionPrice = doc.stats?.p0 ?? market.pre?.[1] * unit;
     if (Number.isFinite(detectionPrice) && detectionPrice > 0) quotes.set(0, detectionPrice);
     if (!quotes.size) return unavailablePrices;
@@ -284,10 +341,9 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     }
     function readBarExtremes(entryMs, throughMs, column, visit) {
       for (const {bars, volumes, step} of barExtremes) {
-        readPrices(bars.s, bars[column], volumes, step, (closeMs, price, offset) => {
+        readPrices(bars.s, bars[column], volumes, step, (closeMs, price, openMs) => {
           // A bar straddling entry or the time limit can't establish when its high/low occurred.
           // Use the original offset so consecutive fractional timestamps match exactly.
-          const openMs = doc.src === "candle-viewer" ? offset / 1000 : offset * 1000;
           if (openMs >= entryMs) visit(closeMs, price, openMs);
         }, throughMs);
       }
@@ -382,7 +438,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const pending = doc.encours ? "collecting" : "";
     const retrace = stats.peak_1h && stats.p_1h != null ? stats.dd_from_peak_1h_pct : null;
     const metrics = [
-      {label: doc.anchor === "telegram" ? "Price at Telegram post" : "Price at detection",
+      {label: doc.anchor === "telegram" ? "Price at Telegram post" :
+          doc.anchor === "announcement" ? "Price at announcement" : "Price at detection",
         value: chartPrice(p0) || "n/a", detail: lastTrade, direction: ""},
       percentMetric("Retrace from 1 h " + extreme.toLowerCase(), retrace, Number.isFinite(retrace) ? "" : pending),
     ];
@@ -396,18 +453,19 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     for (const [period, label] of [["5m", "5 min"], ["1h", "1 h"], ["24h", "24 h"]]) {
       const price = stats["p_" + period];
       const percent = Number.isFinite(price) && price > 0 && p0 > 0 ? (price / p0 - 1) * 100 : null;
-      const coverage = Number.isFinite(stats.coverage_s) && stats.coverage_s * 1000 < periodMs[period]
+      const coverage = Number.isFinite(stats.coverage_s) && stats.coverage_s * 1000 < signalPeriodsMs[period]
         ? (stats.coverage_s / 3600).toFixed(1) + " h of data" : "";
       metrics.push(percentMetric("After " + label, percent, chartPrice(price) || coverage));
     }
     return {metrics, peakTimes};
   }
 
-  function prepareChart(doc) {
-    const {firstUpdateMs = Infinity, ...prices} = chartProfitLookup(doc);
+  function prepareChart(doc, startUs, anchor) {
+    const moved = startUs != null ? alignStart(doc, startUs, anchor) : null;
+    const {firstUpdateMs = Infinity, ...prices} = chartProfitLookup(doc, moved);
     // The panel and the embedded chart both read these stats, which can repeat the detection price.
     if (doc.mk && doc.stats) {
-      for (const [period, duration] of Object.entries(periodMs)) {
+      for (const [period, duration] of Object.entries(signalPeriodsMs)) {
         if (firstUpdateMs <= duration) continue;
         delete doc.stats["peak_" + period];
         delete doc.stats["p_" + period];
@@ -457,30 +515,34 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
         running++;
         json(job.slug).then(doc => {
           // Keep the published JSON as inert text until the frame needs it.
-          const result = doc && prepareChart(doc);
+          const result = doc && prepareChart(doc, job.startUs, job.anchor);
           if (doc && !doc.encours && !doc.incomplete && !signal.aborted) {
-            completed.set(job.slug, result);
+            completed.set(job.key, result);
             if (completed.size > 200) completed.delete(completed.keys().next().value);
           }
           job.resolve(result);
         }).catch(error => {
-          charts.delete(job.slug);
+          charts.delete(job.key);
           job.reject(error);
         }).finally(() => { running--; pump(); });
       }
     }
 
-    async function data(slug, foreground = false) {
+    async function data(slug, row, foreground = false) {
       signal.throwIfAborted();
-      if (completed.has(slug)) return completed.get(slug);
-      let job = charts.get(slug);
+      // Other feeds without a confirmed time keep the provider's original clock.
+      const startUs = row.start_at || row.channel === "coin_listing" || row.detected_at ? signalAnchorMicros(row) : null;
+      const anchor = signalAnchorKind(row);
+      const key = startUs == null ? slug : `${slug}/${anchor}/${startUs}`;
+      if (completed.has(key)) return completed.get(key);
+      let job = charts.get(key);
       if (!job) {
-        job = {slug};
+        job = {slug, key, startUs, anchor};
         job.promise = new Promise((resolve, reject) => {
           job.resolve = resolve;
           job.reject = reject;
         });
-        charts.set(slug, job);
+        charts.set(key, job);
         queue.push(job);
       }
       if (foreground) {
@@ -505,7 +567,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const session = current;
     return Promise.allSettled(rows.map(async (row, index) => {
       const slug = chartId(row);
-      const data = slug && await session.data(slug).catch(() => null);
+      const data = slug && await session.data(slug, row).catch(() => null);
       if (!signal.aborted) onMeasurement?.(index, data?.measurement ?? null);
     }));
   }
@@ -523,7 +585,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const provider = slug.startsWith("viewer-") ? "Candle Viewer" : "CryptoListing.ws";
     container.textContent = `Loading ${provider} chart…`;
     const session = current ?? chartSession(signal);
-    const data = await session.data(slug, foreground);
+    const data = await session.data(slug, row, foreground);
     signal.throwIfAborted();
     session.signal.throwIfAborted();
     onMeasurement?.(data?.measurement ?? null);
@@ -543,7 +605,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     frame.setAttribute("allow", "clipboard-write *; web-share *");
     frame.referrerPolicy = "no-referrer";
     frame.srcdoc = frameTemplate.replaceAll("{{slug}}", slug)
-      .replace("{{seconds}}", String(Math.floor(Date.parse(row.timestamp) / 1000)))
+      .replace("{{seconds}}", String(Math.floor(signalAnchorMicros(row) / 1e6)))
       .replace("{{chartData}}", () => chartJson);
     window.addEventListener("message", event => {
       if (!frame.contentWindow || event.source !== frame.contentWindow || event.origin !== "null") return;

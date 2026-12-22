@@ -1,15 +1,9 @@
 import { createInterface } from "node:readline";
 import { once } from "node:events";
+import signalData from "../news_panel/static/signal-statistics.js";
 
-const DAY_MS = 86_400_000;
-
-function anchorMicros(row) {
-  const timestamp = row.detected_at || row.timestamp;
-  const fraction = timestamp.match(/\.(\d+)/)?.[1] || "";
-  const micros = Date.parse(timestamp) * 1000 + Number(fraction.padEnd(6, "0").slice(3, 6));
-  if (!Number.isSafeInteger(micros)) throw new Error("Invalid signal timestamp.");
-  return micros;
-}
+const {signalAnchorKind, signalAnchorMicros, signalStatistics, signalPeriodsMs} = signalData;
+const DAY_MS = signalPeriodsMs["24h"];
 
 // The listing renderer decodes each column as differences from the previous observation.
 function deltas(rows, get) {
@@ -59,7 +53,7 @@ function encodeMarket(history, us, baseline) {
   }
   for (const [tier, bars] of [["a", seconds], ["b", tens], ["d", minutes]]) {
     if (!bars.length) continue;
-    // Keep exchange-aligned candles at their true offset from a fractional detection time.
+    // Keep exchange-aligned candles at their true offset from a fractional signal time.
     const offsets = deltas(bars, bar => Math.round(bar.time * 1_000_000) - us);
     mk[tier] = {
       s: offsets.map(offset => offset / 1_000_000),
@@ -84,59 +78,25 @@ function observations(history, us, short) {
     const ms = (Math.round(trade.timeMs * 1000) - us) / 1000;
     points.push({ms, price: Number(trade.price), start: ms, extreme: Number(trade.price), trade: true});
   }
-  // Stable order gives priority to the last print, then the finest completed close.
-  return points.sort((a, b) => a.ms - b.ms);
-}
-
-function statistics(points, baseline, short, elapsed) {
-  const p0 = baseline.price;
-  const stats = {p0, coverage_s: Math.min(elapsed, DAY_MS, points.at(-1).ms) / 1000, short};
-  if (baseline.trade) stats.last_before_ms = baseline.ms;
-  else stats.last_close_ms = baseline.ms;
-  const post = points.filter(point => point.ms > 0 && point.ms <= elapsed);
-  for (const [period, duration] of Object.entries({"10s": 10000, "1m": 60000, "5m": 300000, "1h": 3600000, "24h": DAY_MS})) {
-    const last = post.findLast(point => point.ms <= duration);
-    if (!last || duration > elapsed || duration - last.ms >= 60000) continue;
-    if (duration >= 300000) {
-      stats["p_" + period] = last.price;
-    }
-    if (period === "5m") continue;
-    let peak;
-    for (const point of post) {
-      if (point.ms > duration) break;
-      // The high/low of a bar spanning time zero may predate the signal.
-      if (point.start < 0) continue;
-      if (!peak || (short ? point.extreme < peak.price : point.extreme > peak.price)) {
-        peak = {price: point.extreme, pct: (point.extreme / p0 - 1) * 100};
-      }
-      if (point.trade && point.price === peak.price && peak.at_ms == null) peak.at_ms = point.ms;
-    }
-    if (peak) stats["peak_" + period] = peak;
-  }
-  if (stats.peak_1h && stats.p_1h) stats.dd_from_peak_1h_pct = (stats.p_1h / stats.peak_1h.price - 1) * 100;
-  return stats;
+  return points;
 }
 
 export function makeChart(row, history, now = Date.now()) {
   if (!history) return null;
-  const us = anchorMicros(row);
+  const us = signalAnchorMicros(row);
   const t0 = Math.floor(us / 1000);
   const elapsed = (now * 1000 - us) / 1000;
   const short = row.action === "Delisting";
-  const points = observations(history, us, short);
-  const latest = points.findLast(point => point.ms <= 0);
-  if (!latest || !points.some(point => point.ms > 0 && point.ms <= elapsed)) return null;
-  // A candle close can repeat a print moments before the signal. Preserve the actual trade time.
-  const print = points.findLast(point => point.trade && point.ms <= 0);
-  const baseline = print && print.price === latest.price && latest.ms - print.ms <= 1000 ? print : latest;
-  const stats = statistics(points, baseline, short, elapsed);
+  const result = signalStatistics(observations(history, us, short), short, elapsed);
+  if (!result) return null;
+  const {baseline, stats} = result;
   const mk = encodeMarket(history, us, baseline);
   const resolution = history.resolutionSeconds ?? (mk.tr ? 0 : mk.a ? 1 : mk.b ? 10 : 60);
   return {
     tk: row.ticker, cex: row.exchange,
     type: row.market === "Roadmap" ? "Roadmap" : row.market ? row.market + " " + row.action.toLowerCase() : row.action,
     src: "candle-viewer", venue: history.venue, venueLabel: history.venueLabel, symbol: history.symbol,
-    anchor: row.detected_at ? "detection" : "telegram", t0, us, short, mk, stats, min_entry_ms: resolution * 1000,
+    anchor: signalAnchorKind(row), t0, us, short, mk, stats, min_entry_ms: resolution * 1000,
     encours: elapsed < DAY_MS, ...(elapsed < DAY_MS && {jusqua_ms: elapsed}),
     ...(history.incomplete && {incomplete: true}),
   };
@@ -147,7 +107,7 @@ if (import.meta.main) {
   async function lookup(line) {
     try {
       const row = JSON.parse(line);
-      const history = await readSignalHistory(row.ticker, anchorMicros(row) / 1000);
+      const history = await readSignalHistory(row.ticker, signalAnchorMicros(row) / 1000);
       return {chart: makeChart(row, history)};
     } catch (error) {
       return {error: "Could not load Candle Viewer history. " + error.message};
