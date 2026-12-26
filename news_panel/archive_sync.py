@@ -161,14 +161,18 @@ class ArchivePublisher:
         result = json.loads(content)
         path = f"signals/{_job_id(run_id)}.json"
         entries = []
-        keys = {row["chart_key"]: row for row in result.get("rows", []) if row.get("chart_key")}
+        references = {}
+        for row in result.get("rows", []):
+            for field, flag in (("chart_key", "chart_pending"), ("lbank_chart_key", "lbank_chart_pending")):
+                if key := row.get(field):
+                    references.setdefault(key, []).append((row, flag))
         pending = {}
-        if keys:
+        if references:
             root = Path(directory).resolve()
             changed = subprocess.check_output(
                 ["git", "ls-files", "--modified", "--others", "--", "*.json"], cwd=root, text=True,
             ).splitlines()
-            for key in sorted(keys):
+            for key in sorted(references):
                 if not re.fullmatch(r"[a-z0-9-]{1,120}", key):
                     raise ValueError("Invalid signal chart key.")
                 name = key + ".json"
@@ -178,7 +182,7 @@ class ArchivePublisher:
                 if name in changed:
                     data = chart.read_text(encoding="utf-8")
                     blob = {"path": "signal-charts/" + name, "mode": "100644", "type": "blob", "content": data}
-                    if keys[key].get("chart_pending"):
+                    if any(row.get(flag) for row, flag in references[key]):
                         pending[key] = (blob, json.loads(data))
                     else:
                         entries.append(blob)
@@ -197,7 +201,8 @@ class ArchivePublisher:
                         or saved.get("us") != chart["us"] or saved.get("tk") != chart["tk"]):
                     saved = None
                 if saved and not (saved.get("encours") or saved.get("incomplete")):
-                    keys[key].pop("chart_pending", None)
+                    for row, flag in references[key]:
+                        row.pop(flag, None)
                     revised = True
                 elif not saved or saved.get("stats", {}).get("coverage_s", 0) <= chart["stats"]["coverage_s"]:
                     files.append(blob)

@@ -214,8 +214,11 @@ const signalFilterFields = {"signal-exchange": "exchange", "signal-market": "mar
 const maxDurationMinutes = 24 * 60;
 const maxTakeProfitPercent = 300;
 const signalCalculationSliceMs = 8;
-const signalCharts = {session: null, mounted: new Map(), measurementsById: new Map(),
-  summaryFrame: null, calculation: null, exits: null};
+const signalCharts = {session: null, mounted: new Map(), measurementsById: new Map(), summaryFrame: null};
+// Each pair shares its controls, but has separate inputs, exits and in-flight calculations.
+const portfolio = {prefix: "signal"};
+const lbankPortfolio = {prefix: "signal-lbank"};
+const portfolios = [portfolio, lbankPortfolio];
 const signalCacheKey = "wirelog.listingSignals";
 // A table change invalidates every saved lookup, including the last-view snapshot.
 const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker", "ticker_count", "market",
@@ -224,7 +227,9 @@ const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker",
 const signalSchema = [signalHeaders, metricHeaders, signalFields, "chart_key"];
 const previousSignalSchema = [...signalSchema, defaultTickerLimit, "include_missing_charts", "coin_listing"];
 const startTimeSchema = [...previousSignalSchema, "feed_detection", "coin_listing_start"];
-const signalCacheVersion = JSON.stringify([...startTimeSchema, "subminute"]);
+const subminuteSchema = [...startTimeSchema, "subminute"];
+const previousSignalVersion = JSON.stringify(subminuteSchema);
+const signalCacheVersion = JSON.stringify([...subminuteSchema, "lbank"]);
 const previewSignalVersions = new Set([
   JSON.stringify([...signalSchema, "2"]),
   JSON.stringify([...signalSchema, defaultTickerLimit]),
@@ -240,8 +245,14 @@ let previousSignalRows = [];
 function validSignalRows(rows) {
   return Array.isArray(rows) && rows.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
     ["Listing", "Delisting"].includes(row.action) && signalFields.every(field => Object.hasOwn(row, field)) &&
+    (row.lbank_chart_key == null || (typeof row.lbank_chart_key === "string" && /^lb1-[a-z0-9-]{1,116}$/.test(row.lbank_chart_key))) &&
     ((row.exchange !== "Coinbase" && !Object.hasOwn(row, "chart_key")) ||
       (typeof row.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key))));
+}
+
+// Keep the last table visible. The next Load signals must check every old row for LBank.
+function savedSignalRows(rows, version) {
+  return version === previousSignalVersion ? rows.map(row => ({...row, lbank_chart_pending: true})) : rows;
 }
 
 function validSignalDuration(minutes) {
@@ -300,11 +311,14 @@ function mergeSignalRows(rows) {
         (!winner.detected_at || winner.detected_source || (!winner.newlistings_url && other.newlistings_url))) {
       const merged = {...winner, detected_at: other.detected_at, newlistings_url: other.newlistings_url};
       delete merged.detected_source;
-      if (winner.chart_key && winner.channel !== "coin_listing") {
-        delete merged.chart_key;
-        delete merged.chart_pending;
-        if (other.chart_key) merged.chart_key = other.chart_key;
-        if (other.chart_pending) merged.chart_pending = true;
+      if (winner.channel !== "coin_listing") {
+        for (const prefix of ["", "lbank_"]) {
+          if (!prefix && !winner.chart_key) continue;
+          for (const field of [prefix + "chart_key", prefix + "chart_pending"]) {
+            delete merged[field];
+            if (other[field]) merged[field] = other[field];
+          }
+        }
       }
       events.set(key, merged);
     } else {
@@ -327,7 +341,9 @@ function savedLookup(key, preview = false) {
     // Older lookups never verified the resolution of generated charts.
     return preview && validSignalRows(entry.rows) ? {...entry, rows: entry.rows.filter(row => !row.chart_key)} : null;
   }
-  if (entry?.version === signalCacheVersion && validSignalRows(entry.rows)) return entry;
+  if ([signalCacheVersion, previousSignalVersion].includes(entry?.version) && validSignalRows(entry.rows)) {
+    return {...entry, rows: savedSignalRows(entry.rows, entry.version)};
+  }
   if (preview) return null;
   signalLookups.delete(key);
   try { localStorage.removeItem(key); } catch { /* Storage is optional. */ }
@@ -363,7 +379,8 @@ function restoreLocalSignals() {
   const saved = (latest?.savedAt || 0) > (tab?.savedAt || 0) ? latest : tab;
   if (!Number.isSafeInteger(saved?.requested) || saved.requested < 1 || !Array.isArray(saved.rows)) return;
   if (signals.result && (!saved.savedAt || signals.result.savedAt >= saved.savedAt)) return;
-  if (saved.version === signalCacheVersion && validSignalRows(saved.rows)) {
+  if ([signalCacheVersion, previousSignalVersion].includes(saved.version) && validSignalRows(saved.rows)) {
+    saved.rows = savedSignalRows(saved.rows, saved.version);
     signals.result = saved;
     signals.tickerLimit = saved.tickerLimit || defaultTickerLimit;
     signals.includeMissingCharts = saved.includeMissingCharts !== false;
@@ -404,8 +421,8 @@ function signalCoinKey(row) {
   return `${signalPost(row)}/${row.ticker}`;
 }
 
-function signalMeasurementKey(row) {
-  return (row.chart_key || signalCoinKey(row)) + "/" + signalStart(row);
+function signalMeasurementKey(row, key = row.chart_key) {
+  return (key || signalCoinKey(row)) + "/" + signalStart(row);
 }
 
 function matchesTickerPosition(row, selection) {
@@ -569,14 +586,14 @@ function recordShadowExits(stops, {chart, timeoutProfit}, {delayMs, deadlineMs},
   if (Number.isFinite(timeoutProfit)) recordTrailingExits(stops, trade, timeoutProfit, "timeout");
 }
 
-async function showTrailingChart() {
-  const exits = signalCharts.exits;
+async function showTrailingChart(group) {
+  const {exits, prefix} = group;
   if (!exits) return;
   const {trailing, duration, displayedCount} = exits;
   const seconds = signals.trailingSeconds;
   const byInterval = trailing[signals.trailingSource];
-  const plot = byId("signal-trailing-plot");
-  const summary = byId("signal-trailing-summary");
+  const plot = byId(prefix + "-trailing-plot");
+  const summary = byId(prefix + "-trailing-summary");
   if (!byInterval[seconds]) {
     plot.textContent = "";
     summary.textContent = "Calculating trailing stops…";
@@ -588,7 +605,7 @@ async function showTrailingChart() {
       recordShadowExits(returns, trade, exits, seconds);
       if (performance.now() >= yieldAt) {
         await yieldToBrowser();
-        if (signalCharts.exits !== exits || exits.pendingInterval !== seconds) return;
+        if (group.exits !== exits || exits.pendingInterval !== seconds) return;
         yieldAt = performance.now() + signalCalculationSliceMs;
       }
     }
@@ -608,27 +625,35 @@ async function showTrailingChart() {
   const sampling = signals.trailingSource === "shadows"
     ? `Each ${interval} candle tests the active stop before updating it from the high or low. Hits exit at the stop price.`
     : `Stops update at each ${interval} close after entry.`;
-  summary.textContent = `${rule} ${sampling} Open trades close after ${duration}. ` +
-    `Each point shows the ${signals.profitMethod} return before fees for trades with a priced exit.`;
+  const source = signals.trailingSource === "shadows" ? "highs and lows" : "closes";
+  summary.textContent = group === lbankPortfolio
+    ? `Stops use ${source} from LBank data grouped into ${interval} intervals after entry.`
+    : `${rule} ${sampling} Open trades close after ${duration}. ` +
+      `Each point shows the ${signals.profitMethod} return before fees for trades with a priced exit.`;
   renderSignalTrailingProfitChart(plot, stops.map(signalProfitPoint), displayedCount, signals.profitMethod, signals.trailingBasis);
 }
 
-function showTakeProfitChart() {
-  if (!signalCharts.exits) return;
-  const {trades, duration} = signalCharts.exits;
+function showTakeProfitChart(group) {
+  const {exits, prefix} = group;
+  if (!exits) return;
+  const {trades, duration} = exits;
   const source = signals.tpSource === "close" ? "1-second closes" : "candle highs and lows";
-  byId("signal-tp-summary").textContent = `Targets use ${source} after entry. Each trade closes at its target or ${duration} after entry. ` +
-    `Each point shows the ${signals.profitMethod} return before fees across participating coins.`;
-  renderSignalTakeProfitChart(byId("signal-tp-plot"), signalTakeProfitPoints(trades), signals.profitMethod);
+  byId(prefix + "-tp-summary").textContent = group === lbankPortfolio
+    ? `Targets use ${source} after entry. Each target includes only coins with a priced exit.`
+    : `Targets use ${source} after entry. Each trade closes at its target or ${duration} after entry. ` +
+      `Each point shows the ${signals.profitMethod} return before fees across participating coins.`;
+  renderSignalTakeProfitChart(byId(prefix + "-tp-plot"), signalTakeProfitPoints(trades), signals.profitMethod);
 }
 
-function showTargetAndStopCharts() {
+function showTargetAndStopCharts(groups = portfolios) {
   if (!signals.visibleRows.length) return;
   const label = signals.profitMethod === "median" ? "Median" : "Average";
   byId("signal-tp-heading").textContent = `${label} profit by take-profit target`;
   byId("signal-trailing-heading").textContent = `${label} profit by trailing stop`;
-  showTakeProfitChart();
-  showTrailingChart();
+  for (const group of groups) {
+    showTakeProfitChart(group);
+    showTrailingChart(group);
+  }
 }
 
 function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops) {
@@ -657,16 +682,17 @@ function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops) {
   return peak;
 }
 
-async function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
-  const plot = byId("signal-profit-plot");
-  const summary = byId("signal-profit-summary");
-  const tpPlot = byId("signal-tp-plot");
-  const tpSummary = byId("signal-tp-summary");
-  const trailingPlot = byId("signal-trailing-plot");
-  const trailingSummary = byId("signal-trailing-summary");
+async function updateSignalProfitCharts(group, measurements, delayMs, durationMinutes) {
+  const {prefix} = group;
+  const plot = byId(prefix + "-profit-plot");
+  const summary = byId(prefix + "-profit-summary");
+  const tpPlot = byId(prefix + "-tp-plot");
+  const tpSummary = byId(prefix + "-tp-summary");
+  const trailingPlot = byId(prefix + "-trailing-plot");
+  const trailingSummary = byId(prefix + "-trailing-summary");
   const calculation = {};
-  signalCharts.calculation = calculation;
-  signalCharts.exits = null;
+  group.calculation = calculation;
+  group.exits = null;
   plot.textContent = tpPlot.textContent = trailingPlot.textContent = "";
   if (!measurements || !Number.isFinite(delayMs)) {
     summary.textContent = tpSummary.textContent = trailingSummary.textContent = measurements ? "Enter a valid trade delay." : "Loading chart data…";
@@ -674,6 +700,16 @@ async function updateSignalProfitCharts(measurements, delayMs, durationMinutes) 
   }
   if (!validSignalDuration(durationMinutes)) {
     summary.textContent = tpSummary.textContent = trailingSummary.textContent = "Enter a whole number of minutes from 1 to 1,440.";
+    return;
+  }
+  if (!measurements.length) {
+    let message = "No displayed signal is eligible for calculations.";
+    if (group === lbankPortfolio) {
+      message = signals.visibleRows.some(row => row.lbank_chart_pending && !row.lbank_chart_key)
+        ? "LBank history is missing for these signals. Choose Load signals to check again."
+        : "No displayed coins have eligible LBank trades or 1-second candles around the signal start.";
+    }
+    summary.textContent = tpSummary.textContent = trailingSummary.textContent = message;
     return;
   }
   const duration = durationMinutes === 1 ? "1 minute" : `${number(durationMinutes)} minutes`;
@@ -695,14 +731,14 @@ async function updateSignalProfitCharts(measurements, delayMs, durationMinutes) 
     }
     if (performance.now() >= yieldAt) {
       await yieldToBrowser();
-      if (signalCharts.calculation !== calculation) return;
+      if (group.calculation !== calculation) return;
       yieldAt = performance.now() + signalCalculationSliceMs;
     }
   }
   if (!trades.length) {
-    summary.textContent = tpSummary.textContent = trailingSummary.textContent = measurements.length
-      ? `No eligible signal has both an entry price and a later price within ${duration}.`
-      : "No displayed signal is eligible for calculations.";
+    const hint = group === lbankPortfolio && delayMs < 1000 ? " For 1-second candles, use a delay of at least 1,000 ms." : "";
+    summary.textContent = tpSummary.textContent = trailingSummary.textContent =
+      `No eligible signal has both an entry price and a later price within ${duration}.` + hint;
     return;
   }
 
@@ -712,23 +748,40 @@ async function updateSignalProfitCharts(measurements, delayMs, durationMinutes) 
   summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} ${unit} with entry and exit data. ` +
     "Each second averages trades with an exit price.";
   renderSignalProfitChart(plot, points, delayMs, signals.visibleRows);
-  signalCharts.exits = {trades, trailing: {close: closeStops, shadows: {}}, delayMs, deadlineMs, duration, displayedCount: measurements.length};
-  showTargetAndStopCharts();
+  group.exits = {trades, trailing: {close: closeStops, shadows: {}}, delayMs, deadlineMs, duration, displayedCount: measurements.length};
+  showTargetAndStopCharts([group]);
 }
 
 function cancelSignalSummaries() {
   if (signalCharts.summaryFrame != null) cancelAnimationFrame(signalCharts.summaryFrame);
   signalCharts.summaryFrame = null;
-  signalCharts.calculation = null;
-  signalCharts.exits = null;
+  for (const group of portfolios) {
+    group.calculation = null;
+    group.exits = null;
+  }
+}
+
+function eligibleSignalRows() {
+  return signals.visibleRows
+    .filter(row => !(row.exchange === "Upbit" && row.action === "Listing" && row.ticker?.toUpperCase() === "RITUAL"));
+}
+
+function updateLbankProfits(rows) {
+  const prices = rows.map(row => {
+    if (row.lbank_chart_key) return signalCharts.measurementsById.get(signalMeasurementKey(row, row.lbank_chart_key));
+    const primary = signalCharts.measurementsById.get(signalMeasurementKey(row));
+    return primary === undefined ? undefined : primary?.lbank ?? null;
+  });
+  // Missing LBank markets don't participate in any return or trade count.
+  const settled = prices.includes(undefined) ? null : prices.filter(Boolean);
+  updateSignalProfitCharts(lbankPortfolio, settled, signals.delayMs, signals.durationMinutes);
 }
 
 function updateSignalSummaries() {
   cancelSignalSummaries();
   const groups = new Map(Object.values(peakColumns).map(period => [period, []]));
-  const measurements = signals.visibleRows
-    .filter(row => !(row.exchange === "Upbit" && row.action === "Listing" && row.ticker?.toUpperCase() === "RITUAL"))
-    .map(row => signalCharts.measurementsById.get(signalMeasurementKey(row)));
+  const rows = eligibleSignalRows();
+  const measurements = rows.map(row => signalCharts.measurementsById.get(signalMeasurementKey(row)));
   const allTimes = [];
   for (const measurement of measurements) {
     if (!measurement) continue;
@@ -738,7 +791,8 @@ function updateSignalSummaries() {
   const settled = measurements.includes(undefined) ? null : measurements;
   updatePeakMedian("signal-peak", allTimes, settled);
   for (const [period, times] of groups) updatePeakMedian(`signal-peak-${period}`, times, settled);
-  updateSignalProfitCharts(settled, signals.delayMs, signals.durationMinutes);
+  updateSignalProfitCharts(portfolio, settled, signals.delayMs, signals.durationMinutes);
+  updateLbankProfits(rows);
 }
 
 function updateSignalMetrics(detail, metrics, state = "unavailable", reset = false) {
@@ -816,6 +870,15 @@ function signalTable(rows) {
       </select>
     </label>`;
   }
+  function chartPlots(chart) {
+    const main = "signal-" + chart, lbank = "signal-lbank-" + chart;
+    return `<p id="${main}-summary" class="caption"></p><div id="${main}-plot" class="profit-chart-body"></div>
+      <section class="lbank-comparison" aria-labelledby="${main}-heading ${lbank}-heading">
+        <div class="lbank-header"><h3 id="${lbank}-heading">LBank only</h3>
+          <span class="caption">Millisecond trades and 1-second candles</span></div>
+        <p id="${lbank}-summary" class="caption"></p><div id="${lbank}-plot" class="profit-chart-body"></div>
+      </section>`;
+  }
   function summary(prefix, label, title) {
     return `<p title="${title}">${label}<br>
       <strong id="${prefix}-median">—</strong> · <span id="${prefix}-count">0 peak times</span><br>
@@ -845,14 +908,14 @@ function signalTable(rows) {
       </select>
     </label>
     ${candleSource("trailing", signals.trailingSource)}</div></div>
-    <p id="signal-trailing-summary" class="caption"></p><div id="signal-trailing-plot"></div></section>
+    ${chartPlots("trailing")}</section>
     <section class="panel signal-profit-chart" aria-labelledby="signal-profit-heading">
     <div class="panel-head"><h2 id="signal-profit-heading">Portfolio profit by exit time</h2></div>
-    <p id="signal-profit-summary" class="caption"></p><div id="signal-profit-plot"></div></section>
+    ${chartPlots("profit")}</section>
     <section class="panel signal-profit-chart" aria-labelledby="signal-tp-heading">
     <div class="panel-head"><h2 id="signal-tp-heading">Profit by take-profit target</h2>
     <div class="profit-chart-controls">${candleSource("tp", signals.tpSource)}</div></div>
-    <p id="signal-tp-summary" class="caption"></p><div id="signal-tp-plot"></div></section>`;
+    ${chartPlots("tp")}</section>`;
 }
 
 function matchesSignalExchange(exchange, selection) {
@@ -948,6 +1011,20 @@ function preloadSignalCharts(rows) {
     const mounted = signalCharts.mounted.get(byId(`signal-chart-${index}`));
     if (mounted && "measurement" in mounted) return;
     recordSignalMeasurement(index, measurement);
+  });
+  if (signal.aborted || !rows.some(row => row.lbank_chart_key)) return;
+  // Load these behind the main charts. Supplemental requests must not block or
+  // restart the main calculation when they finish.
+  let changed = false;
+  window.wirelogSignalChart.preloadLbank(rows, signal, (index, measurement) => {
+    if (signal.aborted) return;
+    const row = rows[index];
+    const key = signalMeasurementKey(row, row.lbank_chart_key);
+    if (signalCharts.measurementsById.get(key) === measurement) return;
+    signalCharts.measurementsById.set(key, measurement);
+    changed = true;
+  }).then(() => {
+    if (changed && !signal.aborted && signalCharts.summaryFrame == null) updateLbankProfits(eligibleSignalRows());
   });
 }
 
@@ -1093,9 +1170,9 @@ async function signalsPage(version) {
       if (previewSignalVersions.has(saved?.query?.schema) && validSignalRows(saved.rows)) {
         previousSignalRows = saved.rows.filter(row => !row.chart_key);
       }
-      if (saved && saved.query?.schema === signalCacheVersion && validSignalRows(saved.rows)) {
+      if ([signalCacheVersion, previousSignalVersion].includes(saved?.query?.schema) && validSignalRows(saved.rows)) {
         const {runId, query} = saved;
-        const rows = mergeSignalRows(saved.rows);
+        const rows = mergeSignalRows(savedSignalRows(saved.rows, query.schema));
         signals.count = String(query.count || signalPostCount(rows) || 20);
         signals.exchange = query?.exchange || "";
         signals.market = query?.market || "";
@@ -1179,7 +1256,7 @@ async function loadSignals() {
   const preview = cached ? [] : cachedSignalPreview(count);
   const cachedCount = signalPostCount(rows);
   // Revisit recent posts until their generated charts have finished collecting.
-  const refreshCharts = rows.some(row => row.chart_pending);
+  const refreshCharts = rows.some(row => row.chart_pending || row.lbank_chart_pending);
   const pending = {key, count, refreshCharts};
   signals.pending = pending;
   // Older caches have no exhaustion flag. Check their history once in the background.
@@ -1571,13 +1648,13 @@ document.addEventListener("change", event => {
   } else if (input.id === "signal-tp-source") {
     signals.tpSource = input.value === "close" ? "close" : "shadows";
     cacheSignals();
-    showTakeProfitChart();
+    portfolios.forEach(showTakeProfitChart);
   } else if (["signal-trailing-interval", "signal-trailing-basis", "signal-trailing-source"].includes(input.id)) {
     if (input.id === "signal-trailing-interval") signals.trailingSeconds = input.value === "1" ? 1 : 60;
     else if (input.id === "signal-trailing-source") signals.trailingSource = input.value === "close" ? "close" : "shadows";
     else signals.trailingBasis = input.value === "profit" ? "profit" : "price";
     cacheSignals();
-    showTrailingChart();
+    portfolios.forEach(showTrailingChart);
   } else if (input.id === "signal-delay" || input.id === "signal-duration") {
     if (input.reportValidity()) cacheSignals();
   } else if (input.dataset.choice) choose(input);

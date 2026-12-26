@@ -33,7 +33,7 @@ function deferred() {
 }
 
 async function openPanel(isHosted, storage, request, preloadRow = () => {}, mountChart = () => {},
-    {latestSignals = async () => null, localStore = new Map(), timing = {}} = {}) {
+    {latestSignals = async () => null, localStore = new Map(), timing = {}, preloadLbank = assert.fail} = {}) {
   const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [], mounts = [];
   let scroller;
   const location = {hash: "#signals"};
@@ -84,6 +84,7 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
   });
   vm.runInContext(chartScript, context);
   window.wirelogSignalChart = {
+    preloadLbank,
     preload(rows, signal, report) {
       preloads.push({rows, signal, report});
       return Promise.allSettled(rows.map((row, i) => preloadRow(row, measurement => report(i, measurement), signal)));
@@ -380,7 +381,7 @@ for (const hosted of [false, true]) {
 
 test("the former two-coin archive supplies a preview of position two only", async () => {
   const {schema} = await openPanel(false, new Map());
-  const previous = JSON.parse(schema).slice(0, -5);
+  const previous = JSON.parse(schema).slice(0, -6);
   previous[previous.length - 1] = "2";
   const saved = {runId: "11", query: {schema: JSON.stringify(previous), count: 300}, rows: bithumbCoins};
   const check = deferred();
@@ -397,8 +398,8 @@ test("the former two-coin archive supplies a preview of position two only", asyn
   assert.equal(field("signals-results").innerHTML, "");
 });
 
-for (const [feature, offset] of [["generated charts for all exchanges", -5], ["Coin Listing", -4],
-  ["feed detection", -3], ["Coin Listing announcement times", -2], ["subminute filtering", -1]]) {
+for (const [feature, offset] of [["generated charts for all exchanges", -6], ["Coin Listing", -5],
+  ["feed detection", -4], ["Coin Listing announcement times", -3], ["subminute filtering", -2]]) {
   test(`a hosted lookup predating ${feature} supplies a preview without its cursors`, async () => {
     const {schema} = await openPanel(false, new Map());
     const previous = JSON.stringify(JSON.parse(schema).slice(0, offset));
@@ -415,6 +416,21 @@ for (const [feature, offset] of [["generated charts for all exchanges", -5], ["C
     assert.equal(path, "/api/signals?count=300&action=Listing");
   });
 }
+
+test("the last pre-LBank table is visible but its first refresh checks all coins for LBank", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const previous = JSON.stringify(JSON.parse(schema).slice(0, -1));
+  const saved = {runId: "20", query: {schema: previous, action: "Listing", count: 2}, rows: [row, roadmap]};
+  let path;
+  const panel = await openPanel(true, new Map(), async url => {
+    path = url;
+    return {rows: [row, roadmap]};
+  }, undefined, undefined, {latestSignals: async () => saved});
+  assert.equal(panel.preloads[0].rows.length, 2);
+  panel.document.getElementById("signal-count").value = "2";
+  await panel.submit();
+  assert.equal(path, "/api/signals?count=2&action=Listing");
+});
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
   const {schema} = await openPanel(false, new Map());
@@ -775,6 +791,71 @@ async function preloadMeasurement(doc) {
   await window.wirelogSignalChart.preload([row], new AbortController().signal, (_, data) => { measurement = data; });
   return measurement;
 }
+
+test("each profit chart is followed by the same calculation using only eligible LBank prices", async () => {
+  const rows = [row, {...row, ticker: "B", ticker_position: 2, lbank_chart_key: "lb1-listing-42-b"},
+    {...row, ticker: "C", id: 41, ticker_count: 1, exchange: "Bithumb"}];
+  const market = (v, gain, extra = {}) => preloadMeasurement({venue: v, stats: {p0: 100}, mk: {q: 1, v,
+    tr: {t: [-100000, 1000000, 60600000], p: [100, gain, 0]}, ...extra}});
+  const primary = await Promise.all([
+    market("lbank_spot", 10, {b: {s: [0], c: [180], h: [200], l: [50]}}),
+    market("binance_perp", 40), market("binance_spot", -50),
+  ]);
+  const extra = await market("lbank_perp", -20);
+  const ready = deferred();
+  const panel = await openPanel(true, new Map(), async () => ({rows}),
+    (item, report) => report(primary[rows.indexOf(item)]), undefined, {
+      async preloadLbank(items, signal, report) {
+        await ready.promise;
+        if (!signal.aborted) report(items.indexOf(rows[1]), extra.lbank);
+      },
+    });
+  const field = id => panel.document.getElementById(id);
+  const edit = (name, value) => panel.input({id: "signal-" + name, valueAsNumber: value, validity: {valid: true}});
+  const latest = (list, id) => list.findLast(chart => chart.container.id === "signal-" + id + "-plot");
+  field("signal-count").value = "2";
+  edit("duration", 1);
+  await panel.submit();
+  const table = field("signals-results").innerHTML;
+  assert.deepEqual([...table.matchAll(/id="signal-([\w-]+)-plot"/g)].map(match => match[1]),
+    ["trailing", "lbank-trailing", "profit", "lbank-profit", "tp", "lbank-tp"]);
+  assert.equal((table.match(/>LBank only</g) || []).length, 3);
+  const original = latest(panel.profitCharts, "profit");
+  assert.equal(original.points[10].tradeCount, 3);
+  assert.ok(Math.abs(original.points[10].profit - 0.7 / 3) < 1e-12);
+  assert.match(field("signal-lbank-profit-summary").textContent, /Loading/);
+  ready.resolve();
+  await flush();
+  assert.equal(latest(panel.profitCharts, "profit"), original);
+  const compare = latest(panel.profitCharts, "lbank-profit");
+  assert.deepEqual({...compare.points[10]}, {profit: -0.05, tradeCount: 2});
+  assert.match(field("signal-lbank-profit-summary").textContent, /2 of 2 coins/);
+  assert.deepEqual({...latest(panel.tpCharts, "lbank-tp").points[40]}, {profit: -0.05, tradeCount: 2});
+  assert.equal(latest(panel.tpCharts, "tp").points[40].tradeCount, 3);
+  assert.equal(latest(panel.trailingCharts, "lbank-trailing").displayedCount, 2);
+  assert.deepEqual({...latest(panel.trailingCharts, "lbank-trailing").points[50]}, {profit: -0.05, tradeCount: 2});
+  panel.change("signal-profit-method", "median");
+  panel.change("signal-tp-source", "close");
+  panel.change("signal-trailing-interval", "1");
+  panel.change("signal-trailing-source", "close");
+  panel.change("signal-trailing-basis", "profit");
+  for (const prefix of ["", "lbank-"]) {
+    assert.equal(latest(panel.tpCharts, prefix + "tp").method, "median");
+    const stop = latest(panel.trailingCharts, prefix + "trailing");
+    assert.equal(stop.method, "median");
+    assert.equal(stop.basis, "profit");
+  }
+  edit("delay", 1000);
+  edit("duration", 2);
+  assert.equal(latest(panel.profitCharts, "lbank-profit").delayMs, 1000);
+  assert.equal(latest(panel.profitCharts, "lbank-profit").points.length, 121);
+  panel.change("signal-exchange", "Bithumb");
+  for (const chart of ["profit", "tp", "trailing"]) {
+    assert.equal(field("signal-lbank-" + chart + "-plot").textContent, "");
+    assert.match(field("signal-lbank-" + chart + "-summary").textContent, /No displayed coins.*LBank/);
+  }
+  assert.equal(latest(panel.profitCharts, "profit").points[1].tradeCount, 0);
+});
 
 test("TP and trailing stops independently select closes or shadows for longs and shorts", async () => {
   for (const short of [false, true]) {

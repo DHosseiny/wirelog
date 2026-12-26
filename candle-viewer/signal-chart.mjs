@@ -92,13 +92,15 @@ export function makeChart(row, history, now = Date.now()) {
   const {baseline, stats} = result;
   const mk = encodeMarket(history, us, baseline);
   const resolution = history.resolutionSeconds ?? (mk.tr ? 0 : mk.a ? 1 : mk.b ? 10 : 60);
+  const collecting = elapsed < (row.lbank_only ? signalPeriodsMs["1h"] : DAY_MS);
   return {
     tk: row.ticker, cex: row.exchange,
     type: row.market === "Roadmap" ? "Roadmap" : row.market ? row.market + " " + row.action.toLowerCase() : row.action,
     src: "candle-viewer", venue: history.venue, venueLabel: history.venueLabel, symbol: history.symbol,
     anchor: signalAnchorKind(row), t0, us, short, mk, stats, min_entry_ms: resolution * 1000,
-    encours: elapsed < DAY_MS, ...(elapsed < DAY_MS && {jusqua_ms: elapsed}),
+    encours: collecting, ...(collecting && {jusqua_ms: elapsed}),
     ...(history.incomplete && {incomplete: true}),
+    ...(history.lbankUnavailable && {lbank_unavailable: true}),
   };
 }
 
@@ -107,7 +109,7 @@ if (import.meta.main) {
   async function lookup(line) {
     try {
       const row = JSON.parse(line);
-      const history = await readSignalHistory(row.ticker, signalAnchorMicros(row) / 1000);
+      const history = await readSignalHistory(row.ticker, signalAnchorMicros(row) / 1000, row.lbank_only === true);
       return {chart: makeChart(row, history)};
     } catch (error) {
       return {error: "Could not load Candle Viewer history. " + error.message};

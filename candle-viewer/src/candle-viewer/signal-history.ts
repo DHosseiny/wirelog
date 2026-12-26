@@ -16,6 +16,7 @@ export interface SignalHistory {
   tens: Candle[];
   minutes: Candle[];
   incomplete?: true;
+  lbankUnavailable?: true;
   resolutionSeconds?: number;
 }
 
@@ -56,7 +57,7 @@ function emptyHistory(exchange: Exchange, market: Market, symbol: string): Signa
 export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSnapshot = readFuturesSecondCandles) {
   const lbank = createCandleService(fetcher, clock, undefined, { allowSpotOpenOutsideRange: true });
 
-  return async function readHistory(input: string, anchorMs: number): Promise<SignalHistory | null> {
+  return async function readHistory(input: string, anchorMs: number, lbankOnly = false): Promise<SignalHistory | null> {
     // Telegram supplies a bare asset. The viewer also accepts a USDT pair, whose
     // suffix would silently turn a ticker such as SUSDT into a different asset.
     if (/USDT$/i.test(input)) return null;
@@ -109,9 +110,9 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
     }
 
     // Probe the announcement first so a busy pre-roll cannot exhaust the readers' page budgets.
-    async function probe(source: SignalHistory) {
+    async function probe(source: SignalHistory, to = target + 60) {
       let from = target - 60;
-      let window = await prints(source, from, target + 60).catch(() => undefined);
+      let window = await prints(source, from, to).catch(() => undefined);
       if (!window || (window.coveredTo !== undefined && window.coveredTo <= target && window.seconds.length)) {
         from = target - (window ? 2 : 10);
         window = await prints(source, from, target + 10).catch(error => {
@@ -119,7 +120,7 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
           throw error;
         });
       }
-      probed.set(source, { from, to: window.coveredTo ?? target + 60 });
+      probed.set(source, { from, to: window.coveredTo ?? to });
       source.seconds = window.seconds;
       if (window.trades.some(t => t.timeMs % 1000 !== 0)) source.trades = window.trades;
     }
@@ -138,40 +139,51 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
       if (!lbankFutures.minutes.length && lastMinute >= minute + 60) return;
       const later = lbankFutures.minutes.filter(bar => bar.time > target + 60 && Number(bar.volume) > 0).length;
       if (later >= 100) return;
-      await probe(lbankFutures).catch(() => undefined);
+      // The snapshot costs one request regardless of range. Keep later executions
+      // for LBank-only exits, where minute candles cannot extend the series.
+      const to = lbankOnly ? target + 3599 : target + 60;
+      await probe(lbankFutures, to).catch(() => undefined);
       if (later >= 50 || resolution(lbankFutures, anchorMs) <= 1) return;
-      lbankFutures.seconds = (await futuresSnapshot(lbankFutures.symbol, target - 60, target + 60, now)).filter(usable);
+      lbankFutures.seconds = (await futuresSnapshot(lbankFutures.symbol, target - 60, to, now)).filter(usable);
     }
 
-    await Promise.allSettled([probe(lbankSpot), recentFutures()]);
+    const probes = await Promise.allSettled([probe(lbankSpot), recentFutures()]);
     const candidates: SignalHistory[] = [lbankFutures, lbankSpot];
     const best = () => candidates.reduce((a, b) => resolution(b, anchorMs) < resolution(a, anchorMs) ? b : a);
-    if (resolution(best(), anchorMs) > 0) {
+    // Let a subsequent LBank-only lookup skip a verified miss, but retry failed probes.
+    const lbankUnavailable = !failedProbe && probes.every(r => r.status === "fulfilled") && resolution(best(), anchorMs) > 1;
+    if (lbankOnly) {
+      // The minute probe identifies the contract and rules out expired snapshots.
+      // Its prices must never qualify a market or contribute to a calculation.
+      lbankFutures.minutes = [];
+      if (probes.every(r => r.status === "rejected")) throw new AppError("Could not retrieve LBank signal history.");
+    } else if (resolution(best(), anchorMs) > 0) {
       // The archive's minute bars can span an earlier announcement and its 24-hour follow-up.
       const documents = await getListingDocuments(coin, target - 86_400, target + 72 * 60, fetcher);
       const references = documents.map(({ raw }) => decodeListingHistory(raw, coin, now))
         .filter(row => row !== undefined)
         .sort((a, b) => Number(b.venue.endsWith("_perp")) - Number(a.venue.endsWith("_perp")));
       candidates.push(...references);
-    }
-    if (resolution(best(), anchorMs) > 0) {
-      await Promise.allSettled([probe(binanceFutures), probe(binanceSpot)]);
-      candidates.push(binanceFutures, binanceSpot);
-    }
-    if (resolution(best(), anchorMs) > 1) {
-      const bars = await readBinanceCandles(coin, "spot", "1s", target - 60, target + 60, now, fetcher, 12_000).catch(() => []);
-      if (bars.length) {
-        binanceSpot.seconds = bars.filter(usable);
-        probed.set(binanceSpot, { from: target - 60, to: target + 60 });
+      if (resolution(best(), anchorMs) > 0) {
+        await Promise.allSettled([probe(binanceFutures), probe(binanceSpot)]);
+        candidates.push(binanceFutures, binanceSpot);
       }
-    }
-    if (resolution(best(), anchorMs) > 10) {
-      const results = await Promise.allSettled(direct.map(startMinutes));
-      if (results.every(r => r.status === "rejected")) throw new AppError("Could not retrieve signal market history.");
+      if (resolution(best(), anchorMs) > 1) {
+        const bars = await readBinanceCandles(coin, "spot", "1s", target - 60, target + 60, now, fetcher, 12_000).catch(() => []);
+        if (bars.length) {
+          binanceSpot.seconds = bars.filter(usable);
+          probed.set(binanceSpot, { from: target - 60, to: target + 60 });
+        }
+      }
+      if (resolution(best(), anchorMs) > 10) {
+        const results = await Promise.allSettled(direct.map(startMinutes));
+        if (results.every(r => r.status === "rejected")) throw new AppError("Could not retrieve signal market history.");
+      }
     }
     const selected = best();
     selected.resolutionSeconds = resolution(selected, anchorMs);
     if (!Number.isFinite(selected.resolutionSeconds)) return null;
+    if (lbankUnavailable) selected.lbankUnavailable = true;
     if (failedProbe && selected.resolutionSeconds > 0) selected.incomplete = true;
     if (selected.resolutionSeconds > 0) selected.trades = [];
     if (!direct.includes(selected)) return selected;
@@ -218,6 +230,10 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
       await Promise.all(windows);
       selected.trades.sort((a, b) => a.timeMs - b.timeMs);
       selected.seconds.sort((a, b) => a.time - b.time);
+    }
+    if (lbankOnly) {
+      await fillSeconds();
+      return selected;
     }
     const minuteWindow = (from: number, to: number) => from > to ? [] :
       extend(() => readMinutes(selected, from, to), bars => !bars.length);

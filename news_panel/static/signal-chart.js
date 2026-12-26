@@ -82,6 +82,7 @@ function profitPlotPath(profits, y, bucketSize) {
 }
 
 function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, initialIndex, tickIntervals = 4, formatTick, describe}) {
+  if (container.id?.startsWith("signal-lbank-")) sliderLabel = "LBank only · " + sliderLabel;
   const profitLabel = method === "median" ? "Median profit" : "Average profit";
   // Keep the inspected target or stop when switching profit methods or candle intervals.
   initialIndex ??= Number(container.querySelector(".profit-plot-area")?.getAttribute("aria-valuenow") ?? 0);
@@ -238,7 +239,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     return {points, elapsed};
   }
 
-  function chartProfitLookup(doc, moved) {
+  function chartProfitLookup(doc, moved, fineOnly = false) {
     const market = doc?.mk, unit = market?.q;
     if (!Number.isFinite(unit) || unit <= 0) return unavailablePrices;
 
@@ -281,8 +282,10 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }, Infinity, moved && (doc.short ? bars.l : bars.h));
       barExtremes.push({bars, volumes, step});
     }
-    let lastTradeMs;
-    readPrices(market.tr?.t, market.tr?.p, null, 0, (ms, price) => {
+    let firstTradeMs, lastTradeMs;
+    const tradeVolumes = fineOnly && !market.tr?.missingVolume ? market.tr?.v : null;
+    readPrices(market.tr?.t, market.tr?.p, tradeVolumes, 0, (ms, price) => {
+      firstTradeMs ??= ms;
       if (moved) moved.points.push({ms, price, start: ms, extreme: price, trade: true});
       if (ms === lastTradeMs) {
         const range = sameTimeTrades.get(ms);
@@ -310,7 +313,9 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const times = Float64Array.from(quotes.keys()).sort();
     const prices = times.map(time => quotes.get(time));
     quotes.clear();
-    const start = Math.max(0, times[0], doc.min_entry_ms || 0);
+    if (fineOnly && times[0] > 0) return unavailablePrices;
+    const minDelay = fineOnly && !(firstTradeMs <= 0 && lastTradeMs > 0) ? 1000 : 0;
+    const start = Math.max(minDelay, times[0], doc.min_entry_ms || 0);
     const coverage = doc.stats?.coverage_s;
     const end = Math.min(times.at(-1), Number.isFinite(coverage) ? coverage * 1000 : Infinity,
       doc.encours && Number.isFinite(doc.jusqua_ms) ? doc.jusqua_ms : Infinity);
@@ -466,10 +471,26 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     return {metrics, peakTimes};
   }
 
-  function prepareChart(doc, startUs, anchor) {
+  function lbankMeasurement(doc, moved) {
+    const {mk, short, min_entry_ms, encours, jusqua_ms} = doc;
+    const venue = mk?.v ?? doc.venue;
+    if (!["lbank_spot", "lbank_perp"].includes(venue) || (doc.venue && doc.venue !== venue) ||
+        min_entry_ms > 1000 || !(mk?.tr?.t?.length || mk?.a?.s?.length)) return null;
+    // pre, stats.p0 and the alignment's prior prices may be coarse closes. Use
+    // only the aligned fine observations to establish entry, exits and shadows.
+    const {firstUpdateMs, ...prices} = chartProfitLookup({
+      mk: {q: mk.q, tr: mk.trcut ? null : mk.tr, a: mk.a}, short, min_entry_ms, encours, jusqua_ms,
+      stats: {coverage_s: moved ? moved.elapsed / 1000 : doc.stats?.coverage_s},
+    }, null, true);
+    return firstUpdateMs > 0 ? {...prices, short: Boolean(short)} : null;
+  }
+
+  function prepareChart(doc, startUs, anchor, lbankOnly) {
+    const moved = startUs != null ? alignStart(doc, startUs, anchor) : null;
+    const lbank = lbankMeasurement(doc, moved);
+    if (lbankOnly) return {measurement: lbank};
     const minuteOnly = doc.min_entry_ms === 60000 || Boolean(doc.mk?.d && !doc.mk.tr?.t?.length &&
       !barSteps.some(([tier, step]) => step < 60 && doc.mk[tier]?.s?.length));
-    const moved = startUs != null ? alignStart(doc, startUs, anchor) : null;
     const {firstUpdateMs = Infinity, ...prices} = chartProfitLookup(doc, moved);
     // The panel and the embedded chart both read these stats, which can repeat the detection price.
     if (doc.mk && doc.stats) {
@@ -482,7 +503,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     }
     return {
       json: JSON.stringify(doc).replaceAll("<", "\\u003c"),
-      measurement: {...chartMeasurement(doc), ...prices, short: Boolean(doc.short), minuteOnly},
+      measurement: {...chartMeasurement(doc), ...prices, short: Boolean(doc.short), minuteOnly, lbank},
     };
   }
 
@@ -523,7 +544,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
         running++;
         json(job.slug).then(doc => {
           // Keep the published JSON as inert text until the frame needs it.
-          const result = doc && prepareChart(doc, job.startUs, job.anchor);
+          const result = doc && prepareChart(doc, job.startUs, job.anchor, job.lbankOnly);
           if (doc && !doc.encours && !doc.incomplete && !signal.aborted) {
             completed.set(job.key, result);
             if (completed.size > 200) completed.delete(completed.keys().next().value);
@@ -536,16 +557,17 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }
     }
 
-    async function data(slug, row, foreground = false) {
+    async function data(slug, row, {foreground = false, lbankOnly = false} = {}) {
       signal.throwIfAborted();
       // Other feeds without a confirmed time keep the provider's original clock.
       const startUs = row.start_at || row.channel === "coin_listing" || row.detected_at ? signalAnchorMicros(row) : null;
       const anchor = signalAnchorKind(row);
-      const key = startUs == null ? slug : `${slug}/${anchor}/${startUs}`;
+      const source = lbankOnly ? "lbank/" + slug : slug;
+      const key = startUs == null ? source : `${source}/${anchor}/${startUs}`;
       if (completed.has(key)) return completed.get(key);
       let job = charts.get(key);
       if (!job) {
-        job = {slug, key, startUs, anchor};
+        job = {slug, key, startUs, anchor, lbankOnly};
         job.promise = new Promise((resolve, reject) => {
           job.resolve = resolve;
           job.reject = reject;
@@ -569,15 +591,21 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     return {signal, data};
   }
 
-  function preload(rows, signal, onMeasurement) {
+  function preload(rows, signal, onMeasurement, lbankOnly = false) {
     if (signal.aborted) return;
     if (current?.signal !== signal) current = chartSession(signal);
     const session = current;
     return Promise.allSettled(rows.map(async (row, index) => {
-      const slug = chartId(row);
-      const data = slug && await session.data(slug, row).catch(() => null);
+      const key = row?.lbank_chart_key;
+      if (lbankOnly && !(typeof key === "string" && /^lb1-[a-z0-9-]{1,116}$/.test(key))) return;
+      const slug = lbankOnly ? "viewer-" + key : chartId(row);
+      const data = slug && await session.data(slug, row, {lbankOnly}).catch(() => null);
       if (!signal.aborted) onMeasurement?.(index, data?.measurement ?? null);
     }));
+  }
+
+  function preloadLbank(rows, signal, onMeasurement) {
+    return preload(rows, signal, onMeasurement, true);
   }
 
   async function mount(container, row, signal, foreground = true, onMeasurement) {
@@ -593,7 +621,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const provider = slug.startsWith("viewer-") ? "Candle Viewer" : "CryptoListing.ws";
     container.textContent = `Loading ${provider} chart…`;
     const session = current ?? chartSession(signal);
-    const data = await session.data(slug, row, foreground);
+    const data = await session.data(slug, row, {foreground});
     signal.throwIfAborted();
     session.signal.throwIfAborted();
     onMeasurement?.(data?.measurement ?? null);
@@ -625,5 +653,5 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     container.replaceChildren(frame);
   }
 
-  window.wirelogSignalChart = {preload, mount};
+  window.wirelogSignalChart = {preload, preloadLbank, mount};
 })();

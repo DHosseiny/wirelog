@@ -73,7 +73,7 @@ def chart_index(*listings, day="2026-11-13"):
     return {f"{listing}-{day}": [12.4, 54000, 0] for listing in listings}
 
 
-def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None, coin_listing=None):
+def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None, coin_listing=None, *, lbank=False):
     calls = SimpleNamespace(chart_index=0, upbit_catalog=0, chart_catalog=0, charts={},
                             cursors=[], delisting_cursors=[], coin_cursors=[], listing_searches=[])
     if index is None:
@@ -118,6 +118,8 @@ def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None,
         return SimpleNamespace(content=result.encode("utf-8"))
 
     monkeypatch.setattr(signals.HTTP, "get", get)
+    if not lbank:
+        monkeypatch.setattr(SignalCharts, "attach_lbank", lambda self, rows: None)
     return calls
 
 
@@ -480,6 +482,67 @@ def test_exchange_without_compatible_charts_skips_telegram_history(monkeypatch):
 def viewer_chart(row, **extra):
     anchor = datetime.fromisoformat(row.get("start_at") or row["detected_at"] or row["timestamp"])
     return {"tk": row["ticker"], "us": round(anchor.timestamp() * 1_000_000), "mk": {"q": 0.001}, **extra}
+
+
+def test_published_rows_have_independent_cached_lbank_histories_even_with_generated_rows_off(tmp_path, monkeypatch):
+    calls = mock_feeds(monkeypatch, {None: page(message(3, "$ONE, $TWO listed on Upbit spot"))},
+                       chart_index("upbit-spot-listing-one", "upbit-spot-listing-two"), lbank=True)
+    calls.charts["upbit-spot-listing-one-2026-11-13"] = {
+        "us": 1794545202123456, "mk": {"v": "binance_perp", "q": 1, "tr": {"t": [1]}}}
+    lookups = []
+
+    def generate(self, rows, *, lbank_only):
+        assert lbank_only
+        for row in rows:
+            lookups.append(row["ticker"])
+            if row["ticker"] == "ONE":
+                assert row["detected_at"] == "2026-11-13T04:46:42.123456Z"
+                yield viewer_chart(row, mk={"v": "lbank_spot", "q": 1, "tr": {"t": [-10, 20], "p": [100, 5]}})
+            else:
+                yield None
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        for _ in range(2):
+            first, second = client.get("/api/signals?count=1&include_missing_charts=false").json()["rows"]
+            assert "chart_key" not in first and "chart_key" not in second
+            assert second["ticker"] == "TWO" and "lbank_chart_key" not in second
+            assert first["lbank_chart_key"].startswith("lb1-listing-3-")
+            chart = client.get(f"/api/signal-charts/{first['lbank_chart_key']}.json").json()
+            assert chart["tk"] == "ONE" and chart["mk"]["v"] == "lbank_spot"
+    assert lookups == ["ONE", "TWO", "TWO"]
+
+
+def test_only_adds_lbank_when_the_primary_did_not_already_resolve_it(tmp_path, monkeypatch):
+    rows = [{"id": i, "timestamp": "2026-11-13T04:46:42Z", "ticker": ticker, "action": "Listing",
+             "market": "Spot", "exchange": "Coinbase", "detected_at": None}
+            for i, ticker in enumerate(["FINE", "OTHER", "MISS", "COARSE"], 1)]
+    checked = []
+
+    def generate(self, batch, *, lbank_only=False):
+        for row in batch:
+            name = row["ticker"]
+            if lbank_only:
+                checked.append(name)
+                if name == "COARSE":
+                    yield viewer_chart(row, mk={"v": "lbank_spot", "b": {"s": [0]}})
+                elif checked.count(name) == 2:
+                    yield None  # The snapshot rolled past the event. Keep the saved partial data.
+                else:
+                    yield viewer_chart(row, mk={"v": "lbank_perp", "a": {"s": [-1, 1]}}, encours=checked.count(name) == 1)
+            else:
+                market = "lbank_spot" if name == "FINE" else "binance_perp"
+                yield viewer_chart(row, mk={"v": market, "tr": {"t": [-1, 2]}}, lbank_unavailable=name == "MISS")
+
+    monkeypatch.setattr(SignalCharts, "_generate", generate)
+    for i in range(4):
+        with SignalCharts(tmp_path) as viewer:
+            viewer.attach(rows)
+            viewer.attach_lbank(rows)
+        assert all(row["chart_key"].startswith("cb1-") for row in rows)
+        assert [row["ticker"] for row in rows if "lbank_chart_key" in row] == ["OTHER"]
+        assert bool(rows[1].get("lbank_chart_pending")) == (i < 2)
+    assert checked == ["OTHER", "COARSE", "OTHER", "COARSE", "OTHER", "COARSE", "COARSE"]
 
 
 def test_minute_only_charts_skip_coins_and_refill_posts_on_generation_and_cache_hit(tmp_path, monkeypatch):

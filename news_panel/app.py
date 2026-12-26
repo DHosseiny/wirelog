@@ -136,7 +136,7 @@ def create_app(root=None, sheets=None, adapters=None):
 
     @app.get("/api/signal-charts/{key}.json")
     def signal_chart(key: str):
-        if not re.fullmatch(r"cb1-(?:listing|delisting)-[1-9][0-9]*-[a-f0-9]{24}", key) or len(key) > 120:
+        if not re.fullmatch(r"(?:cb1|lb1)-(?:listing|delisting)-[1-9][0-9]*-[a-f0-9]{24}", key) or len(key) > 120:
             raise HTTPException(404, "Chart not found.")
         path = root / "signal-charts" / f"{key}.json"
         if not path.is_file():

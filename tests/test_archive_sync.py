@@ -184,6 +184,25 @@ def test_slow_signal_lookup_keeps_a_completed_chart_from_another_run(archive, tm
     assert json.loads(archive.session.files["signals/656.json"])["rows"] == [{"chart_key": "cb1-old"}]
 
 
+def test_lbank_charts_publish_and_finish_independently_of_primary_charts(archive, tmp_path, monkeypatch):
+    complete = b'{"tk":"ONE","us":123,"mk":{"v":"lbank_spot"},"stats":{"coverage_s":3600}}'
+    partial = b'{"tk":"ONE","us":123,"mk":{"q":1},"encours":true,"stats":{"coverage_s":2}}'
+    archive.session.files["signal-charts/lb1-old.json"] = complete
+    (tmp_path / "cb1-new.json").write_bytes(partial)
+    (tmp_path / "lb1-old.json").write_bytes(partial)
+    (tmp_path / "lb1-new.json").write_bytes(complete)
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output",
+                        lambda *args, **kwargs: "cb1-new.json\nlb1-old.json\nlb1-new.json\n")
+    rows = [{"chart_key": "cb1-new", "chart_pending": True, "lbank_chart_key": "lb1-old", "lbank_chart_pending": True},
+            {"lbank_chart_key": "lb1-new"}]
+    archive.publish_signals(json.dumps({"rows": rows}).encode(), "657", tmp_path)
+    files = archive.session.files
+    assert files["signal-charts/cb1-new.json"] == partial
+    assert files["signal-charts/lb1-old.json"] == files["signal-charts/lb1-new.json"] == complete
+    del rows[0]["lbank_chart_pending"]
+    assert json.loads(files["signals/657.json"])["rows"] == rows
+
+
 def test_rejects_invalid_paths(archive, tmp_path):
     save_job(tmp_path)
     with pytest.raises(ValueError, match="job ID"):

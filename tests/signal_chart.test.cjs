@@ -134,8 +134,80 @@ test("local Coinbase charts use measured trade times and hide candle-only peak t
   assert.equal(result.peakTimes["1h"], undefined);
   assert.equal(result.metrics[0].label, "Price at Telegram post");
   assert.ok(Math.abs(result.profitAt(8200, 600) - 0.04) < 1e-8);
+  assert.equal(result.lbank.profitAt(8200, 600), result.profitAt(8200, 600));
+  assert.equal(result.lbank.profitAt(300000, 600), null);
   assert.match(frame.title, /Candle Viewer/);
   assert.match(frame.srcdoc, /LBank Spot/);
+  controller.abort();
+});
+
+test("LBank uses its own fine baseline, updates, shadows and coverage on mixed charts", async () => {
+  const doc = {venue: "lbank_spot", stats: {p0: 200, coverage_s: 60}, mk: {
+    v: "lbank_spot", q: 1, pre: [0, 200],
+    tr: {t: [-500000, 1000000, 11500000], p: [100, 10, -10]},
+    a: {s: [1, 1], c: [115, 5], h: [130, -5], l: [95, 15]},
+    b: {s: [-10, 10], c: [200, 200], h: [200, 500], l: [100, -99]},
+    c: {s: [0], c: [500], h: [800]}, d: {s: [0], c: [600], h: [900]},
+  }};
+  const {api, controller} = renderer(() => Response.json(doc));
+  let chart;
+  await api.preload([row], controller.signal, (_, data) => { chart = data; });
+  assert.equal(chart.profitAt(10000), 1);
+  assert.equal(chart.takeProfitWindow(0, 60000).peakProfit, 3.5);
+  const {lbank} = chart;
+  assert.equal(lbank.short, false);
+  assert.equal(lbank.profitAt(499.999), null);
+  assert.equal(lbank.profitAt(500), 0.1);
+  assert.equal(lbank.profitAt(10000), 0.2);
+  assert.equal(lbank.profitAt(10000, 3000), null);
+  assert.equal(lbank.profitAt(12000, 10000), -20 / 120);
+  assert.equal(lbank.profitAt(12001), null);
+  assert.deepEqual({...lbank.takeProfitWindow(0, 60000)}, {peakProfit: 0.3, timeoutProfit: null});
+  assert.deepEqual(Array.from(lbank.shadowCandles(0, 60000, 60), c => [c.best, c.worst, c.close]),
+    [[0.3, -0.05, 0]]);
+  controller.abort();
+});
+
+test("LBank requires verified venue and fine prices spanning time zero", async () => {
+  const tr = {t: [-100000, 200000], p: [100, 10]};
+  for (const [source, fine] of [
+    [{venueLabel: "LBank Spot", cex: "LBank"}, {tr}],
+    [{venue: "binance_perp"}, {tr}],
+    [{venue: "binance_spot"}, {v: "lbank_spot", tr}],
+    [{venue: "lbank_spot"}, {v: "other_perp", tr}],
+    [{venue: "lbank_perp", min_entry_ms: 10000}, {tr}],
+    [{venue: "lbank_spot"}, {}],
+    [{venue: "lbank_spot"}, {tr, trcut: true}],
+    [{venue: "lbank_spot"}, {tr: {...tr, v: [1, -1]}}],
+    [{venue: "lbank_spot"}, {tr: {t: [100000, 200000], p: [100, 10]}}],
+    [{venue: "lbank_spot"}, {a: {s: [-1, 1], c: [100, 10], v: [1, -1]}}],
+  ]) {
+    const doc = {...source, stats: {p0: 100}, mk: {q: 1, pre: [-10, 100],
+      b: {s: [-10, 10], c: [100, 20]}, ...fine}};
+    const {api, controller} = renderer(() => Response.json(doc));
+    let chart;
+    await api.preload([row], controller.signal, (_, data) => { chart = data; });
+    assert.equal(chart.lbank, null);
+    assert.equal(chart.profitAt(10000, 10000), 0);
+    controller.abort();
+  }
+});
+
+test("LBank second closes on short charts use the feed clock and enforce the entry resolution", async () => {
+  const signal = {...row, detected_at: "2026-12-07T07:30:03.123456Z"};
+  const doc = {us: Date.parse(row.timestamp) * 1000, short: true, encours: true, jusqua_ms: 3000,
+    mk: {v: "lbank_perp", q: 1, a: {s: [-1, 1, 1, 1, 1], c: [100, 0, -10, -10, -10],
+      l: [100, 0, -20, -10, -10]}}};
+  const {api, controller} = renderer(() => Response.json(doc));
+  let chart;
+  await api.preload([signal], controller.signal, (_, data) => { chart = data; });
+  const {lbank} = chart;
+  assert.equal(lbank.short, true);
+  assert.equal(lbank.profitAt(1876.544, 999), null);
+  assert.equal(lbank.profitAt(1876.543, 1000), null);
+  assert.equal(lbank.profitAt(1876.544, 1000), 0.1);
+  assert.equal(lbank.profitAt(2876.545, 1000), null);
+  assert.deepEqual({...lbank.takeProfitWindow(1000, 2876.544)}, {peakProfit: 0.3, timeoutProfit: 0.2});
   controller.abort();
 });
 
@@ -413,6 +485,52 @@ test("overlapping preload batches share the queue, prioritize clicked rows and r
   assert.equal(calls.filter(path => path.endsWith("signal-chart.html.txt")).length, 1);
   assert.equal(calls.filter(path => path.startsWith("/charts/")).length, rows.length);
   assert.deepEqual(started.sort(), slugs.sort());
+});
+
+test("LBank supplements share the primary queue, deduplicate valid keys and leave published charts intact", async () => {
+  const rows = ["A", "B", "C"].map(ticker => ({...row, ticker}));
+  rows[0].lbank_chart_key = "lb1-listing-10-test";
+  rows[2].lbank_chart_key = "../invalid";
+  const release = [], primary = [], supplements = new Map();
+  const {api, controller, calls, container, frame} = renderer(() => new Promise(resolve => {
+    release.push(() => resolve(Response.json({venue: "binance_perp", stats: {p0: 123}})));
+  }), () => Response.json({
+    us: (Date.parse(row.timestamp) - 2000) * 1000, venue: "lbank_spot",
+    mk: {q: 1, tr: {t: [-1000, 100000], p: [100, 25]}},
+  }));
+  const main = api.preload(rows, controller.signal, (i, data) => { primary[i] = data; });
+  const second = api.preloadLbank([...rows, rows[0]], controller.signal, (i, data) => supplements.set(i, data));
+  await nextTurn();
+  assert.deepEqual(calls, rows.map(item => "/charts/" + chartSlug(item) + ".json"));
+  for (const resolve of release) resolve();
+  await Promise.all([main, second]);
+  assert.deepEqual([...supplements.keys()].sort(), [0, 3]);
+  assert.equal(supplements.get(0), supplements.get(3));
+  assert.equal(supplements.get(0).profitAt(99), 0.25);
+  assert.equal(primary[0].lbank, null);
+  await api.mount(container, rows[0], controller.signal);
+  assert.match(frame.srcdoc, /binance_perp/);
+  controller.abort();
+  await api.preloadLbank(rows, new AbortController().signal);
+  assert.deepEqual(calls.slice(3), ["/api/signal-charts/lb1-listing-10-test.json", "/project/static/signal-chart.html.txt"]);
+});
+
+test("hosted LBank supplements reject wrong venues and work even when the primary chart is unavailable", async () => {
+  const rows = ["lb1-good", "lb1-other", "lb1-missing"].map(lbank_chart_key => ({...row, lbank_chart_key}));
+  const {api, controller, window} = renderer(() => new Response(null, {status: 404}));
+  window.wirelogHosted = {signalChart: async key => key === "lb1-missing" ? null : ({
+    venue: key === "lb1-good" ? "lbank_perp" : "binance_spot", short: true,
+    mk: {q: 1, tr: {t: [-100000, 1100000], p: [100, -25]}},
+  })};
+  const primary = [], supplements = [];
+  await Promise.all([
+    api.preload(rows, controller.signal, (i, data) => { primary[i] = data; }),
+    api.preloadLbank(rows, controller.signal, (i, data) => { supplements[i] = data; }),
+  ]);
+  assert.deepEqual(primary, [null, null, null]);
+  assert.equal(supplements[0].profitAt(1000), 0.25);
+  assert.deepEqual(supplements.slice(1), [null, null]);
+  controller.abort();
 });
 
 test("reads every displayed metric from the chart file without a renderer", async () => {

@@ -17,6 +17,7 @@ interface Fixture {
   reference?: "trades" | "tens";
   failure?: "once" | "persistent";
   failFirstProbe?: boolean;
+  spotOutage?: boolean;
   recent?: boolean;
 }
 
@@ -31,6 +32,7 @@ function fixture(options: Fixture) {
     const rows = (offsets: number[], start: number, end: number) => offsets.map(ms => anchor + ms)
       .filter(ms => start <= ms && ms <= end);
     if (path.endsWith("trades.do")) {
+      if (options.spotOutage) return new Response(null, { status: 503 });
       if (options.failFirstProbe && requests.filter(p => p === path).length === 1) return new Response(null, { status: 503 });
       const data = rows(options.spot ?? [], Number(params.get("time")) + 1, now).slice(0, 500)
         .map((time, i) => ({ id: String(i), time, price: "2.375", qty: "5" }));
@@ -86,8 +88,42 @@ function fixture(options: Fixture) {
     return Response.json({ code: 200, data });
   };
   const read = createSignalHistory(fetcher, () => now, async () => []);
-  return { requests, lookup: () => read("CARDS", anchor) };
+  return { requests, lookup: (lbankOnly = false) => read("CARDS", anchor, lbankOnly) };
 }
+
+test("LBank-only lookups keep verified one-second prices even when other venues have finer trades", async () => {
+  const { lookup, requests } = fixture({ spot: [-1000, 0, 94_000], minutes: true, reference: "trades", binance: [-3, 10] });
+  const result = await lookup(true);
+  assert.equal(result?.venue, "lbank_spot");
+  assert.equal(result.resolutionSeconds, 1);
+  assert.deepEqual(result.seconds.map(bar => bar.time - target), [-1, 0, 94]);
+  assert.equal(result.trades.length + result.tens.length + result.minutes.length, 0);
+  assert.ok(requests.every(path => /\/(?:trades\.do|instrument|KLinelst|market\/trades)$/.test(path)));
+});
+
+test("LBank-only lookups preserve bundled futures prints and never extend them with minute prices", async () => {
+  const { lookup } = fixture({ recent: true, spot: [-29, 206], minutes: true,
+    futures: [-5000, -89, 46, 62_000, 80_000] });
+  const result = await lookup(true);
+  assert.equal(result?.venue, "lbank_perp");
+  assert.equal(result.symbol, "1000CARDSUSDT");
+  assert.equal(result.resolutionSeconds, 0);
+  assert.deepEqual(result.trades.map(t => t.timeMs - anchor), [-89, 46, 62_000]);
+  assert.equal(result.tens.length + result.minutes.length, 0);
+});
+
+test("a missing LBank market cannot fall back to minute bars, the archive or Binance", async () => {
+  const { lookup, requests } = fixture({ spot: [12], minutes: true, reference: "trades", binance: [-3, 10] });
+  assert.equal(await lookup(true), null);
+  assert.ok(requests.every(path => /\/(?:trades\.do|instrument|KLinelst|market\/trades)$/.test(path)));
+  assert.equal((await lookup())?.lbankUnavailable, true);
+  const recoverable = await fixture({ spotOutage: true, reference: "trades" }).lookup();
+  assert.equal(recoverable?.venue, "other_perp");
+  assert.equal(recoverable.lbankUnavailable, undefined);
+  const competing = await fixture({ spot: [-1000, 0], reference: "trades" }).lookup();
+  assert.equal(competing?.venue, "other_perp");
+  assert.equal(competing.lbankUnavailable, undefined);
+});
 
 test("LBank spot prints win, retain offsets and use only the selected instrument for all later windows", async () => {
   const { lookup, requests } = fixture({ spot: [-125_100, -29, 206, 576, 779, 94_003], minutes: true, failure: "once" });
@@ -170,4 +206,5 @@ test("missing and late histories return null while a complete service outage is 
     assert.equal(await read(ticker, anchor), null);
   }
   await assert.rejects(read("CARDS", anchor), /Could not retrieve signal market history/);
+  await assert.rejects(read("CARDS", anchor, true), /Could not retrieve LBank signal history/);
 });
