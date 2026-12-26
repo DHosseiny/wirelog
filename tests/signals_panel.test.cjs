@@ -32,27 +32,10 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-async function openPanel(isHosted, storage, request, mountChart = () => {}, preloadChart = () => {},
-    {latestSignals = async () => null, localStore = new Map()} = {}) {
-  const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [], background = [];
+async function openPanel(isHosted, storage, request, preloadRow = () => {}, mountChart = () => {},
+    {latestSignals = async () => null, localStore = new Map(), timing = {}} = {}) {
+  const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [], mounts = [];
   let scroller;
-  const rowHeight = 40;
-  class ResizeObserver {
-    constructor(notify) { this.notify = notify; this.controller = new AbortController(); }
-    observe(target) { target.addEventListener("resize", this.notify, {signal: this.controller.signal}); }
-    disconnect() { this.controller.abort(); }
-  }
-  function makeScroller() {
-    return Object.assign(new EventTarget(), {
-      scrollTop: 0, clientTop: 1, clientHeight: 8 * rowHeight, firstElementChild: new EventTarget(),
-      getBoundingClientRect() { return {top: 100}; },
-      rowTop(index) { return this.getBoundingClientRect().top + this.clientTop + (index + 1) * rowHeight - this.scrollTop; },
-      showThrough(rowNumber) {
-        this.scrollTop = Math.max(0, rowNumber * rowHeight - this.clientHeight + 1);
-        this.dispatchEvent(new Event("scroll"));
-      },
-    });
-  }
   const location = {hash: "#signals"};
   const document = {
     currentScript: {src: "http://localhost/static/signal-chart.js"},
@@ -63,12 +46,10 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
         const element = {id, dataset: {}, classList: {toggle() {}}, parentElement: {}};
         if (id === "signal-include-missing-charts") element.type = "checkbox";
         if (id.startsWith("signal-chart-")) {
-          const container = {dataset: {}, replaceChildren() {}};
-          const index = Number(id.slice("signal-chart-".length));
+          const container = {dataset: {}, replaceChildren(...children) { this.children = children; }};
           const metrics = Array.from({length: 9}, () => ({dataset: {state: "loading"}}));
-          const table = scroller;
           Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {
-            querySelectorAll: () => metrics, getBoundingClientRect: () => ({top: table.rowTop(index)}),
+            querySelectorAll: () => metrics,
           }});
         } else if (id === "signals-results") {
           element.querySelector = selector => selector === ".signal-scroll" ? scroller : null;
@@ -76,7 +57,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
             get() { return this.markup; },
             set(value) {
               this.markup = value;
-              scroller = makeScroller();
+              scroller = new EventTarget();
               for (const key of fields.keys()) if (key.startsWith("signal-chart-")) fields.delete(key);
               for (const [, name, text] of value.matchAll(/id="(signal-peak-(?:(?:10s|1m|1h|24h)-)?(?:median|count|profit))">([^<]+)</g)) {
                 document.getElementById(name).textContent = text;
@@ -90,9 +71,10 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     },
     body: {classList: {toggle() {}}},
   };
-  const window = {ResizeObserver, addEventListener() {}, getSelection: () => ({isCollapsed: true})};
+  const window = {addEventListener() {}, getSelection: () => ({isCollapsed: true})};
   if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request, latestSignals};
-  const context = vm.createContext({document, window, location, URL, URLSearchParams, TextEncoder, AbortController, ResizeObserver, clearTimeout, setTimeout: () => 0,
+  const context = vm.createContext({document, window, location, URL, URLSearchParams, TextEncoder, AbortController, clearTimeout, setTimeout: () => 0,
+    performance: {now: () => 0}, requestAnimationFrame: callback => callback(), ...timing,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
     sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val), removeItem: key => storage.delete(key)},
     localStorage: {get length() { return localStore.size; }, key: i => [...localStore.keys()][i] ?? null,
@@ -101,11 +83,16 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
       path === "/static/odaily-filters.json" ? null : await request(path)),
   });
   vm.runInContext(chartScript, context);
-  window.wirelogSignalChart = {mount: mountChart, preload(rows, signal, report) {
-    if (report) { background.push({rows, signal, report}); return; }
-    preloads.push({rows, signal});
-    return preloadChart(rows, signal);
-  }};
+  window.wirelogSignalChart = {
+    preload(rows, signal, report) {
+      preloads.push({rows, signal, report});
+      return Promise.allSettled(rows.map((row, i) => preloadRow(row, measurement => report(i, measurement), signal)));
+    },
+    mount(container, row, signal, foreground, report) {
+      mounts.push({container, row, signal, foreground, report});
+      return mountChart(container, row, signal, foreground, report);
+    },
+  };
   vm.runInContext(script, context);
   const profitCharts = [], tpCharts = [], trailingCharts = [];
   context.renderSignalProfitChart = (container, points, delayMs) => {
@@ -121,7 +108,7 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
     trailingCharts.push({container, points, displayedCount, method, basis});
   };
   await flush();
-  return {main, document, location, copied, preloads, background, profitCharts, tpCharts, trailingCharts,
+  return {main, document, location, copied, preloads, mounts, profitCharts, tpCharts, trailingCharts,
     navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
@@ -132,11 +119,11 @@ async function openPanel(isHosted, storage, request, mountChart = () => {}, prel
 }
 
 test("a minute-only chart discovered during loading leaves the table and calculations", async () => {
-  const mount = async (_, signalRow, signal, expanded, report) => {
+  const preload = async (signalRow, report, signal) => {
     await flush();
     if (!signal.aborted) report({minuteOnly: signalRow === roadmap, peakTimes: {"10s": 500}});
   };
-  const panel = await openPanel(true, new Map(), async () => ({rows: [row, roadmap]}), mount);
+  const panel = await openPanel(true, new Map(), async () => ({rows: [row, roadmap]}), preload);
   panel.document.getElementById("signal-count").value = "2";
   await panel.submit();
   await flush();
@@ -261,7 +248,7 @@ test("ticker positions select independent rows and calculations or the first pai
     queries.push(query);
     const matches = bithumbCoins.filter(r => !query.ticker_limit || r.ticker_position === Number(query.ticker_limit));
     return {rows: query.cached_count ? [] : matches};
-  }, (_, data, signal, foreground, report) => reports.set(data.ticker, report));
+  }, (data, report) => reports.set(data.ticker, report));
   const field = id => panel.document.getElementById(id);
   const picker = field("signal-ticker-limit");
   assert.equal(picker.value, "first_two");
@@ -493,7 +480,7 @@ function chartControl(panel, index) {
 test("chart metrics show native labels, values, direction and supporting text only on their own row", async () => {
   const rows = Array.from({length: 21}, (_, i) => ({...row, id: 100 - i, exchange: i === 1 ? "Binance" : "Upbit"}));
   const reports = new Map();
-  const panel = await openPanel(false, new Map(), async () => ({rows}), (container, data, signal, foreground, onMetrics) => {
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (data, onMetrics) => {
     reports.set(data.id, onMetrics);
   });
   panel.document.getElementById("signal-count").value = "21";
@@ -544,23 +531,15 @@ test("chart metrics show native labels, values, direction and supporting text on
   assert.ok(metrics(1).every(cell => cell.dataset.state === "unavailable"));
   assert.ok(metrics(2).every(cell => cell.dataset.state === "loading"));
   assert.ok(metrics(20).every(cell => cell.dataset.state === "loading"));
-  assert.equal(reports.has(rows[20].id), false);
   const low = peakTimes(undefined, 0);
   low.metrics[3] = {...low.metrics[3], label: "Low 1 min", direction: "down"};
   reports.get(rows[3].id)(low);
   checkMedians({all: ["0 ms", 2], "10s": ["0 ms", 1], "1m": ["0 ms", 1]});
   reports.get(rows[2].id)(peakTimes(100, 800, 4000, 8000));
   checkMedians({all: ["450 ms", 6], "10s": ["50 ms", 2], "1m": ["400 ms", 2], "1h": ["4 s", 1], "24h": ["8 s", 1]});
-  const later = chartControl(panel, 20);
-  const laterData = peakTimes(10000, 15000, 16000, 20000);
-  assert.deepEqual(Array.from(panel.background[0].rows, item => item.id), [rows[20].id]);
-  panel.background[0].report(0, laterData);
+  reports.get(rows[20].id)(peakTimes(10000, 15000, 16000, 20000));
   assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"), "data arrives without scrolling or rendering a chart");
-  panel.document.getElementById("signals-results").querySelector(".signal-scroll").showThrough(17);
-  await flush();
-  assert.equal(later.detail.hidden, true, "scrolling loads the chart metrics in a collapsed row");
-  reports.get(rows[20].id)(laterData);
-  assert.ok(metrics(20).every(cell => cell.dataset.state === "ready"));
+  assert.equal(panel.mounts.length, 0);
   checkMedians({all: ["6 s", 10], "10s": ["100 ms", 3], "1m": ["800 ms", 3], "1h": ["10 s", 2], "24h": ["14 s", 2]});
   // This signal repeats 100 ms in three columns. Another signal also peaked at 100 ms.
   reports.get(rows[4].id)(peakTimes(100, 100, 100, 5000));
@@ -583,7 +562,7 @@ test("only the Upbit RITUAL listing is excluded from summaries and profit charts
   const rows = [ritual, {...ritual, id: 43, exchange: "Bithumb", text: "$RITUAL listed on Bithumb spot"}, row,
     {...ritual, id: 41, action: "Delisting", text: "$RITUAL delisted from Upbit spot"}];
   const reports = new Map();
-  const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (data, report) => {
     reports.set(data.id, report);
   });
   const field = id => panel.document.getElementById(id);
@@ -629,11 +608,10 @@ test("only the Upbit RITUAL listing is excluded from summaries and profit charts
 
 test("profit averages all priced signals at each median peak time", async () => {
   const rows = Array.from({length: 21}, (_, i) => ({...row, id: i + 1, exchange: i < 2 ? "Binance" : "Upbit"}));
-  const reports = new Map(), last = deferred(), storage = new Map();
+  const reports = new Map(), storage = new Map();
   let requests = 0;
-  const panel = await openPanel(false, storage, async () => { requests++; return {rows}; }, (_, data, signal, foreground, report) => {
+  const panel = await openPanel(false, storage, async () => { requests++; return {rows}; }, (data, report) => {
     reports.set(data.id, report);
-    if (data.id === 21) return last.promise;
   });
   const field = id => panel.document.getElementById(id);
   const profits = () => ["signal-peak", ...peakPeriods.map(period => `signal-peak-${period}`)]
@@ -655,14 +633,9 @@ test("profit averages all priced signals at each median peak time", async () => 
   for (let id = 4; id <= 20; id++) reports.get(id)(null);
   assert.equal(field("signal-peak-1m-median").textContent, "17 s");
   assert.deepEqual(profits(), Array(5).fill("—"));
-  field("signals-results").querySelector(".signal-scroll").showThrough(17);
-  await flush();
-  assert.ok(reports.has(21));
-  assert.deepEqual(profits(), Array(5).fill("—"));
-  last.reject(Error("Chart unavailable"));
-  await flush();
+  reports.get(21)(null);
   assert.deepEqual(profits(), ["+25.67% (3/21)", "+26.00% (3/21)", "+27.33% (3/21)", "+27.67% (3/21)", "+39.00% (2/21)"]);
-  const batches = panel.preloads.length;
+  const preloadCount = panel.preloads.length;
   editDelay(2500.5);
   assert.equal(profits()[1], "— (peak before entry)");
   assert.equal(field("signal-peak-10s-median").textContent, "2.5 s");
@@ -671,7 +644,7 @@ test("profit averages all priced signals at each median peak time", async () => 
   editDelay(0);
   assert.deepEqual(profits(), ["-7.67% (3/21)", "-7.33% (3/21)", "-6.00% (3/21)", "-5.67% (3/21)", "-11.00% (2/21)"]);
   assert.equal(requests, 1);
-  assert.equal(panel.preloads.length, batches);
+  assert.equal(panel.preloads.length, preloadCount);
   panel.change("signal-delay", "0");
   const restored = await openPanel(false, storage);
   assert.match(restored.main.innerHTML, /id="signal-delay"[^>]+value="0"/);
@@ -685,7 +658,7 @@ test("profit averages all priced signals at each median peak time", async () => 
 test("the 20-minute chart averages the priced trades at each second after all displayed chart data arrives", async () => {
   const rows = Array.from({length: 21}, (_, i) => ({...row, id: i + 1, exchange: i === 0 ? "Binance" : "Upbit"}));
   const reports = new Map();
-  const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (data, report) => {
     reports.set(data.id, report);
   });
   const field = id => panel.document.getElementById(id);
@@ -703,7 +676,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
   assert.equal(panel.profitCharts.length, 0);
 
   // The final signal has a priced entry at +500 ms, and coverage ends at +2.5 s.
-  panel.background[0].report(0, {peakTimes: {}, shadowCandles: () => [], profitAt: (exit, entry) =>
+  reports.get(21)({peakTimes: {}, shadowCandles: () => [], profitAt: (exit, entry) =>
     entry < 100 || exit > 2500 ? null : -(exit - entry) / 200000,
     takeProfitWindow: entry => entry < 100 ? null : {peakProfit: 0, timeoutProfit: null}});
   const chart = panel.profitCharts.at(-1);
@@ -712,7 +685,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
   assert.match(field("signal-profit-summary").textContent, /2 of 21 signals/);
   const table = field("signals-results").innerHTML;
   assert.ok(table.indexOf(`id="${chart.container.id}"`) > table.indexOf("</table>"));
-  assert.equal(reports.has(21), false, "background data suffices without mounting the last chart");
+  assert.equal(panel.mounts.length, 0, "data alone suffices for the portfolio chart");
   assert.equal(chart.delayMs, 500);
   assert.equal(chart.points.length, 1201);
   assert.deepEqual(samples(chart.points.slice(0, 3)), [[0, 2], [0.0025, 2], [0.005, 2]]);
@@ -743,7 +716,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
 test("the TP chart averages filled targets and timed exits across participating signals", async () => {
   const rows = [row, {...row, id: 43, exchange: "Binance"}, {...row, id: 44}];
   const reports = new Map();
-  const panel = await openPanel(false, new Map(), async () => ({rows}), (_, data, signal, foreground, report) => {
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (data, report) => {
     reports.set(data.id, report);
   });
   const field = id => panel.document.getElementById(id);
@@ -812,8 +785,8 @@ test("TP and trailing stops independently select closes or shadows for longs and
     const measurement = await preloadMeasurement({short, stats: {p0: 100}, mk: {q: 1, a: {
       s: [0, 1, 1, 57, 1], c: column([0, 18, 16, 15, 15]), h: short ? worst : best, l: short ? best : worst,
     }}});
-    const storage = new Map(), mount = (_, data, signal, foreground, report) => report(measurement);
-    const panel = await openPanel(false, storage, async () => ({rows: [{...row, action: short ? "Delisting" : "Listing"}]}), mount);
+    const storage = new Map(), preload = (_, report) => report(measurement);
+    const panel = await openPanel(false, storage, async () => ({rows: [{...row, action: short ? "Delisting" : "Listing"}]}), preload);
     const field = id => panel.document.getElementById(id);
     const tp = target => panel.tpCharts.at(-1).points[target].profit;
     const stop = percent => panel.trailingCharts.at(-1).points[percent].profit;
@@ -846,7 +819,7 @@ test("TP and trailing stops independently select closes or shadows for longs and
     assert.equal(panel.tpCharts.at(-1), target);
     assert.equal(panel.profitCharts.at(-1), timed);
     assert.equal(panel.preloads.length, 1);
-    const restored = await openPanel(false, storage, assert.fail, mount);
+    const restored = await openPanel(false, storage, assert.fail, preload);
     const restoredTable = restored.document.getElementById("signals-results").innerHTML;
     assert.match(restoredTable, /id="signal-tp-source"[^]*?value="close" selected/);
     assert.match(restoredTable, /id="signal-trailing-source"[^]*?value="shadows" selected/);
@@ -865,7 +838,7 @@ test("intrasecond trades count as shadows, and missing timeouts stay unpriced", 
     t: [500000, 200000, 0, 0, 800000, 1000000], p: [100, -15, 40, -25, 10, -4],
   }}});
   const panel = await openPanel(false, new Map(), async () => ({rows: [row]}),
-    (_, data, signal, foreground, report) => report(measurement));
+    (_, report) => report(measurement));
   panel.document.getElementById("signal-count").value = "1";
   await panel.submit();
   const points = panel.trailingCharts.at(-1).points;
@@ -883,8 +856,8 @@ test("the profit selector switches TP and trailing stops together using only pri
     .map((p, i) => preloadMeasurement({mk: {q: 1, tr: {t: [500000, 1e6, i === 3 ? 1e6 : 59e6], p}}})));
   const rows = measurements.map((_, i) => ({...row, id: i + 1}));
   const storage = new Map();
-  const mount = (_, data, signal, foreground, report) => report(measurements[data.id - 1]);
-  const panel = await openPanel(false, storage, async () => ({rows}), mount);
+  const preload = (data, report) => report(measurements[data.id - 1]);
+  const panel = await openPanel(false, storage, async () => ({rows}), preload);
   const field = id => panel.document.getElementById(id);
   const tp = target => panel.tpCharts.at(-1).points[target];
   const stop = percent => panel.trailingCharts.at(-1).points[percent];
@@ -912,7 +885,7 @@ test("the profit selector switches TP and trailing stops together using only pri
   assert.deepEqual({...stop(10)}, {profit: -0.025, tradeCount: 4});
   panel.change("signal-trailing-interval", "60");
   assert.deepEqual({...stop(10)}, {profit: 0, tradeCount: 3});
-  const restored = await openPanel(false, storage, assert.fail, mount);
+  const restored = await openPanel(false, storage, assert.fail, preload);
   assert.equal(restored.document.getElementById("signal-profit-method").value, "median");
   assert.equal(restored.tpCharts.at(-1).points[20].profit, 0.10);
 
@@ -948,7 +921,7 @@ test("trailing stops average first sampled stop and timed exits for each display
   const reports = new Map();
   let requests = 0;
   const panel = await openPanel(false, new Map(), async () => { requests++; return {rows}; },
-    (_, data, signal, foreground, report) => reports.set(data.id, report));
+    (data, report) => reports.set(data.id, report));
   const field = id => panel.document.getElementById(id);
   const edit = (id, value) => panel.input(Object.assign(field(id), {valueAsNumber: value, validity: {valid: true}}));
   const latest = () => panel.trailingCharts.at(-1);
@@ -981,7 +954,7 @@ test("trailing stops average first sampled stop and timed exits for each display
   check(21, 0.40, 2); // Only two trades can reach the deadline.
   check(50, 0.40, 2);
 
-  const batches = panel.preloads.length;
+  const preloadCount = panel.preloads.length;
   const timed = panel.profitCharts.at(-1), tp = panel.tpCharts.at(-1);
   panel.change("signal-trailing-interval", "60");
   assert.match(field("signal-trailing-summary").textContent, /1-minute/);
@@ -997,7 +970,7 @@ test("trailing stops average first sampled stop and timed exits for each display
   edit("signal-delay", delayMs + 1000);
   check(0, (-0.12 - 0.1125 + 0) / 3, 3);
   check(50, (-0.08 - 0.0625) / 2, 2);
-  assert.equal(panel.preloads.length, batches, "input edits reuse cached prices");
+  assert.equal(panel.preloads.length, preloadCount, "input edits reuse cached prices");
   panel.change("signal-exchange", "Binance");
   assert.equal(latest().displayedCount, 1);
   check(50, -0.0625, 1);
@@ -1023,7 +996,7 @@ test("minute trailing stops use only delayed minute closes for both the peak and
   }}});
   const storage = new Map();
   const panel = await openPanel(false, storage, async () => ({rows: [row]}),
-    (_, data, signal, foreground, report) => report(measurement));
+    (_, report) => report(measurement));
   const field = id => panel.document.getElementById(id);
   const duration = minutes => panel.input(Object.assign(field("signal-duration"), {
     valueAsNumber: minutes, validity: {valid: true},
@@ -1041,7 +1014,7 @@ test("minute trailing stops use only delayed minute closes for both the peak and
   duration(1);
   assert.equal(profit(23), 0.30);
   panel.change("signal-exchange", "Upbit");
-  const restored = await openPanel(false, storage, assert.fail, (_, data, signal, foreground, report) => report(measurement));
+  const restored = await openPanel(false, storage, assert.fail, (_, report) => report(measurement));
   assert.match(restored.document.getElementById("signals-results").innerHTML, /value="60" selected>1 minute</);
   assert.match(restored.document.getElementById("signals-results").innerHTML, /id="signal-trailing-source"[^]*?value="close" selected/);
   assert.equal(restored.trailingCharts.at(-1).points[23].profit, 0.30);
@@ -1061,8 +1034,8 @@ test("trailing stop basis switches between a price move and a giveback of peak p
   })));
   const storage = new Map();
   let requests = 0;
-  const mount = (_, data, signal, foreground, report) => report(measurements[data.id - 1]);
-  const panel = await openPanel(false, storage, async () => { requests++; return {rows}; }, mount);
+  const preload = (data, report) => report(measurements[data.id - 1]);
+  const panel = await openPanel(false, storage, async () => { requests++; return {rows}; }, preload);
   const field = id => panel.document.getElementById(id);
   const point = stop => panel.trailingCharts.at(-1).points[stop];
   const average = (a, b) => (a + b - 0.04) / 3; // The third coin has no gain and times out at 96.
@@ -1074,7 +1047,7 @@ test("trailing stop basis switches between a price move and a giveback of peak p
   panel.change("signal-trailing-source", "close");
   assert.match(field("signals-results").innerHTML, /id="signal-trailing-basis"[^]*?value="price" selected/);
   assert.equal(point(20).profit, average(0.40, 0.40));
-  const timed = panel.profitCharts.at(-1), tp = panel.tpCharts.at(-1), batches = panel.preloads.length;
+  const timed = panel.profitCharts.at(-1), tp = panel.tpCharts.at(-1), preloadCount = panel.preloads.length;
 
   panel.change("signal-trailing-basis", "profit");
   assert.equal(point(20).tradeCount, 3);
@@ -1093,10 +1066,10 @@ test("trailing stop basis switches between a price move and a giveback of peak p
   assert.equal(point(20).profit, 0.15); // Middle of -4%, +15%, +40% at minute closes.
   panel.change("signal-profit-method", "average");
   assert.equal(point(20).profit, average(0.40, 0.15));
-  assert.equal(panel.preloads.length, batches);
+  assert.equal(panel.preloads.length, preloadCount);
   assert.equal(requests, 1);
 
-  const restored = await openPanel(false, storage, assert.fail, mount);
+  const restored = await openPanel(false, storage, assert.fail, preload);
   assert.match(restored.document.getElementById("signals-results").innerHTML, /id="signal-trailing-basis"[^]*?value="profit" selected/);
   assert.equal(restored.trailingCharts.at(-1).points[20].profit, average(0.40, 0.15));
 });
@@ -1111,7 +1084,7 @@ test("trade duration controls TP hits and chart deadlines from delayed entry", a
   }}});
   const storage = new Map();
   const panel = await openPanel(false, storage, async () => ({rows: [row]}),
-    (_, data, signal, foreground, report) => report(measurement));
+    (_, report) => report(measurement));
   const field = id => panel.document.getElementById(id);
   const edit = (value, valid = true) => panel.input(Object.assign(field("signal-duration"), {
     valueAsNumber: value, validity: {valid}, reportValidity: () => valid,
@@ -1155,7 +1128,7 @@ test("exchange changes immediately reuse measured rows while fresh lookups disca
     exchange: [1, 2].includes(i) ? "Binance" : "Upbit"}));
   let result = rows;
   const reports = new Map();
-  const panel = await openPanel(false, new Map(), async () => ({rows: result}), (_, data, signal, foreground, report) => {
+  const panel = await openPanel(false, new Map(), async () => ({rows: result}), (data, report) => {
     reports.set(data.id, report);
   });
   const field = id => panel.document.getElementById(id);
@@ -1169,25 +1142,21 @@ test("exchange changes immediately reuse measured rows while fresh lookups disca
   reports.get(rows[0].id)(peaks(100, 300));
   reports.get(rows[1].id)(peaks(700, 900));
   const lateBinanceReport = reports.get(rows[2].id);
-  const scroller = field("signals-results").querySelector(".signal-scroll");
-  scroller.showThrough(17);
-  await flush();
   reports.get(rows[23].id)(peaks(200, 500));
-  scroller.showThrough(1);
   const all = ["400 ms", "6 peak times", "500 ms", "3 peak times"];
   assert.deepEqual(summaries(), all);
 
   panel.change("signal-exchange", "Upbit");
   const upbit = ["250 ms", "4 peak times", "400 ms", "2 peak times"];
   assert.deepEqual(summaries(), upbit);
-  assert.ok(!panel.preloads.at(-1).rows.some(item => item.id === rows[23].id), "later measured row contributes outside the first batch");
+  assert.equal(panel.preloads.at(-1).rows.length, 22);
   lateBinanceReport(peaks(50, 60));
   assert.deepEqual(summaries(), upbit);
   panel.change("signal-exchange", "");
   assert.deepEqual(summaries(), all);
 
   await chartControl(panel, 0).click();
-  reports.get(rows[0].id)(peaks(100, 300));
+  panel.mounts[0].report(peaks(100, 300));
   panel.change("signal-action", "");
   await panel.submit();
   assert.deepEqual(summaries(), ["200 ms", "2 peak times", "300 ms", "1 peak time"], "identical lookup retains the expanded chart's snapshot");
@@ -1204,7 +1173,7 @@ test("cached charts for the same coin keep each provider's measurements separate
   const replies = [[generated], [row], []];
   let report;
   const panel = await openPanel(false, new Map(), async () => ({rows: replies.shift()}),
-    (_, data, signal, foreground, receive) => { report = receive; });
+    (_, receive) => { report = receive; });
   const field = id => panel.document.getElementById(id);
   field("signal-count").value = "1";
   await panel.submit();
@@ -1220,121 +1189,153 @@ test("cached charts for the same coin keep each provider's measurements separate
   assert.equal(field("signal-peak-median").textContent, "800 ms");
 });
 
-test("scrolling near each batch end preloads the next 20 rows, including after a jump", async () => {
-  const rows = Array.from({length: 84}, (_, i) => ({...row, id: i + 1, exchange: i % 2 ? "Binance" : "Upbit"}));
-  const mounts = [];
-  const panel = await openPanel(false, new Map(), async () => ({rows}), (container, data, signal) => {
-    mounts.push({id: data.id, signal});
-  });
+test("the day-long portfolio reuses sparse quotes without extending coverage or skipping flat stops", async () => {
+  const chart = await preloadMeasurement({stats: {coverage_s: 7200.5}, mk: {q: 1, tr: {
+    t: [500000, 2450000, 10000000, 86400000000], p: [100, 10, 5, -10],
+  }}});
+  const {profitAt} = chart;
+  let lookups = 0;
+  chart.profitAt = (...args) => { lookups++; return profitAt(...args); };
+  const panel = await openPanel(false, new Map(), async () => ({rows: [row]}));
   const field = id => panel.document.getElementById(id);
-  field("signal-count").value = String(rows.length);
+  field("signal-count").value = "1";
+  panel.input(Object.assign(field("signal-duration"), {valueAsNumber: 1440, validity: {valid: true}}));
   await panel.submit();
-  const scroll = field("signals-results").querySelector(".signal-scroll");
-  const sizes = () => panel.preloads.map(batch => batch.rows.length);
-  scroll.showThrough(16);
-  assert.deepEqual(sizes(), [20]);
-  scroll.clientHeight += 40;
-  scroll.firstElementChild.dispatchEvent(new Event("resize"));
-  await flush();
-  assert.deepEqual(sizes(), [20, 20], "layout changes also recheck the viewport threshold");
-  scroll.showThrough(17);
-  scroll.showThrough(36);
-  assert.deepEqual(sizes(), [20, 20]);
-  const prepared = chartControl(panel, 36);
-  assert.equal(prepared.detail.hidden, true);
-  await prepared.click();
-  await prepared.click();
-  assert.equal(mounts.length, 40);
-  assert.equal(mounts[36].signal.aborted, false, "scroll-prepared rows retain their frame on collapse");
-  scroll.showThrough(37);
-  await flush();
-  assert.deepEqual(sizes(), [20, 20, 20]);
-  scroll.showThrough(81);
-  scroll.showThrough(84);
-  await flush();
-  assert.deepEqual(sizes(), [20, 20, 20, 20, 4]);
-  assert.deepEqual(mounts.map(mount => mount.id), rows.map(item => item.id));
-  const session = panel.preloads[0].signal;
-  assert.ok(panel.preloads.every(batch => batch.signal === session));
+  panel.preloads[0].report(0, chart);
+  const {points} = panel.profitCharts[0];
+  assert.equal(points.length, 86401);
+  assert.ok(lookups <= 5, "a quote is reused until the next price update");
+  for (const second of [0, 1, 2, 3, 4, 12, 13, 7200, 7201, 86400]) {
+    const expected = profitAt(500 + second * 1000, 500);
+    assert.equal(points[second].profit, expected);
+    assert.equal(points[second].tradeCount, expected === null ? 0 : 1);
+  }
+  panel.change("signal-trailing-interval", "1");
+  panel.change("signal-trailing-source", "close");
+  assert.equal(panel.trailingCharts.at(-1).points[0].profit, 0.1);
+  assert.equal(panel.trailingCharts.at(-1).points[1].profit, null);
+});
 
-  panel.change("signal-exchange", "Upbit");
-  assert.equal(session.aborted, true);
-  assert.deepEqual(Array.from(panel.preloads[5].rows, item => item.id), rows.filter(item => item.exchange === "Upbit").slice(0, 20).map(item => item.id));
-  scroll.showThrough(37);
-  assert.equal(panel.preloads.length, 6);
-  const filtered = field("signals-results").querySelector(".signal-scroll");
+test("chart calculations yield to input and discard obsolete work after edits and navigation", async () => {
+  const rows = [row, {...row, id: 43}];
+  let elapsed = 0, frameId = 0;
+  const tasks = [], frames = new Map();
+  const timing = {
+    performance: {now: () => elapsed},
+    setTimeout: callback => tasks.push(callback),
+    requestAnimationFrame(callback) {
+      frames.set(++frameId, callback);
+      return frameId;
+    },
+    cancelAnimationFrame: id => frames.delete(id),
+  };
+  const panel = await openPanel(false, new Map(), async () => ({rows}), undefined, undefined, {timing});
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = "2";
+  await panel.submit();
+  const chart = {peakTimes: {}, profitAt: () => 0.1, shadowCandles: () => [],
+    takeProfitWindow() { elapsed += 10; return {peakProfit: 0.1, timeoutProfit: 0.1}; }};
+  const {report} = panel.preloads[0];
+  report(0, chart);
+  report(1, chart);
+  assert.equal(tasks.length, 0);
+  assert.equal(frames.size, 1, "same-frame reports share one summary update");
+  frames.get(1)();
+  assert.equal(tasks.length, 1);
+  assert.equal(panel.profitCharts.length, 0);
+  assert.match(field("signal-profit-summary").textContent, /Calculating/);
+  function duration(minutes) {
+    panel.input(Object.assign(field("signal-duration"), {valueAsNumber: minutes, validity: {valid: true}}));
+  }
+  async function resume() {
+    tasks.shift()();
+    await flush();
+  }
+  duration(1);
+  await resume();
+  assert.equal(tasks.length, 1, "the old duration stops before the next trade");
+  while (tasks.length) await resume();
+  assert.equal(panel.profitCharts.length, 1);
+  assert.equal(panel.profitCharts[0].points.length, 61);
+  assert.equal(panel.profitCharts[0].points[60].tradeCount, 2);
+
+  // Change the selected source while a new shadow interval is in progress.
+  chart.shadowCandles = () => { elapsed += 10; return []; };
+  panel.change("signal-trailing-interval", "1");
+  assert.match(field("signal-trailing-summary").textContent, /Calculating/);
+  panel.change("signal-trailing-source", "close");
+  const selected = panel.trailingCharts.at(-1);
+  await resume();
+  assert.equal(tasks.length, 0);
+  assert.equal(panel.trailingCharts.at(-1), selected);
+  assert.match(field("signal-trailing-summary").textContent, /1-second close/);
+
+  duration(10);
   panel.location.hash = "#google";
   await panel.navigate();
-  assert.equal(panel.preloads[5].signal.aborted, true);
-  filtered.showThrough(37);
-  assert.equal(panel.preloads.length, 6);
+  await resume();
+  assert.equal(panel.profitCharts.length, 1);
+  assert.equal(tasks.length, 0);
 });
 
-test("scroll demand queues behind both transport and mounting, even after scrolling back", async () => {
-  const rows = Array.from({length: 65}, (_, i) => ({...row, id: i + 1}));
-  const mountIds = [], transports = [], firstMount = deferred();
-  const panel = await openPanel(false, new Map(), async () => ({rows}), (container, data) => {
-    mountIds.push(data.id);
-    if (data.id === rows[0].id) return firstMount.promise;
-  }, () => {
-    const transport = deferred();
-    transports.push(transport);
-    return transport.promise;
-  });
-  panel.document.getElementById("signal-count").value = String(rows.length);
-  await panel.submit();
-  const scroll = panel.document.getElementById("signals-results").querySelector(".signal-scroll");
-  const started = () => panel.preloads.map(batch => batch.rows.length);
-  for (const visible of [17, 37, 17, 57, 8]) {
-    scroll.showThrough(visible);
-    scroll.firstElementChild.dispatchEvent(new Event("resize"));
-  }
-  await flush();
-  assert.deepEqual(started(), [20]);
-  transports[0].resolve();
-  await flush();
-  assert.deepEqual(started(), [20], "one unfinished mount keeps its batch active");
-  firstMount.resolve();
-  await flush();
-  assert.deepEqual(started(), [20, 20]);
-  transports[1].reject(Error("Temporary failure"));
-  await flush();
-  assert.deepEqual(started(), [20, 20, 20], "a failed batch releases the next requested one");
-  transports[2].resolve();
-  await flush();
-  assert.deepEqual(started(), [20, 20, 20, 5]);
-  transports[3].resolve();
-  await flush();
-  const ids = rows.map(item => item.id);
-  assert.deepEqual(mountIds, ids);
-  assert.deepEqual(panel.preloads.flatMap(batch => Array.from(batch.rows, item => item.id)), ids);
-});
-
-test("settling an obsolete batch cannot release queued work after a filter change or navigation", async () => {
-  const rows = Array.from({length: 85}, (_, i) => ({...row, id: i + 1, exchange: i % 2 ? "Binance" : "Upbit"}));
-  const transports = [];
-  const panel = await openPanel(false, new Map(), async () => ({rows}), undefined, () => {
-    const transport = deferred();
-    transports.push(transport);
-    return transport.promise;
-  });
+test("scrolling past missing charts neither mounts frames nor recalculates the portfolio", async () => {
+  const rows = Array.from({length: 84}, (_, i) => ({...row, id: i + 1}));
+  const panel = await openPanel(false, new Map(), async () => ({rows}));
   const field = id => panel.document.getElementById(id);
   field("signal-count").value = String(rows.length);
   await panel.submit();
-  field("signals-results").querySelector(".signal-scroll").showThrough(57);
-  panel.change("signal-exchange", "Upbit");
-  field("signals-results").querySelector(".signal-scroll").showThrough(37);
-  assert.equal(panel.preloads.length, 2);
-  assert.equal(panel.preloads[0].signal.aborted, true);
-  transports[0].resolve();
+  let lookups = 0;
+  const priced = {peakTimes: {}, profitAt() { lookups++; return 0; }, shadowCandles: () => [],
+    takeProfitWindow: () => ({peakProfit: 0, timeoutProfit: 0})};
+  const {report} = panel.preloads[0];
+  rows.forEach((_, i) => report(i, i === 0 ? priced : null));
+  assert.equal(panel.profitCharts.length, 1);
+  const initialLookups = lookups;
+  assert.ok(initialLookups > 0);
+
+  const scroller = field("signals-results").querySelector(".signal-scroll");
+  for (const top of [600, 1500, 3300, 0]) {
+    scroller.scrollTop = top;
+    scroller.dispatchEvent(new Event("scroll"));
+  }
   await flush();
-  assert.equal(panel.preloads.length, 2, "the current session still has an active batch");
+  assert.equal(panel.preloads.length, 1);
+  assert.equal(panel.mounts.length, 0);
+  assert.equal(lookups, initialLookups);
+  assert.equal(panel.profitCharts.length, 1);
+});
+
+test("late measurements from collapsed rows and abandoned tables cannot overwrite current data", async () => {
+  const rows = [row, {...row, id: 43, exchange: "Binance"}];
+  const panel = await openPanel(false, new Map(), async () => ({rows}));
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = String(rows.length);
+  await panel.submit();
+  const first = chartControl(panel, 0);
+  const peak = ms => ({peakTimes: {"10s": ms}});
+  const median = () => field("signal-peak-median").textContent;
+  await first.click();
+  await first.click();
+  panel.mounts[0].report(peak(100));
+  assert.equal(median(), "—");
+  panel.preloads[0].report(0, peak(200));
+  assert.equal(median(), "200 ms");
+
+  panel.change("signal-exchange", "Binance");
+  assert.equal(panel.preloads[0].signal.aborted, true);
+  panel.preloads[0].report(0, peak(300));
+  assert.equal(median(), "—");
+  await chartControl(panel, 0).click();
+  panel.mounts[1].report(peak(400));
+  panel.preloads[1].report(0, null);
+  assert.equal(median(), "400 ms", "an expanded chart's snapshot takes priority");
   panel.location.hash = "#google";
   await panel.navigate();
   assert.equal(panel.preloads[1].signal.aborted, true);
-  transports[1].resolve();
-  await flush();
-  assert.equal(panel.preloads.length, 2);
+  assert.equal(panel.mounts[1].signal.aborted, true);
+  panel.preloads[1].report(0, peak(500));
+  panel.mounts[1].report(peak(600));
+  assert.equal(median(), "400 ms");
 });
 
 for (const isHosted of [false, true]) {
@@ -1470,19 +1471,17 @@ for (const isHosted of [false, true]) {
     if (isHosted) assert.equal(requests[2].get("base_run"), "41");
   });
 
-  test(`${isHosted ? "hosted" : "local"} initially preloads 20 displayed rows and expands later rows on demand`, async () => {
+  test(`${isHosted ? "hosted" : "local"} preloads every row's data and keeps frames only for expanded rows`, async () => {
     const rows = Array.from({length: 24}, (_, i) => ({...row, id: 100 - i, exchange: i === 0 ? "Coinbase" : "Upbit"}));
-    const mounts = [];
-    const panel = await openPanel(isHosted, new Map(), async () => ({rows}), (container, data, signal, foreground) => {
-      mounts.push({id: data.id, signal, foreground});
-    });
+    const panel = await openPanel(isHosted, new Map(), async () => ({rows}), undefined,
+      container => container.replaceChildren("chart"));
+    const {mounts, preloads} = panel;
     const field = id => panel.document.getElementById(id);
     field("signal-count").value = String(rows.length);
     await panel.submit();
-    const first20 = rows.slice(0, 20).map(item => item.id);
-    assert.deepEqual(Array.from(panel.preloads[0].rows, item => item.id), first20);
-    assert.deepEqual(mounts.map(mount => mount.id), first20, "even an unsupported row counts toward the limit");
-    assert.ok(mounts.every(mount => !mount.foreground));
+    assert.equal(preloads.length, 1);
+    assert.deepEqual(Array.from(preloads[0].rows, item => item.id), rows.map(item => item.id));
+    assert.equal(mounts.length, 0);
     const markup = field("signals-results").innerHTML;
     assert.ok(markup.includes('data-signal-chart="19" aria-controls="signal-chart-19" aria-expanded="false"'));
     assert.ok(markup.includes('id="signal-chart-19" hidden><td colspan="19">'));
@@ -1492,57 +1491,52 @@ for (const isHosted of [false, true]) {
     await twentieth.click();
     assert.equal(twentieth.detail.hidden, false);
     assert.equal(twentieth.attributes["aria-expanded"], "true");
+    assert.equal(mounts.length, 1);
+    assert.equal(mounts[0].row.id, rows[19].id);
+    assert.deepEqual(mounts[0].container.children, ["chart"]);
     await twentieth.click();
     assert.equal(twentieth.attributes["aria-expanded"], "false");
-    assert.equal(mounts[19].signal.aborted, false, "the prepared frame survives collapse");
+    assert.equal(mounts[0].signal.aborted, true);
+    assert.deepEqual(mounts[0].container.children, []);
     await twentieth.click();
     const twentyFirst = chartControl(panel, 20);
     await twentyFirst.click();
-    assert.equal(mounts.length, 21);
-    assert.equal(mounts[20].id, rows[20].id);
-    assert.equal(mounts[20].foreground, true);
+    assert.deepEqual(mounts.map(m => m.row.id), [rows[19].id, rows[19].id, rows[20].id]);
+    assert.ok(mounts.every(m => m.foreground === true));
     await twentyFirst.click();
-    assert.equal(mounts[20].signal.aborted, true, "a later row releases its frame on collapse");
+    assert.equal(mounts[2].signal.aborted, true);
 
     panel.change("signal-action", "");
     await panel.submit();
-    assert.equal(mounts[19].signal.aborted, false, "the expanded frame keeps its selected range");
-    assert.ok(mounts.slice(0, 19).every(mount => mount.signal.aborted));
-    assert.deepEqual(mounts.slice(21).map(mount => mount.id), first20.slice(0, 19));
-    assert.equal(panel.preloads[0].signal.aborted, true);
+    assert.equal(mounts[1].signal.aborted, false, "the expanded frame keeps its selected range");
+    assert.equal(mounts.length, 3, "refreshing the same rows preserves a ready frame");
+    assert.equal(preloads[0].signal.aborted, true);
     panel.change("signal-exchange", "Upbit");
-    assert.equal(panel.preloads[1].signal.aborted, true);
-    assert.equal(mounts[19].signal.aborted, true);
-    assert.deepEqual(Array.from(panel.preloads[2].rows, item => item.id), rows.slice(1, 21).map(item => item.id));
-    panel.location.hash = "#google";
-    await panel.navigate();
-    assert.ok(mounts.every(mount => mount.signal.aborted));
-    assert.equal(panel.preloads[2].signal.aborted, true);
+    assert.equal(preloads[1].signal.aborted, true);
+    assert.equal(mounts[1].signal.aborted, true);
+    assert.deepEqual(Array.from(preloads[2].rows, item => item.id), rows.slice(1).map(item => item.id));
   });
 
-  test(`${isHosted ? "hosted" : "local"} reuses pending work and retries failed or interrupted charts`, async () => {
-    const mounts = [];
-    let rejectOld;
-    const panel = await openPanel(isHosted, new Map(), async () => ({rows: [row]}), (container, data, signal) => {
-      mounts.push(signal);
+  test(`${isHosted ? "hosted" : "local"} retries failed charts on reopen and restarts incomplete charts on refresh`, async () => {
+    const pending = deferred();
+    const panel = await openPanel(isHosted, new Map(), async () => ({rows: [row]}), undefined, container => {
       delete container.dataset.chartRetry;
-      if (mounts.length === 1) throw Error("Chart unavailable");
-      if (mounts.length === 2) return new Promise((resolve, reject) => { rejectOld = reject; });
+      if (panel.mounts.length === 1) throw Error("Chart unavailable");
+      if (panel.mounts.length === 2) return pending.promise;
     });
     panel.document.getElementById("signal-count").value = "1";
     await panel.submit();
     const control = chartControl(panel, 0), container = control.detail.querySelector(".signal-chart-mount");
+    await control.click();
     assert.equal(container.dataset.chartRetry, "true");
+    await control.click();
     const pendingClick = control.click();
-    assert.equal(mounts.length, 2, "failed background work retries on expand");
-    await control.click();
-    await control.click();
-    assert.equal(mounts.length, 2, "opening during preparation uses the in-flight mount");
+    assert.equal(panel.mounts.length, 2);
     panel.change("signal-action", "");
     await panel.submit();
-    assert.equal(mounts[1].aborted, true);
-    assert.equal(mounts.length, 3, "a fresh lookup restarts an incomplete expanded frame");
-    rejectOld(Error("Old chart request was aborted"));
+    assert.equal(panel.mounts[1].signal.aborted, true);
+    assert.equal(panel.mounts.length, 3);
+    pending.reject(Error("Old chart request was aborted"));
     await pendingClick;
     assert.equal(container.dataset.chartRetry, undefined, "a stale rejection cannot mark the replacement");
   });
@@ -1576,7 +1570,7 @@ for (const isHosted of [false, true]) {
       requests.push(path);
       return {rows: requests.length === 1 ? rows : [delisting]};
     };
-    let panel = await openPanel(isHosted, storage, request, (_, data, signal, foreground, report) => reports.push(report));
+    let panel = await openPanel(isHosted, storage, request, (_, report) => reports.push(report));
     const field = id => panel.document.getElementById(id);
     const posts = () => [...field("signals-results").innerHTML.matchAll(/href="https:\/\/t\.me\/([^"]+)"/g)].map(m => m[1]);
     assert.match(panel.main.innerHTML, /id="signal-action">[\s\S]*>All<.*>Listings<.*>Delistings</);

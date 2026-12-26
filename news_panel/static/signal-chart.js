@@ -326,7 +326,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     }
     // Consecutive seconds often share a candle, especially on day-long charts.
     let cachedEntryMs, entryIndex, exitIndex;
-    function profitAt(exitMs, entryMs = 0) {
+    function profitAt(exitMs, entryMs = 0, quote) {
       if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
           entryMs < start || exitMs < entryMs || exitMs > end) return null;
       if (entryMs !== cachedEntryMs) {
@@ -335,6 +335,12 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
         exitIndex = entryIndex;
       }
       if (times[exitIndex] > exitMs || times[exitIndex + 1] <= exitMs) exitIndex = indexAt(exitMs);
+      if (quote) {
+        // Reuse a sampled return up to the next quote, within coverage.
+        // The zero-second baseline is valid only at entry itself.
+        quote.nextMs = exitMs === entryMs ? entryMs : times[exitIndex + 1] ?? Infinity;
+        quote.endMs = end;
+      }
       // Check quote timestamps so a genuine flat exit still counts.
       if (exitMs > entryMs && entryIndex === exitIndex) return null;
       return direction * (prices[exitIndex] - prices[entryIndex]) / prices[entryIndex];

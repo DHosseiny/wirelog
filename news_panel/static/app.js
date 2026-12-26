@@ -211,10 +211,11 @@ const signals = {count: "20", exchange: "", market: "", action: "Listing", ticke
 const signalFilterFields = {"signal-exchange": "exchange", "signal-market": "market",
   "signal-action": "action", "signal-ticker-count": "tickerCount", "signal-ticker-limit": "tickerLimit",
   "signal-include-missing-charts": "includeMissingCharts"};
-const signalChartBatchSize = 20;
 const maxDurationMinutes = 24 * 60;
 const maxTakeProfitPercent = 300;
-const signalCharts = {session: null, preloaded: 0, mounted: new Map(), measurementsById: new Map(), exits: null};
+const signalCalculationSliceMs = 8;
+const signalCharts = {session: null, mounted: new Map(), measurementsById: new Map(),
+  summaryFrame: null, calculation: null, exits: null};
 const signalCacheKey = "wirelog.listingSignals";
 // A table change invalidates every saved lookup, including the last-view snapshot.
 const signalFields = ["id", "text", "timestamp", "exchange", "action", "ticker", "ticker_count", "market",
@@ -548,32 +549,53 @@ function recordTrailingExits(stops, trade, profit, mode) {
   }
 }
 
-function shadowTrailingReturns({trades, delayMs, deadlineMs}, seconds) {
-  const stops = trailingReturns();
-  for (const {chart, timeoutProfit} of trades) {
-    const trade = trailingTrade(chart);
-    for (const {best, worst, close} of chart.shadowCandles(delayMs, deadlineMs, seconds)) {
-      // The order of the high and low is unknown. Test the existing stop first.
-      if (worst <= trade.bestProfit) recordTrailingExits(stops, trade, worst, "shadows");
-      if (best > trade.bestProfit) {
-        trade.bestProfit = best;
-        // Only the close is known to follow the new peak.
-        if (close < best) recordTrailingExits(stops, trade, close, "shadows");
-      }
-    }
-    if (Number.isFinite(timeoutProfit)) recordTrailingExits(stops, trade, timeoutProfit, "timeout");
-  }
-  return stops;
+// Give the browser time to handle input and paint between groups of trades.
+function yieldToBrowser() {
+  if (window.scheduler?.postTask) return window.scheduler.postTask(() => {});
+  return new Promise(resolve => setTimeout(resolve, 0));
 }
 
-function showTrailingChart() {
-  if (!signalCharts.exits) return;
-  const {trailing, duration, displayedCount} = signalCharts.exits;
+function recordShadowExits(stops, {chart, timeoutProfit}, {delayMs, deadlineMs}, seconds) {
+  const trade = trailingTrade(chart);
+  for (const {best, worst, close} of chart.shadowCandles(delayMs, deadlineMs, seconds)) {
+    // The order of the high and low is unknown. Test the existing stop first.
+    if (worst <= trade.bestProfit) recordTrailingExits(stops, trade, worst, "shadows");
+    if (best > trade.bestProfit) {
+      trade.bestProfit = best;
+      // Only the close is known to follow the new peak.
+      if (close < best) recordTrailingExits(stops, trade, close, "shadows");
+    }
+  }
+  if (Number.isFinite(timeoutProfit)) recordTrailingExits(stops, trade, timeoutProfit, "timeout");
+}
+
+async function showTrailingChart() {
+  const exits = signalCharts.exits;
+  if (!exits) return;
+  const {trailing, duration, displayedCount} = exits;
+  const seconds = signals.trailingSeconds;
   const byInterval = trailing[signals.trailingSource];
-  byInterval[signals.trailingSeconds] ??= shadowTrailingReturns(signalCharts.exits, signals.trailingSeconds);
-  const stops = byInterval[signals.trailingSeconds][signals.trailingBasis];
   const plot = byId("signal-trailing-plot");
   const summary = byId("signal-trailing-summary");
+  if (!byInterval[seconds]) {
+    plot.textContent = "";
+    summary.textContent = "Calculating trailing stops…";
+    if (exits.pendingInterval === seconds) return;
+    exits.pendingInterval = seconds;
+    const returns = trailingReturns();
+    let yieldAt = performance.now() + signalCalculationSliceMs;
+    for (const trade of exits.trades) {
+      recordShadowExits(returns, trade, exits, seconds);
+      if (performance.now() >= yieldAt) {
+        await yieldToBrowser();
+        if (signalCharts.exits !== exits || exits.pendingInterval !== seconds) return;
+        yieldAt = performance.now() + signalCalculationSliceMs;
+      }
+    }
+    byInterval[seconds] = returns;
+  }
+  exits.pendingInterval = null;
+  const stops = byInterval[seconds][signals.trailingBasis];
   if (!stops.some(returns => returns.length)) {
     plot.textContent = "";
     summary.textContent = "No eligible trade has a priced stop or timed exit at this interval.";
@@ -609,13 +631,41 @@ function showTargetAndStopCharts() {
   showTrailingChart();
 }
 
-function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
+function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops) {
+  const perSecond = trailingTrade(chart), perMinute = trailingTrade(chart);
+  const quote = {nextMs: -Infinity, endMs: Infinity};
+  let peak = 0, testedClose, profit;
+  const last = totals.length - 1;
+  for (let second = 0; second <= last; second++) {
+    const exitMs = delayMs + second * 1000;
+    if (exitMs > quote.endMs) break;
+    if (exitMs >= quote.nextMs) profit = chart.profitAt(exitMs, delayMs, quote);
+    if (!Number.isFinite(profit)) continue;
+    totals[second] += profit;
+    counts[second]++;
+    if (second === 0) continue;
+    const mode = second === last ? "timeout" : "close";
+    // A long candle can supply many identical closes. The first repeat
+    // after a new high still matters for a zero-percent trailing stop.
+    if (profit !== testedClose || second === last) {
+      testedClose = profit > perSecond.bestProfit ? undefined : profit;
+      recordTrailingExits(closeStops[1], perSecond, profit, mode);
+      peak = Math.max(peak, profit);
+    }
+    if (second % 60 === 0) recordTrailingExits(closeStops[60], perMinute, profit, mode);
+  }
+  return peak;
+}
+
+async function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
   const plot = byId("signal-profit-plot");
   const summary = byId("signal-profit-summary");
   const tpPlot = byId("signal-tp-plot");
   const tpSummary = byId("signal-tp-summary");
   const trailingPlot = byId("signal-trailing-plot");
   const trailingSummary = byId("signal-trailing-summary");
+  const calculation = {};
+  signalCharts.calculation = calculation;
   signalCharts.exits = null;
   plot.textContent = tpPlot.textContent = trailingPlot.textContent = "";
   if (!measurements || !Number.isFinite(delayMs)) {
@@ -629,11 +679,25 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
   const duration = durationMinutes === 1 ? "1 minute" : `${number(durationMinutes)} minutes`;
   const holdingSeconds = durationMinutes * 60;
   const deadlineMs = delayMs + holdingSeconds * 1000;
+  summary.textContent = tpSummary.textContent = trailingSummary.textContent = "Calculating profits…";
+  // Process one price history at a time, keeping the original summation order
+  // at each second. A full day across hundreds of rows takes many frames.
+  const totals = new Float64Array(holdingSeconds + 1);
+  const counts = new Uint32Array(holdingSeconds + 1);
+  const closeStops = {1: trailingReturns(), 60: trailingReturns()};
   const trades = [];
+  let yieldAt = performance.now() + signalCalculationSliceMs;
   for (const chart of measurements) {
     const outcome = chart?.takeProfitWindow?.(delayMs, deadlineMs);
-    if (!outcome) continue;
-    trades.push({chart, ...outcome, peakCloseProfit: 0, perSecond: trailingTrade(chart), perMinute: trailingTrade(chart)});
+    if (outcome) {
+      const peakCloseProfit = accumulateSignalCloses(chart, delayMs, totals, counts, closeStops);
+      trades.push({chart, ...outcome, peakCloseProfit});
+    }
+    if (performance.now() >= yieldAt) {
+      await yieldToBrowser();
+      if (signalCharts.calculation !== calculation) return;
+      yieldAt = performance.now() + signalCalculationSliceMs;
+    }
   }
   if (!trades.length) {
     summary.textContent = tpSummary.textContent = trailingSummary.textContent = measurements.length
@@ -642,25 +706,8 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
     return;
   }
 
-  // Share each price lookup, but track the best close and first hit independently.
-  const closeStops = {1: trailingReturns(), 60: trailingReturns()};
-  const points = Array.from({length: holdingSeconds + 1}, (_, second) => {
-    const exitMs = delayMs + second * 1000;
-    const mode = second === holdingSeconds ? "timeout" : "close";
-    const minuteClose = second % 60 === 0;
-    let total = 0, tradeCount = 0;
-    for (const trade of trades) {
-      const profit = trade.chart.profitAt(exitMs, delayMs);
-      if (!Number.isFinite(profit)) continue;
-      total += profit;
-      tradeCount++;
-      if (second === 0) continue;
-      trade.peakCloseProfit = Math.max(trade.peakCloseProfit, profit);
-      recordTrailingExits(closeStops[1], trade.perSecond, profit, mode);
-      if (minuteClose) recordTrailingExits(closeStops[60], trade.perMinute, profit, mode);
-    }
-    return {profit: tradeCount ? total / tradeCount : null, tradeCount};
-  });
+  const points = Array.from(counts, (tradeCount, second) =>
+    ({profit: tradeCount ? totals[second] / tradeCount : null, tradeCount}));
   const unit = signals.visibleRows.length > signalPostCount(signals.visibleRows) ? "coins" : "signals";
   summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} ${unit} with entry and exit data. ` +
     "Each second averages trades with an exit price.";
@@ -669,7 +716,15 @@ function updateSignalProfitCharts(measurements, delayMs, durationMinutes) {
   showTargetAndStopCharts();
 }
 
+function cancelSignalSummaries() {
+  if (signalCharts.summaryFrame != null) cancelAnimationFrame(signalCharts.summaryFrame);
+  signalCharts.summaryFrame = null;
+  signalCharts.calculation = null;
+  signalCharts.exits = null;
+}
+
 function updateSignalSummaries() {
+  cancelSignalSummaries();
   const groups = new Map(Object.values(peakColumns).map(period => [period, []]));
   const measurements = signals.visibleRows
     .filter(row => !(row.exchange === "Upbit" && row.action === "Listing" && row.ticker?.toUpperCase() === "RITUAL"))
@@ -860,7 +915,6 @@ function updateSignalResults(refresh = false) {
     visible.every((row, i) => row === signals.visibleRows[i] || JSON.stringify(row) === JSON.stringify(signals.visibleRows[i]));
   if (!sameRows || refresh) {
     // Keep an expanded chart's range when a fresh lookup returns the same rows.
-    const previousCount = sameRows ? signalCharts.preloaded : 0;
     const reopen = closeSignalCharts(sameRows);
     if (!sameRows) byId("signals-results").innerHTML = signalTable(visible);
     signals.visibleRows = visible;
@@ -878,73 +932,30 @@ function updateSignalResults(refresh = false) {
         }
       });
       updateSignalSummaries();
-      preloadSignalCharts(visible, previousCount);
+      preloadSignalCharts(visible);
     }
     for (const {index, detail} of reopen) mountSignalChart(index, detail);
   }
   updateSignalStatus();
 }
 
-function preloadSignalCharts(rows, previousCount) {
+function preloadSignalCharts(rows) {
   signalCharts.session = new AbortController();
   const {signal} = signalCharts.session;
-  let requested = Math.min(rows.length, Math.max(signalChartBatchSize, previousCount));
-  let loading = false;
-
-  async function loadRequestedBatches() {
-    if (loading) return;
-    loading = true;
-    try {
-      while (!signal.aborted && signalCharts.preloaded < requested) {
-        const start = signalCharts.preloaded;
-        const batch = rows.slice(start, start + signalChartBatchSize);
-        signalCharts.preloaded += batch.length;
-        const data = window.wirelogSignalChart.preload(batch, signal);
-        const mounts = batch.map((_, offset) => {
-          const index = start + offset;
-          return mountSignalChart(index, byId(`signal-chart-${index}`));
-        });
-        await Promise.allSettled([data, ...mounts]);
-      }
-    } finally {
-      loading = false;
-    }
-  }
-  loadRequestedBatches();
-  // Remaining rows need their data even if the user never scrolls to their charts.
-  const next = signalCharts.preloaded;
-  if (next < rows.length) {
-    window.wirelogSignalChart.preload(rows.slice(next), signal, (offset, measurement) => {
-      if (!signal.aborted) recordSignalMeasurement(next + offset, measurement);
-    });
-  }
-  if (requested === rows.length) return;
-
-  const scroller = byId("signals-results").querySelector(".signal-scroll");
-  function preloadVisibleBatches() {
-    if (signal.aborted || requested === rows.length) return;
-    const bottom = scroller.getBoundingClientRect().top + scroller.clientTop + scroller.clientHeight;
-    // Keep the furthest threshold crossed while the active batch is loading.
-    while (requested < rows.length) {
-      const trigger = byId(`signal-chart-${requested - 4}`).previousElementSibling;
-      if (trigger.getBoundingClientRect().top >= bottom) break;
-      requested = Math.min(requested + signalChartBatchSize, rows.length);
-    }
-    if (signalCharts.preloaded < requested) loadRequestedBatches();
-  }
-  scroller.addEventListener("scroll", preloadVisibleBatches, {passive: true, signal});
-  const resize = new ResizeObserver(preloadVisibleBatches);
-  resize.observe(scroller.firstElementChild);
-  signal.addEventListener("abort", () => resize.disconnect(), {once: true});
-  preloadVisibleBatches();
+  // All rows contribute to the portfolio. Only expanded rows need a live iframe.
+  window.wirelogSignalChart.preload(rows, signal, (index, measurement) => {
+    if (signal.aborted) return;
+    const mounted = signalCharts.mounted.get(byId(`signal-chart-${index}`));
+    if (mounted && "measurement" in mounted) return;
+    recordSignalMeasurement(index, measurement);
+  });
 }
 
 function closeSignalCharts(keepExpanded = false) {
   const reopen = [];
-  signalCharts.exits = null;
+  cancelSignalSummaries();
   signalCharts.session?.abort();
   signalCharts.session = null;
-  signalCharts.preloaded = 0;
   for (const [detail, mount] of signalCharts.mounted) {
     if (keepExpanded && !detail.hidden) {
       if (mount.ready && !signals.visibleRows[mount.index].chart_pending &&
@@ -975,7 +986,8 @@ function recordSignalMeasurement(index, measurement) {
     return;
   }
   updateSignalMetrics(byId(`signal-chart-${index}`), measurement?.metrics);
-  updateSignalSummaries();
+  // Cached charts can all arrive together. Sort the peak times once per frame.
+  signalCharts.summaryFrame ??= requestAnimationFrame(updateSignalSummaries);
 }
 
 async function mountSignalChart(index, detail) {
@@ -986,13 +998,8 @@ async function mountSignalChart(index, detail) {
   const controller = new AbortController();
   const mount = {index, controller, ready: false};
   signalCharts.mounted.set(detail, mount);
-  if (signalCharts.measurementsById.get(key) === null) {
-    signalCharts.measurementsById.delete(key);
-    updateSignalSummaries();
-  }
-  updateSignalMetrics(detail, null, "loading");
   try {
-    await window.wirelogSignalChart.mount(container, row, controller.signal, !detail.hidden, measurement => {
+    await window.wirelogSignalChart.mount(container, row, controller.signal, true, measurement => {
       if (controller.signal.aborted) return;
       mount.measurement = measurement;
       recordSignalMeasurement(index, measurement);
@@ -1013,12 +1020,8 @@ async function toggleSignalChart(button) {
   const expanding = detail.hidden;
   button.setAttribute("aria-expanded", String(expanding));
   detail.hidden = !expanding;
-  if (expanding) {
-    if (detail.querySelector(".signal-chart-mount").dataset.chartRetry === "true") removeSignalChart(detail);
-    await mountSignalChart(index, detail);
-  } else if (index >= signalCharts.preloaded) {
-    removeSignalChart(detail);
-  }
+  if (expanding) await mountSignalChart(index, detail);
+  else removeSignalChart(detail);
 }
 
 function updateSignalStatus() {
