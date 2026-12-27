@@ -62,14 +62,14 @@ test("ignores unsupported events and malformed saved rows", () => {
 const template = readFileSync(join(__dirname, "../news_panel/static/signal-chart.html.txt"), "utf8");
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
-function renderer(readPublic, readLocal) {
+function renderer(readPublic, readLocal, timing = {}) {
   const window = new EventTarget();
   const controller = new AbortController();
   const frame = {contentWindow: {}, setAttribute(name, value) { this[name] = value; }};
   const container = {dataset: {}, replaceChildren(child) { this.child = child; }};
   const calls = [];
   vm.runInNewContext(script, {
-    URL, TextEncoder, window, AbortSignal, setTimeout, Response,
+    URL, TextEncoder, window, AbortSignal, setTimeout, Response, ...timing,
     document: {
       currentScript: {src: "https://example.test/project/static/signal-chart.js"},
       createElement(tag) { assert.equal(tag, "iframe"); return frame; },
@@ -908,6 +908,85 @@ test("a full queue of published charts does not block generated chart downloads"
   for (const resolve of published) resolve(Response.json({}));
   for (const resolve of archived) resolve({});
   await work;
+});
+
+test("LBank downloads start alongside a long list of archived primary charts", async () => {
+  const {api, window, controller} = renderer(assert.fail);
+  const reads = [];
+  window.wirelogHosted = {signalChart: key => new Promise(resolve => reads.push({
+    key, finish: () => resolve(structuredClone(savedChart)),
+  }))};
+  const rows = Array.from({length: 50}, (_, i) => ({...coinbase, chart_key: "cb1-" + i, lbank_chart_key: "lb1-" + i}));
+  const primary = api.preload(rows, controller.signal);
+  const supplements = api.preloadLbank(rows, controller.signal);
+  assert.deepEqual(reads.map(read => read.key), ["cb1-0", "cb1-1", "cb1-2"]);
+  reads[0].finish();
+  await nextTurn();
+  assert.equal(reads[3].key, "lb1-0");
+  reads[3].finish();
+  await nextTurn();
+  assert.equal(reads[4].key, "cb1-3");
+  // Aborting a table must settle all of its queued and in-flight work, even
+  // when the underlying requests never resolve or observe cancellation.
+  controller.abort();
+  await Promise.all([primary, supplements]);
+  assert.equal(reads.length, 5);
+});
+
+test("a hung chart releases its slot after bounded retries and a failed file can be reloaded in place", async () => {
+  const timers = [];
+  const {api, window, controller} = renderer(assert.fail, undefined, {
+    AbortSignal: {any: signals => AbortSignal.any(signals), timeout(ms) {
+      assert.equal(ms, 20000);
+      const timer = new AbortController();
+      timers.push(timer);
+      return timer.signal;
+    }},
+    setTimeout: callback => setImmediate(callback),
+  });
+  const items = ["hung", "denied", "valid", "other"].map(key => ({...row, lbank_chart_key: "lb1-" + key}));
+  const reads = [], reports = [];
+  window.wirelogHosted = {signalChart: async key => {
+    reads.push(key);
+    if (key === "lb1-hung") return new Promise(() => {});
+    if (key === "lb1-denied") throw Object.assign(new Error("Access denied"), {status: 403});
+    return structuredClone(savedChart);
+  }};
+  const work = api.preloadLbank(items, controller.signal, (i, measurement, failed) => { reports[i] = failed; });
+  await nextTurn();
+  assert.equal(reads.filter(k => k === "lb1-denied").length, 1);
+  assert.equal(reports[1], true);
+  assert.equal(reports[2], false);
+  assert.equal(reports[3], false);
+  for (let i = 0; i < 3; i++) {
+    (i ? timers.at(-1) : timers[0]).abort();
+    await nextTurn();
+    await nextTurn();
+  }
+  await work;
+  assert.deepEqual(reports, [true, true, false, false]);
+  assert.equal(reads.filter(k => k === "lb1-hung").length, 3);
+  window.wirelogHosted.signalChart = async () => structuredClone(savedChart);
+  await api.preloadLbank([items[0]], controller.signal, (i, measurement, failed) => { reports[i] = failed; });
+  assert.equal(reports[0], false);
+  controller.abort();
+});
+
+test("a failed LBank decode does not cache the broken file across a retry", async () => {
+  const {api, window, controller} = renderer(assert.fail);
+  const item = {...row, detected_at: row.timestamp, lbank_chart_key: "lb1-retry"};
+  const doc = {us: Date.parse(row.timestamp) * 1000, venue: "lbank_spot",
+    mk: {q: 1, tr: {t: [-1000, 100000], p: [100, 25]}}};
+  let requests = 0;
+  window.wirelogHosted = {signalChart: async () => ++requests === 1 ? {...doc, mk: {}} : doc};
+  const results = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await api.preloadLbank([item], controller.signal, (_, data, failed) => results.push({data, failed}));
+  }
+  assert.equal(requests, 2);
+  assert.equal(results[0].failed, true);
+  assert.equal(results[1].data.profitAt(99), 0.25);
+  controller.abort();
 });
 
 test("the archive queue prioritizes a clicked row even when both download queues are busy", async () => {

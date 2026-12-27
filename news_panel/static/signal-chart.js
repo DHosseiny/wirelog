@@ -181,7 +181,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const response = await fetch(new URL("/api/signal-charts/" + key + ".json", templateUrl), {
       signal, cache: "no-store",
     });
-    if (!response.ok) throw new Error("Could not load the saved chart.");
+    if (!response.ok) throw Object.assign(new Error("Could not load the saved chart."), {status: response.status});
     return response.json();
   }
   const peakPeriods = {"10s": "10 s", "1m": "1 min", "1h": "1 h", "24h": "24 h"};
@@ -275,8 +275,9 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }
     }
     const quotes = new Map(), barExtremes = [], sameTimeTrades = new Map();
-    const best = doc.short ? Math.min : Math.max;
-    const worst = doc.short ? Math.max : Math.min;
+    const short = doc.short;
+    const best = short ? Math.min : Math.max;
+    const worst = short ? Math.max : Math.min;
     // At a shared timestamp prefer the finer close, then the last actual trade.
     if (moved) for (const {ms, price} of moved.points) quotes.set(ms, price);
     for (const [tier, step] of barSteps) {
@@ -287,7 +288,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
         quotes.set(ms, price);
         if (moved) moved.points.push({ms, price, start, extreme});
       }, Infinity, moved && (doc.short ? bars.l : bars.h));
-      barExtremes.push({bars, volumes, step});
+      // Retain only the columns needed for subsequent high/low calculations.
+      barExtremes.push({bars: {s: bars.s, h: bars.h, l: bars.l}, volumes, step});
     }
     let firstTradeMs, lastTradeMs;
     const tradeVolumes = fineOnly && !market.tr?.missingVolume ? market.tr?.v : null;
@@ -395,7 +397,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       for (let i = first + 1; i <= last; i++) {
         peakPrice = best(peakPrice, sameTimeTrades.get(times[i])?.best ?? prices[i]);
       }
-      readBarExtremes(entryMs, throughMs, doc.short ? "l" : "h", (_, price) => {
+      readBarExtremes(entryMs, throughMs, short ? "l" : "h", (_, price) => {
         peakPrice = best(peakPrice, price);
       });
       return {
@@ -573,11 +575,25 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
 
   function chartSession(signal) {
     const charts = new Map();
-    const published = {running: 0, queue: []}, archive = {running: 0, queue: []};
+    const hostQueue = () => ({running: 0, queue: [], supplements: [], nextLbank: true});
+    const published = hostQueue(), archive = hostQueue();
     const repository = window.wirelogHosted?.chartScope?.();
     const scope = typeof repository === "string" ? repository.toLowerCase() : window.wirelogHosted ? "hosted" : "local";
-    const timeout = () => AbortSignal.any([signal, AbortSignal.timeout(20000)]);
     let preparationMs = 0;
+
+    async function readChart(read) {
+      // Also bound the wait for shared promises and decoding, which may not
+      // observe the fetch signal themselves. Always release the queue slot.
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+      deadline.throwIfAborted();
+      let abort;
+      const expired = new Promise((_, reject) => {
+        abort = () => reject(deadline.reason);
+        deadline.addEventListener("abort", abort, {once: true});
+      });
+      try { return await Promise.race([read(deadline), expired]); }
+      finally { deadline.removeEventListener("abort", abort); }
+    }
 
     async function prepare(doc, startUs, anchor, lbankOnly) {
       // An entire pack or a filter change can make many histories ready in
@@ -599,27 +615,28 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       // If the archived copy is missing or damaged we can still use the original.
       if (publishedKey) {
         try {
-          const doc = await savedChart(publishedKey, timeout());
+          const doc = await readChart(deadline => savedChart(publishedKey, deadline));
           if (validPublishedChart(doc, ticker)) return doc;
         } catch { signal.throwIfAborted(); }
       }
       const path = "/charts/" + slug + ".json";
       for (let attempt = 0; ; attempt++) {
-        let response;
         try {
-          signal.throwIfAborted();
-          if (slug.startsWith("viewer-")) return await savedChart(slug.slice(7), timeout());
-          response = await fetch(assets + path, {
-            signal: timeout(), credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store",
+          return await readChart(async deadline => {
+            if (slug.startsWith("viewer-")) return savedChart(slug.slice(7), deadline);
+            const response = await fetch(assets + path, {
+              signal: deadline, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store",
+            });
+            if (response.status === 404) return null;
+            if (!response.ok) throw Object.assign(new Error(`CryptoListing.ws returned HTTP ${response.status} for ${path}.`),
+              {status: response.status});
+            const doc = await response.json();
+            if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("Invalid CryptoListing.ws data.");
+            return doc;
           });
-          if (response.status === 404) return null;
-          if (!response.ok) throw new Error(`CryptoListing.ws returned HTTP ${response.status} for ${path}.`);
-          const doc = await response.json();
-          if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("Invalid CryptoListing.ws data.");
-          return doc;
         } catch (error) {
           signal.throwIfAborted();
-          if (attempt === 2 || (response && !response.ok && response.status < 500 && response.status !== 408)) throw error;
+          if (attempt === 2 || (error?.status >= 400 && error.status < 500 && error.status !== 408)) throw error;
           await new Promise(resolve => setTimeout(resolve, 300 * 2 ** attempt));
         }
       }
@@ -627,14 +644,20 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
 
     function pump() {
       for (const host of [published, archive]) {
-        while (!signal.aborted && host.running < 3 && host.queue.length) {
-          const job = host.queue.shift();
+        while (!signal.aborted && host.running < 3 && (host.queue.length || host.supplements.length)) {
+          // Interleave archived LBank and primary charts in display order.
+          // An explicitly opened row still gets the first available slot.
+          const supplement = host.supplements.length && (!host.queue.length ||
+            (host.nextLbank && !host.queue[0].foreground));
+          const job = (supplement ? host.supplements : host.queue).shift();
+          host.nextLbank = !supplement;
           host.running++;
           json(job).then(doc => {
             signal.throwIfAborted();
             if (doc && !doc.encours && !doc.incomplete && !job.pending) remember(job.key, doc);
-            // A retry can extend this file in place while the same table stays open.
-            if (job.pending && job.slug.startsWith("viewer-lb1-")) charts.delete(job.key);
+            // Supplements have no iframe. Keep their measured prices, letting
+            // the bounded source cache handle any subsequent reload.
+            if (job.slug.startsWith("viewer-lb1-")) charts.delete(job.key);
             job.resolve(doc);
           }).catch(error => {
             charts.delete(job.key);
@@ -666,10 +689,11 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
             job.resolve = resolve;
             job.reject = reject;
           });
-          host.queue.push(job);
+          (lbankOnly ? host.supplements : host.queue).push(job);
         }
       }
       if (foreground) {
+        job.foreground = true;
         const queue = job.host.queue;
         const position = queue.indexOf(job);
         if (position > 0) queue.unshift(...queue.splice(position, 1));
@@ -679,13 +703,29 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       // view belongs only to this table, including an expanded copy of its row.
       const view = JSON.stringify([startUs, anchor, lbankOnly]);
       if (!job.views.has(view)) {
-        job.views.set(view, job.promise.then(doc => doc && prepare(doc, startUs, anchor, lbankOnly)));
+        job.views.set(view, job.promise.then(async doc => {
+          if (!doc) return null;
+          try { return await prepare(doc, startUs, anchor, lbankOnly); }
+          catch (error) {
+            // A successful HTTP response can still be unusable. A retry must
+            // be able to replace both the rejected view and its source file.
+            if (charts.get(key) === job) charts.delete(key);
+            const cached = completed.get(key);
+            if (!signal.aborted && cached?.doc === doc) {
+              retainedPoints -= cached.points;
+              completed.delete(key);
+            }
+            throw error;
+          }
+        }));
       }
       return job.views.get(view);
     }
 
     signal.addEventListener("abort", () => {
-      for (const job of [...published.queue.splice(0), ...archive.queue.splice(0)]) job.reject(signal.reason);
+      for (const host of [published, archive]) {
+        for (const job of [...host.queue.splice(0), ...host.supplements.splice(0)]) job.reject(signal.reason);
+      }
       charts.clear();
       if (current?.signal === signal) current = null;
     }, {once: true});
@@ -700,8 +740,10 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       const key = row?.lbank_chart_key;
       if (lbankOnly && !(typeof key === "string" && /^lb1-[a-z0-9-]{1,116}$/.test(key))) return;
       const slug = lbankOnly ? "viewer-" + key : chartId(row);
-      const data = slug && await session.data(slug, row, {lbankOnly}).catch(() => null);
-      if (!signal.aborted) onMeasurement?.(index, data?.measurement ?? null);
+      let data, failed = false;
+      try { data = slug && await session.data(slug, row, {lbankOnly}); }
+      catch { failed = true; }
+      if (!signal.aborted) onMeasurement?.(index, data?.measurement ?? null, failed);
     }));
   }
 

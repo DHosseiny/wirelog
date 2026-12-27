@@ -66,6 +66,8 @@ On GitHub Pages, large lookups show the table while LBank histories are still be
 
 The hosted panel downloads completed histories in groups and reads individual files if a group is unavailable. If a saved CryptoListing.ws file is missing or damaged, the panel tries the original source. Both the main and LBank charts keep their original price resolution.
 
+The browser shows **Preliminary** LBank charts as qualifying price files arrive. Each included trade must cover the selected duration and entry delay, even in a preview. The progress line shows how many rows the browser has checked and when it is calculating returns or stops. If a file fails to load, **Retry failed downloads** fetches just those files from the saved results. It leaves the signal lookup and completed price histories in place.
+
 All three LBank charts use the same set of trades. Each needs an entry, a later update and coverage through the time limit. Spot markets can supply historical trades in pages. Some markets supply only recent snapshots, and a long history can exceed the request budget. Wirelog excludes short histories from the entire comparison, even if a target or stop was reached early. It never fills gaps with wider candles or another exchange. On the exit-time chart, each second uses the latest available LBank price, starting with the entry price until the first update.
 
 **Trade duration (min)** sets the time limit for all three profit chart pairs, measured from delayed entry. Enter 1 to 1,440 whole minutes. The default is 20. Changing the duration recalculates the charts from the loaded data. Each chart excludes signals with no price update during the selected period.

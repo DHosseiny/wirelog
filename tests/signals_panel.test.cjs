@@ -87,7 +87,7 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
     preloadLbank,
     preload(rows, signal, report) {
       preloads.push({rows, signal, report});
-      return Promise.allSettled(rows.map((row, i) => preloadRow(row, measurement => report(i, measurement), signal)));
+      return Promise.allSettled(rows.map((row, i) => preloadRow(row, (measurement, failed) => report(i, measurement, failed), signal)));
     },
     mount(container, row, signal, foreground, report) {
       mounts.push({container, row, signal, foreground, report});
@@ -845,9 +845,12 @@ test("each profit chart is followed by the same calculation using only eligible 
   const original = latest(panel.profitCharts, "profit");
   assert.equal(original.points[10].tradeCount, 3);
   assert.ok(Math.abs(original.points[10].profit - 0.7 / 3) < 1e-12);
-  assert.match(field("signal-lbank-profit-summary").textContent, /Loading/);
+  assert.match(field("signal-lbank-profit-progress").textContent, /Preliminary.*2 of 3 rows checked/);
+  assert.equal(latest(panel.profitCharts, "lbank-profit").points[10].tradeCount, 1);
+  assert.equal(latest(panel.trailingCharts, "lbank-trailing").displayedCount, 1);
   ready.resolve();
   await flush();
+  assert.equal(field("signal-lbank-profit-progress").textContent, "");
   assert.equal(latest(panel.profitCharts, "profit"), original);
   const compare = latest(panel.profitCharts, "lbank-profit");
   assert.deepEqual({...compare.points[10]}, {profit: -0.05, tradeCount: 2});
@@ -882,6 +885,120 @@ test("each profit chart is followed by the same calculation using only eligible 
     assert.match(field("signal-lbank-" + chart + "-summary").textContent, /No displayed coins.*LBank/);
   }
   assert.equal(latest(panel.profitCharts, "profit").points[1].tradeCount, 0);
+});
+
+test("full-day LBank charts show usable downloads while a slow market waits, and retry only failed files", async () => {
+  const rows = Array.from({length: 822}, (_, i) => ({...row, id: 1000 - i, ticker: "TOKEN" + i, ticker_count: 1,
+    ...(i < 4 ? {lbank_chart_key: "lb1-listing-" + (1000 - i)} :
+      {lbank_miss_key: "lbm1-listing-" + (1000 - i) + "-" + "a".repeat(24)})}));
+  const chart = async (delta, end) => (await preloadMeasurement({venue: "lbank_spot", mk: {q: 1, v: "lbank_spot",
+    tr: {t: [-100000, 1100000, end * 1000 - 1000000], p: [100, delta, 0]}}})).lbank;
+  const good = await chart(20, 86400500), short = await chart(99, 86400000);
+  const recovery = await chart(-10, 86400500);
+  const slow = deferred(), calls = [];
+  let lookups = 0;
+  const panel = await openPanel(true, new Map(), async path => {
+    lookups++;
+    assert.match(path, /count=950/);
+    assert.match(path, /lbank_through_ms=86400500/);
+    return {rows, runId: "123"};
+  }, undefined, undefined, {async preloadLbank(items, signal, report) {
+    calls.push(Array.from(items, item => item.lbank_chart_key).filter(Boolean));
+    if (calls.length > 1) return report(0, recovery);
+    report(0, good);
+    report(1, short);
+    report(2, good);
+    await slow.promise;
+    throw new Error("Last response failed to decode");
+  }});
+  const field = id => panel.document.getElementById("signal-lbank-" + id);
+  const latest = (list, id) => list.findLast(chart => chart.container.id === "signal-lbank-" + id + "-plot");
+  panel.document.getElementById("signal-count").value = "950";
+  panel.input({id: "signal-duration", valueAsNumber: 1440, validity: {valid: true}});
+  await panel.submit();
+  for (const kind of ["trailing", "tp", "profit"]) {
+    assert.match(field(kind + "-progress").textContent, /Preliminary.*821 of 822 rows checked/);
+    assert.doesNotMatch(field(kind + "-summary").textContent, /Loading chart data/);
+  }
+  assert.equal(latest(panel.profitCharts, "profit").points.length, 86401);
+  assert.equal(latest(panel.trailingCharts, "trailing").displayedCount, 1);
+  assert.equal(latest(panel.tpCharts, "tp").points[100].tradeCount, 1);
+  slow.resolve();
+  await flush();
+  assert.match(field("tp-progress").textContent, /1 chart download failed/);
+  assert.match(field("profit-summary").textContent, /2 of 3 signals.*1,440 minutes/);
+  assert.equal(field("trailing-retry").hidden, false);
+  const button = {dataset: {retryDownloads: ""}, closest: selector => selector === "button" ? button : null};
+  await panel.click(button);
+  await flush();
+  assert.deepEqual(calls[1], ["lb1-listing-997"]);
+  assert.equal(lookups, 1);
+  assert.equal(panel.preloads.length, 1);
+  assert.equal(field("trailing-retry").hidden, true);
+  assert.equal(field("tp-progress").textContent, "");
+  const time = latest(panel.profitCharts, "profit");
+  assert.equal(time.delayMs, 500);
+  assert.equal(time.points.length, 86401);
+  assert.ok(time.points.every(point => point.tradeCount === 3));
+  assert.ok(Math.abs(time.points.at(-1).profit - 0.1) < 1e-12);
+  assert.equal(latest(panel.tpCharts, "tp").points[100].tradeCount, 3);
+  assert.equal(latest(panel.trailingCharts, "trailing").displayedCount, 3);
+});
+
+test("primary updates leave a running LBank calculation intact and progress clears after the last stop", async () => {
+  const rows = [row, {...row, id: 41, ticker: "TWO"}].map(item => ({...item, lbank_chart_key: "lb1-" + item.id}));
+  const tasks = [];
+  let now = 0, calls = 0;
+  const prices = {
+    profitAt: () => 0.1,
+    takeProfitWindow() { calls++; now += 300; return {timeoutProfit: 0.1, peakProfit: 0.1}; },
+    shadowCandles() { now += 300; return []; },
+  };
+  const panel = await openPanel(true, new Map(), async () => ({rows}), undefined, undefined, {
+    timing: {performance: {now: () => now}, setTimeout: fn => tasks.push(fn)},
+    async preloadLbank(items, signal, report) { report(0, prices); report(1, prices); },
+  });
+  const field = id => panel.document.getElementById(id);
+  const status = () => field("signal-lbank-trailing-progress").textContent;
+  field("signal-count").value = "2";
+  await panel.submit();
+  assert.match(status(), /Preliminary.*Calculating returns.*1 of 2/);
+  const before = calls;
+  panel.preloads[0].report(0, {peakTimes: {}});
+  assert.equal(calls, before);
+  let sawStops = false;
+  while (tasks.length) {
+    tasks.shift()();
+    await flush();
+    if (/Calculating stops.*of 2/.test(status())) sawStops = true;
+  }
+  assert.ok(sawStops);
+  assert.equal(status(), "");
+  assert.equal(panel.trailingCharts.at(-1).displayedCount, 2);
+  assert.equal(panel.profitCharts.at(-1).points.at(-1).tradeCount, 2);
+});
+
+test("failed primary files with possible LBank prices can be retried without losing the visible comparison", async () => {
+  const rows = [{...row, lbank_chart_key: "lb1-listing-42"}, {...row, id: 41, ticker: "SECOND"}];
+  const prices = {profitAt: () => 0.1, takeProfitWindow: () => ({peakProfit: 0.1, timeoutProfit: 0.1}),
+    shadowCandles: () => []};
+  let attempts = 0;
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (item, report) => {
+    if (item.id !== 41) return;
+    if (!attempts++) report(null, true);
+    else report({peakTimes: {}, lbank: prices});
+  }, undefined, {async preloadLbank(items, signal, report) { report(0, prices); }});
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = "2";
+  await panel.submit();
+  assert.equal(panel.trailingCharts.at(-1).displayedCount, 1);
+  assert.match(field("signal-lbank-trailing-progress").textContent, /1 chart download failed/);
+  const button = {dataset: {retryDownloads: ""}, closest: selector => selector === "button" ? button : null};
+  await panel.click(button);
+  await flush();
+  assert.deepEqual(Array.from(panel.preloads[1].rows, item => item.id), [41]);
+  assert.equal(field("signal-lbank-trailing-progress").textContent, "");
+  assert.equal(panel.trailingCharts.at(-1).displayedCount, 2);
 });
 
 test("reopening and refreshing an unchanged table recalculate peaks and both sets of profit charts", async () => {
@@ -2334,8 +2451,11 @@ test("full-day hosted checkpoints update only newly ready LBank charts and keep 
     assert.match(path, /lbank_through_ms=86400500/);
     preview = onProgress;
     return finished.promise;
-  }, undefined, undefined, {repository: "owner/repo", localStore, preloadLbank: async rows => {
-    for (const item of rows) fetched.push(item.lbank_chart_key);
+  }, undefined, undefined, {repository: "owner/repo", localStore, preloadLbank: async (rows, signal, report) => {
+    rows.forEach((item, index) => {
+      fetched.push(item.lbank_chart_key);
+      report(index, null);
+    });
   }});
   const field = id => panel.document.getElementById(id);
   field("signal-count").value = "2";

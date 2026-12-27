@@ -225,6 +225,175 @@ function compressed(value) {
   return new Response(gzipSync(JSON.stringify(value)));
 }
 
+function downloadClock() {
+  const timers = new Map();
+  return {
+    environment: {AbortSignal: {
+      any: signals => AbortSignal.any(signals),
+      timeout(ms) {
+        const timer = new AbortController();
+        timers.set(ms, timer);
+        return timer.signal;
+      },
+    }},
+    expire(ms) {
+      assert.ok(timers.has(ms), "A download must have a deadline");
+      timers.get(ms).abort(new Error("Download timed out"));
+    },
+  };
+}
+
+async function openPackedTable(mock, environment, result = packedResult) {
+  const app = panel((url, options) => {
+    if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "5.json"}]});
+    if (url.includes("contents/signals/5.json")) return json(result);
+    return mock(url, options);
+  }, true, environment);
+  await app.initialize();
+  await app.latestSignals();
+  return app;
+}
+
+test("aborting the first reader releases it without cancelling a pack shared by current or later readers", async () => {
+  const file = Promise.withResolvers();
+  const first = new AbortController();
+  let downloads = 0, shared;
+  const app = await openPackedTable((url, {signal}) => {
+    assert.ok(url.includes(`signal-packs/${digest}.gz`));
+    downloads++;
+    shared = signal;
+    return file.promise;
+  });
+  const cancelled = app.signalChart(packKeys[0], first.signal);
+  const second = app.signalChart(packKeys[1]);
+  first.abort(new Error("Table closed"));
+  await assert.rejects(cancelled, /Table closed/);
+  assert.equal(shared.aborted, false);
+  const late = app.signalChart(packKeys[0]);
+  file.resolve(compressed(packedCharts));
+  assert.deepEqual(await Promise.all([late, second]), Object.values(packedCharts));
+  assert.equal(downloads, 1);
+});
+
+test("the five decoded pack limit never evicts a still-running download", async () => {
+  const file = Promise.withResolvers();
+  const groups = Array.from({length: 6}, (_, i) => [String(i).repeat(64), ["a-" + i, "b-" + i]]);
+  let downloads = 0;
+  const docs = Object.fromEntries(groups.flatMap(([, keys]) => keys.map(key => [key, {tk: key, mk: {q: 1}}])));
+  const app = await openPackedTable(url => {
+    downloads++;
+    return url.includes(groups[0][0]) ? file.promise : compressed(docs);
+  }, {}, {rows: [], chart_packs: Object.fromEntries(groups)});
+  const first = app.signalChart("a-0");
+  await Promise.all(groups.slice(1).map(([, keys]) => app.signalChart(keys[0])));
+  const last = app.signalChart("b-0");
+  file.resolve(compressed(docs));
+  assert.deepEqual(await Promise.all([first, last]), [docs["a-0"], docs["b-0"]]);
+  assert.equal(downloads, groups.length);
+});
+
+test("timed out and interrupted packs fall back once and can be downloaded again", async () => {
+  for (const failure of ["stalled", "503", "stream"]) {
+    const clock = downloadClock();
+    let downloads = 0, individual = 0;
+    const app = await openPackedTable(url => {
+      if (url.includes(`signal-packs/${digest}.gz`)) {
+        if (++downloads > 1) return compressed(packedCharts);
+        if (failure === "stalled") return new Promise(() => {});
+        if (failure === "503") return json({}, 503);
+        return new Response(new ReadableStream({start(controller) { controller.error(new Error("Transfer stopped")); }}));
+      }
+      assert.ok(url.includes(`signal-charts/${packKeys[0]}.json`));
+      individual++;
+      return json(packedCharts[packKeys[0]]);
+    }, clock.environment);
+    const read = app.signalChart(packKeys[0]);
+    if (failure === "stalled") clock.expire(12000);
+    assert.deepEqual(await read, packedCharts[packKeys[0]]);
+    assert.deepEqual(await app.signalChart(packKeys[1]), packedCharts[packKeys[1]]);
+    assert.deepEqual([downloads, individual], [2, 1], failure);
+  }
+});
+
+test("a rate-limited pack does not multiply the rejected request into individual files", async () => {
+  let downloads = 0;
+  const app = await openPackedTable(url => {
+    assert.ok(url.includes(`signal-packs/${digest}.gz`));
+    return ++downloads === 1 ? json({}, 429) : compressed(packedCharts);
+  });
+  await assert.rejects(app.signalChart(packKeys[0]), {status: 429});
+  assert.deepEqual(await app.signalChart(packKeys[1]), packedCharts[packKeys[1]]);
+});
+
+test("a blocked index releases cancelled readers, falls back on timeout and retries on a new table", async () => {
+  const clock = downloadClock();
+  const rows = Array.from({length: 16}, (_, i) => ({chart_key: packKeys[i] ?? "other-" + i}));
+  let indices = 0, files = 0;
+  const app = panel(url => {
+    if (url.includes("signal-packs/index.json")) {
+      if (++indices === 1) return new Promise(() => {});
+      return json(Object.fromEntries(packKeys.map(key => [key, digest])));
+    }
+    if (url.includes(`signal-packs/${digest}.gz`)) return compressed(packedCharts);
+    files++;
+    return json(packedCharts[packKeys[0]]);
+  }, true, clock.environment);
+  await app.initialize();
+  app.prepareChartPacks(rows);
+  const controller = new AbortController();
+  const cancelled = app.signalChart(packKeys[1], controller.signal);
+  const read = app.signalChart(packKeys[0]);
+  controller.abort();
+  await assert.rejects(cancelled, {name: "AbortError"});
+  clock.expire(8000);
+  assert.deepEqual(await read, packedCharts[packKeys[0]]);
+  app.prepareChartPacks(rows);
+  assert.deepEqual(await app.signalChart(packKeys[1]), packedCharts[packKeys[1]]);
+  assert.deepEqual([indices, files], [2, 1]);
+});
+
+test("opening a saved table bounds the entire tree and base-run response, including stalled JSON", async () => {
+  for (const blocked of ["tree", "base"]) {
+    const clock = downloadClock(), started = Promise.withResolvers();
+    const app = panel((url, {signal}) => {
+      if (blocked === "base") {
+        if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "5.json"}]});
+        if (url.includes("signals/5.json")) return json({rows: [], query: {base_run: "4"}});
+        assert.ok(url.includes("signals/4.json"));
+      }
+      return {ok: true, json() { started.resolve(signal); return new Promise(() => {}); }};
+    }, true, clock.environment);
+    await app.initialize();
+    const opened = app.latestSignals();
+    const signal = await started.promise;
+    clock.expire(30000);
+    await assert.rejects(opened, /Download timed out/);
+    assert.equal(signal.aborted, true);
+  }
+});
+
+test("a stalled checkpoint cannot block the final result, which is independently retryable", async () => {
+  const clock = downloadClock(), {environment} = pollingBrowser();
+  let dispatches = 0, polls = 0, results = 0;
+  function stalled(ms) {
+    return {ok: true, json() { clock.expire(ms); return new Promise(() => {}); }};
+  }
+  const app = panel(url => {
+    if (url.endsWith("/dispatches")) return json({workflow_run_id: ++dispatches});
+    if (url.endsWith("actions/runs/1")) {
+      return ++polls === 1 ? json({status: "in_progress"}) : json({status: "completed", conclusion: "success"});
+    }
+    if (url.includes("signal-progress/1.json")) return stalled(12000);
+    assert.ok(url.includes("signals/1.json"));
+    return ++results === 1 ? stalled(30000) : json({rows: ["final"]});
+  }, true, {...environment, ...clock.environment});
+  await app.initialize();
+  const lookup = () => app.request("/api/signals?count=1", undefined, "v5", () => {});
+  await assert.rejects(lookup(), /Download timed out/);
+  assert.deepEqual((await lookup()).rows, ["final"]);
+  assert.deepEqual([dispatches, polls, results], [1, 3, 2]);
+});
+
 for (const from of ["checkpoint", "completed run", "reopened archive"]) {
   test(`parallel chart reads share one compressed download from a ${from} and keep independent clocks`, async () => {
     const {environment} = pollingBrowser();
