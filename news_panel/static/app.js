@@ -229,7 +229,9 @@ const previousSignalSchema = [...signalSchema, defaultTickerLimit, "include_miss
 const startTimeSchema = [...previousSignalSchema, "feed_detection", "coin_listing_start"];
 const subminuteSchema = [...startTimeSchema, "subminute"];
 const previousSignalVersion = JSON.stringify(subminuteSchema);
-const signalCacheVersion = JSON.stringify([...subminuteSchema, "lbank"]);
+const lbankSignalVersion = JSON.stringify([...subminuteSchema, "lbank"]);
+const signalCacheVersion = JSON.stringify([...subminuteSchema, "lbank", "published_chart_key"]);
+const readableSignalVersions = new Set([previousSignalVersion, lbankSignalVersion, signalCacheVersion]);
 const previewSignalVersions = new Set([
   JSON.stringify([...signalSchema, "2"]),
   JSON.stringify([...signalSchema, defaultTickerLimit]),
@@ -245,6 +247,8 @@ let previousSignalRows = [];
 function validSignalRows(rows) {
   return Array.isArray(rows) && rows.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
     ["Listing", "Delisting"].includes(row.action) && signalFields.every(field => Object.hasOwn(row, field)) &&
+    (row.published_chart_key == null || (!row.chart_key && typeof row.published_chart_key === "string" &&
+      /^cl1-[a-f0-9]{24}$/.test(row.published_chart_key))) &&
     (row.lbank_chart_key == null || (typeof row.lbank_chart_key === "string" && /^lb1-[a-z0-9-]{1,116}$/.test(row.lbank_chart_key))) &&
     ((row.exchange !== "Coinbase" && !Object.hasOwn(row, "chart_key")) ||
       (typeof row.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key))));
@@ -348,7 +352,7 @@ function savedLookup(key, preview = false) {
     // Older lookups never verified the resolution of generated charts.
     return preview && validSignalRows(entry.rows) ? {...entry, rows: entry.rows.filter(row => !row.chart_key)} : null;
   }
-  if ([signalCacheVersion, previousSignalVersion].includes(entry?.version) && validSignalRows(entry.rows)) {
+  if (readableSignalVersions.has(entry?.version) && validSignalRows(entry.rows)) {
     return {...entry, rows: savedSignalRows(entry.rows, entry.version)};
   }
   if (preview) return null;
@@ -357,9 +361,9 @@ function savedLookup(key, preview = false) {
   return null;
 }
 
-function rememberLookup(key, rows, runId, exhausted, resumeAfter, lbankThroughMs) {
+function rememberLookup(key, rows, runId, exhausted, resumeAfter, lbankThroughMs, version = signalCacheVersion) {
   if (!validSignalRows(rows)) return;
-  const entry = {rows, runId, exhausted, resumeAfter, lbankThroughMs, version: signalCacheVersion, savedAt: Date.now()};
+  const entry = {rows, runId, exhausted, resumeAfter, lbankThroughMs, version, savedAt: Date.now()};
   signalLookups.set(key, entry);
   try { localStorage.setItem(key, JSON.stringify(entry)); } catch { /* Keep the in-memory copy. */ }
 }
@@ -416,7 +420,7 @@ function restoreLocalSignals() {
   const saved = (latest?.savedAt || 0) > (tab?.savedAt || 0) ? latest : tab;
   if (!Number.isSafeInteger(saved?.requested) || saved.requested < 1 || !Array.isArray(saved.rows)) return;
   if (signals.result && (!saved.savedAt || signals.result.savedAt >= saved.savedAt)) return;
-  if ([signalCacheVersion, previousSignalVersion].includes(saved.version) && validSignalRows(saved.rows)) {
+  if (readableSignalVersions.has(saved.version) && validSignalRows(saved.rows)) {
     saved.rows = savedSignalRows(saved.rows, saved.version);
     signals.result = saved;
     signals.tickerLimit = saved.tickerLimit || defaultTickerLimit;
@@ -427,7 +431,7 @@ function restoreLocalSignals() {
     const cached = savedLookup(key);
     if (!cached || (cached.exhausted === undefined && cached.rows.length === saved.rows.length)) {
       rememberLookup(key, saved.rows, undefined, signalPostCount(saved.rows) < saved.requested, saved.resumeAfter,
-        saved.lbankThroughMs);
+        saved.lbankThroughMs, saved.version);
     }
   } else {
     try { sessionStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
@@ -459,8 +463,9 @@ function signalCoinKey(row) {
   return `${signalPost(row)}/${row.ticker}`;
 }
 
-function signalMeasurementKey(row, key = row.chart_key) {
-  return (key || signalCoinKey(row)) + "/" + signalStart(row);
+function signalMeasurementKey(row, key) {
+  const source = key ? "lbank/" + key : row.chart_key || row.published_chart_key || signalCoinKey(row);
+  return source + "/" + signalAnchorKind(row) + "/" + signalStart(row);
 }
 
 function matchesTickerPosition(row, selection) {
@@ -1056,7 +1061,7 @@ function samePrimaryRow(a, b) {
   return a === b || primary(a) === primary(b);
 }
 
-function updateSignalResults(refresh = false) {
+function updateSignalResults(refresh = false, recalculate = false) {
   const rows = signals.result?.rows || [];
   syncSignalTickerLimit(rows);
   const visible = matchingSignalRows(rows);
@@ -1072,9 +1077,12 @@ function updateSignalResults(refresh = false) {
       for (const row of changed) {
         if (row.lbank_chart_key) signalCharts.measurementsById.delete(signalMeasurementKey(row, row.lbank_chart_key));
       }
-      updateLbankProfits(eligibleSignalRows());
       preloadLbankCharts(changed, signalCharts.session.signal);
     }
+    // A successful incremental lookup can leave the table entirely unchanged.
+    // Rebuild both portfolios without restarting the data downloads.
+    if (recalculate && visible.length) updateSignalSummaries();
+    else if (changed.length) updateLbankProfits(eligibleSignalRows());
   }
   if (!sameRows || refresh) {
     // Keep an expanded chart's range when a fresh lookup returns the same rows.
@@ -1105,6 +1113,7 @@ function updateSignalResults(refresh = false) {
 function preloadSignalCharts(rows) {
   signalCharts.session = new AbortController();
   const {signal} = signalCharts.session;
+  hosted?.prepareChartPacks?.(rows);
   // All rows contribute to the portfolio. Only expanded rows need a live iframe.
   window.wirelogSignalChart.preload(rows, signal, (index, measurement) => {
     if (signal.aborted) return;
@@ -1282,7 +1291,7 @@ async function signalsPage(version) {
       if (previewSignalVersions.has(saved?.query?.schema) && validSignalRows(saved.rows)) {
         previousSignalRows = saved.rows.filter(row => !row.chart_key);
       }
-      if ([signalCacheVersion, previousSignalVersion].includes(saved?.query?.schema) && validSignalRows(saved.rows)) {
+      if (readableSignalVersions.has(saved?.query?.schema) && validSignalRows(saved.rows)) {
         const {runId, query} = saved;
         const rows = mergeSignalRows(savedSignalRows(saved.rows, query.schema));
         signals.count = String(query.count || signalPostCount(rows) || 20);
@@ -1297,7 +1306,7 @@ async function signalsPage(version) {
         if (cached?.runId !== runId || cached?.exhausted === undefined) {
           const newerOnly = signalFeeds.some(feed => query["after_" + feed]) && !signalFeeds.some(feed => query["before_" + feed]);
           rememberLookup(key, rows, runId, signalPostCount(rows) < query.count || Boolean(newerOnly),
-            saved.resume_after ?? saved.empty_after, query.lbank_through_ms);
+            saved.resume_after ?? saved.empty_after, query.lbank_through_ms, query.schema);
         }
         rememberHostedTable(key, runId, Number(signals.count));
         signals.result = {rows: firstSignalPosts(rows, query.count), runId, requested: query.count,
@@ -1376,8 +1385,10 @@ async function loadSignals() {
   // can prove how much history was checked or serve as the archived base run.
   const preview = cached ? [] : cachedSignalPreview(count);
   const cachedCount = signalPostCount(rows);
-  // A cursor-only refresh would skip every old row that needs a longer history.
-  const refreshCharts = rows.some(row => row.chart_pending || row.lbank_chart_pending) ||
+  // Old tables still open immediately. Revisit their rows once to populate the
+  // published histories before using incremental cursors with the new schema.
+  const refreshCharts = (cached && cached.version !== signalCacheVersion) ||
+    rows.some(row => row.chart_pending || row.lbank_chart_pending) ||
     (rows.length > 0 && throughMs > (cached.lbankThroughMs || 0));
   const pending = {key, count, refreshCharts, lbankThroughMs: throughMs};
   signals.pending = pending;
@@ -1468,7 +1479,9 @@ async function loadSignals() {
     if (signals.pending === pending) {
       signals.pending = null;
       signals.loading = false;
-      if (state.route.section === "signals" && byId("load-signals")) updateSignalResults(fresh && !pending.hasPreview && !signals.error);
+      if (state.route.section === "signals" && byId("load-signals")) {
+        updateSignalResults(fresh && !pending.hasPreview && !signals.error, !signals.error);
+      }
     }
   }
 }
@@ -1687,6 +1700,7 @@ async function navigate() {
   const version = ++state.version;
   clearTimeout(state.timer);
   closeSignalCharts();
+  signalCharts.measurementsById.clear();
   hosted?.cancelCandles();
   state.route = route();
   try {

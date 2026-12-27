@@ -380,7 +380,7 @@ test("published chart prices, peaks, profit windows and frame use the feed's mic
   assert.equal(payload.mk.tr.t[0], -20000);
   assert.equal(payload.mk.tr.t[1], 620000);
   assert.ok(frame.srcdoc.includes(`data-sec="${Math.floor(us / 1e6)}"`));
-  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 2);
+  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 1);
   controller.abort();
 });
 
@@ -421,7 +421,7 @@ test("a provider baseline after feed detection cannot supply a starting price", 
   controller.abort();
 });
 
-test("published Coin Listing charts use the selected clock and distinguish simultaneous events in cache", async () => {
+test("one published download yields separate results for detection, announcement and Telegram clocks", async () => {
   const us = Date.parse(row.timestamp) * 1000;
   const doc = {us, stats: {p0: 120, last_before_ms: -800}, mk: {q: 1,
     tr: {t: [-1000000, 200000, 900000, 1000000], p: [100, 20, 10, 5]}}};
@@ -449,7 +449,7 @@ test("published Coin Listing charts use the selected clock and distinguish simul
     assert.equal(payload.anchor, kind);
     assert.ok(frame.srcdoc.includes(`data-sec="${Math.floor(expected / 1e6)}"`));
   }
-  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 3);
+  assert.equal(calls.filter(path => path.startsWith("/charts/")).length, 1);
   controller.abort();
 });
 
@@ -701,31 +701,20 @@ test("completed charts survive table resizing", async () => {
   assert.equal(calls.length, 1);
 });
 
-function chartCache() {
-  const files = new Map();
-  const cache = {
-    match: async url => files.get(url)?.clone(),
-    put: async (url, response) => files.set(url, response),
-    keys: async () => [...files.keys()],
-    delete: async url => files.delete(url),
-  };
-  return {files, cache, open: async () => cache};
-}
-
 const savedChart = {
   tk: coinbase.ticker, us: Date.parse(coinbase.timestamp) * 1000, venue: "lbank_spot",
   stats: {p0: 100, coverage_s: 86400.5}, encours: false,
   mk: {q: 1, tr: {t: [-1000, 501000, 86400000000], p: [100, 0, 25]}},
 };
 
-test("reopening a hosted archive restores both full histories, scoped by repository, key and clock", async () => {
-  const storage = chartCache(), requests = [];
+test("reopening the panel reads the archive again without accessing browser chart storage", async () => {
+  const opened = [], requests = [];
   const signal = {...coinbase, lbank_chart_key: "lb1-listing-3603-24h"};
-  async function visit(repository, item = signal) {
+  for (let visit = 0; visit < 2; visit++) {
     const {api, controller, window, container, frame} = renderer(assert.fail);
-    window.caches = storage;
+    window.caches = {open: async name => { opened.push(name); }};
     window.wirelogHosted = {
-      chartScope: () => repository,
+      chartScope: () => "owner/repo",
       signalChart: async key => {
         requests.push(key);
         return structuredClone(savedChart);
@@ -733,43 +722,57 @@ test("reopening a hosted archive restores both full histories, scoped by reposit
     };
     let main, supplement;
     await Promise.all([
+      api.preload([signal], controller.signal, (_, data) => { main = data; }),
+      api.preloadLbank([signal], controller.signal, (_, data) => { supplement = data; }),
+    ]);
+    await api.mount(container, signal, controller.signal);
+    assert.match(frame.srcdoc, /86400000000/);
+    assert.equal(main.profitAt(86400500, 500), 0.25);
+    assert.equal(supplement.profitAt(86400500, 500), 0.25);
+    assert.equal(supplement.profitAt(86400501, 500), null);
+    controller.abort();
+  }
+  assert.deepEqual(opened, []);
+  assert.deepEqual(requests, [signal.chart_key, signal.lbank_chart_key, signal.chart_key, signal.lbank_chart_key]);
+});
+
+test("main and LBank calculations share one raw download and are rebuilt for each table session", async () => {
+  const key = "lb1-listing-3603-24h", requests = [];
+  const item = {...coinbase, chart_key: key, lbank_chart_key: key};
+  const {api, window} = renderer(assert.fail);
+  window.wirelogHosted = {signalChart: async key => {
+    requests.push(key);
+    return structuredClone(savedChart);
+  }};
+  async function measure() {
+    const controller = new AbortController();
+    let main, supplement;
+    await Promise.all([
       api.preload([item], controller.signal, (_, data) => { main = data; }),
       api.preloadLbank([item], controller.signal, (_, data) => { supplement = data; }),
     ]);
-    await api.mount(container, item, controller.signal);
-    assert.match(frame.srcdoc, /86400000000/);
-    if (!item.detected_at) {
-      assert.equal(main.profitAt(86400500, 500), 0.25);
-      assert.equal(supplement.profitAt(86400500, 500), 0.25);
-      assert.equal(supplement.profitAt(86400501, 500), null);
-    }
     controller.abort();
+    return {main, supplement};
   }
-  await visit("Owner/Repo");
-  assert.equal(storage.files.size, 2);
-  for (const [url, response] of storage.files) {
-    assert.equal(new URL(url).origin, "https://example.test");
-    assert.equal(response.headers.has("authorization"), false);
-    assert.deepEqual(await response.clone().json(), savedChart);
+  const first = await measure();
+  first.main.metrics[0].value = "stale";
+  const second = await measure();
+  assert.deepEqual(requests, [key]);
+  assert.equal(second.main.metrics[0].value, "100.00");
+  assert.equal(second.supplement.metrics, undefined);
+  for (const kind of ["main", "supplement"]) {
+    assert.notEqual(first[kind].profitAt, second[kind].profitAt);
+    assert.equal(second[kind].profitAt(86400500, 500), 0.25);
   }
-  await visit("owner/repo");
-  assert.equal(requests.length, 2);
-  await visit("owner/another-project");
-  assert.equal(requests.length, 4);
-  await visit("owner/repo", {...signal, detected_at: "2026-12-07T07:30:03.000501Z"});
-  assert.equal(requests.length, 6);
-  await visit("owner/repo", {...signal, lbank_chart_key: "lb1-listing-3603-longer"});
-  assert.deepEqual(requests.slice(6), ["lb1-listing-3603-longer"]);
 });
 
-test("live, incomplete and pending charts bypass persistent and in-memory reuse", async () => {
+test("live, incomplete and pending charts are fetched again on the next table load", async () => {
   for (const [rowFlags, chartFlags] of [
     [{chart_pending: true, lbank_chart_pending: true}, {}],
     [{}, {encours: true}], [{}, {incomplete: true}],
   ]) {
     const item = {...coinbase, lbank_chart_key: "lb1-listing-test", ...rowFlags};
     const {api, window} = renderer(assert.fail);
-    window.caches = chartCache();
     let requests = 0;
     window.wirelogHosted = {chartScope: () => "owner/repo", signalChart: async () => {
       requests++;
@@ -782,38 +785,98 @@ test("live, incomplete and pending charts bypass persistent and in-memory reuse"
       controller.abort();
     }
     assert.equal(requests, 4);
-    assert.equal(window.caches.files.size, 0);
   }
 });
 
-test("damaged data and disabled browser storage fall back to the hosted reader", async () => {
-  for (const invalid of [null, false, {incomplete: true}, {tk: "OTHER"}, {us: savedChart.us - 1}, {mk: {}}]) {
-    const {api, window, controller} = renderer(assert.fail);
-    const cache = chartCache();
-    cache.cache.match = async () => invalid ? Response.json({...savedChart, ...invalid}) : new Response("{");
-    if (invalid === null) cache.open = async () => { throw new Error("Storage denied"); };
-    window.caches = cache;
-    let requests = 0, measurement;
-    window.wirelogHosted = {chartScope: () => "owner/repo", signalChart: async () => {
-      requests++;
-      return structuredClone(savedChart);
+const archivedRow = {...row, published_chart_key: "cl1-0123456789abcdef01234567"};
+const publishedChart = {
+  tk: row.ticker, cex: row.exchange, us: Date.parse(row.timestamp) * 1000,
+  stats: {p0: 100, coverage_s: 61}, encours: false,
+  mk: {q: 1, tr: {t: [-1000000, 1250000, 750000, 60000000], p: [100, 25, 25, -25]}},
+};
+
+for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} saved CryptoListing data keeps the provider link and realigns from raw prices`, async () => {
+    const {api, window, container, frame, calls} = renderer(assert.fail, () => Response.json(publishedChart));
+    const requests = [], opened = [];
+    window.caches = {open: async name => { opened.push(name); }};
+    if (hosted) window.wirelogHosted = {signalChart: async key => {
+      requests.push(key);
+      return structuredClone(publishedChart);
     }};
-    await api.preload([{...coinbase, detected_at: coinbase.timestamp}], controller.signal,
-      (_, data) => { measurement = data; });
-    assert.equal(requests, 1);
-    assert.equal(measurement.profitAt(86400500, 500), 0.25);
+    const slug = chartSlug(row);
+    assert.equal(chartSlug(archivedRow), slug);
+    for (const [ms, baseline, profit] of [[500, "125.00", 0.2], [100, "100.00", 0.25]]) {
+      const item = {...archivedRow, detected_at: new Date(Date.parse(row.timestamp) + ms).toISOString()};
+      const controller = new AbortController();
+      let chart;
+      await api.preload([item], controller.signal, (_, data) => { chart = data; });
+      assert.equal(chart.metrics[0].value, baseline);
+      assert.equal(chart.profitAt(500), profit);
+      await api.mount(container, item, controller.signal);
+      assert.match(frame.title, /CryptoListing\.ws/);
+      assert.ok(frame.srcdoc.includes(`data-slug="${slug}"`));
+      assert.ok(frame.srcdoc.includes(`href="https://cryptolisting.ws/listings/${slug}/"`));
+      const doc = JSON.parse(frame.srcdoc.match(/id="chart-data">([^<]+)<\/script>/)[1]);
+      assert.equal(doc.us, publishedChart.us + ms * 1000);
+      assert.equal(doc.mk.tr.t[0], -1000000 - ms * 1000);
+      controller.abort();
+    }
+    assert.deepEqual(requests, hosted ? [archivedRow.published_chart_key] : []);
+    assert.deepEqual(calls.filter(path => path.endsWith(".json")),
+      hosted ? [] : [`/api/signal-charts/${archivedRow.published_chart_key}.json`]);
+    assert.deepEqual(opened, []);
+  });
+}
+
+test("saved peak values are recalculated from prices even when both clocks agree", async () => {
+  const raw = {...publishedChart, stats: {p0: 999, coverage_s: 61, peak_10s: {at_ms: 10, price: 888}}};
+  const {api, window} = renderer(assert.fail);
+  let downloads = 0;
+  window.wirelogHosted = {signalChart: async () => { downloads++; return raw; }};
+  for (let visit = 0; visit < 2; visit++) {
+    const controller = new AbortController();
+    let chart;
+    await api.preload([{...archivedRow, detected_at: row.timestamp}], controller.signal, (_, data) => { chart = data; });
+    assert.equal(chart.metrics[0].value, "100.00");
+    assert.equal(chart.peakTimes["10s"], 1000);
+    assert.equal(chart.metrics[2].value, "+50.0%");
+    assert.equal(chart.profitAt(1000, 500), 0.2);
+    assert.equal(raw.stats.peak_10s.price, 888);
+    controller.abort();
+  }
+  assert.equal(downloads, 1);
+});
+
+test("missing and damaged archived CryptoListing data fall back to the original provider", async () => {
+  for (const failed of [null, new Error("Not found"), {...publishedChart, tk: "OTHER"}, {...publishedChart, mk: {}},
+    {...publishedChart, mk: {q: 1, tr: {t: [-1, 2], p: [100, null]}}}]) {
+    const requested = [];
+    const {api, window, controller, calls} = renderer(() => Response.json(publishedChart));
+    window.wirelogHosted = {signalChart: async key => {
+      requested.push(key);
+      if (failed instanceof Error) throw failed;
+      return failed;
+    }};
+    let measurement;
+    await api.preload([archivedRow], controller.signal, (_, data) => { measurement = data; });
+    assert.deepEqual(requested, [archivedRow.published_chart_key]);
+    assert.deepEqual(calls, [`/charts/${chartSlug(row)}.json`]);
+    assert.equal(measurement.profitAt(1000), 0.5);
     controller.abort();
   }
 });
 
-test("local files and public provider responses stay out of archive storage", async () => {
-  const {api, window, controller} = renderer(() => Response.json({...savedChart, tk: row.ticker}), () => Response.json(savedChart));
-  window.caches = chartCache();
-  await api.preload([coinbase], controller.signal);
-  window.wirelogHosted = {chartScope: () => "owner/repo", signalChart: assert.fail};
-  await api.preload([row], new AbortController().signal);
-  assert.equal(window.caches.files.size, 0);
-  controller.abort();
+test("a missing local published chart falls back and malformed keys never become file paths", async () => {
+  for (const key of [archivedRow.published_chart_key, "../invalid", "cl1-short", "cb1-generated"]) {
+    const {api, controller, calls} = renderer(() => Response.json(publishedChart), () => new Response(null, {status: 404}));
+    let measurement;
+    await api.preload([{...row, published_chart_key: key}], controller.signal, (_, data) => { measurement = data; });
+    const local = key === archivedRow.published_chart_key ? [`/api/signal-charts/${key}.json`] : [];
+    assert.deepEqual(calls, [...local, `/charts/${chartSlug(row)}.json`]);
+    assert.equal(measurement.profitAt(1000), 0.5);
+    controller.abort();
+  }
 });
 
 test("a full queue of published charts does not block generated chart downloads", async () => {
@@ -832,25 +895,23 @@ test("a full queue of published charts does not block generated chart downloads"
   await work;
 });
 
-test("bounded cache reads prioritize a clicked row even when all network slots are busy", async () => {
+test("the archive queue prioritizes a clicked row even when both download queues are busy", async () => {
   const rows = ["a", "b", "c", "d", "e"].map(id => ({...coinbase, chart_key: "cb1-" + id}));
   const network = [], reads = [];
   const {api, window, controller, container} = renderer(() => new Promise(resolve => network.push(resolve)));
-  window.wirelogHosted = {chartScope: () => "owner/repo", signalChart: assert.fail};
-  window.caches = chartCache();
-  window.caches.cache.match = url => new Promise(resolve => reads.push({
-    url, finish: () => resolve(Response.json(savedChart)),
-  }));
+  window.wirelogHosted = {signalChart: key => new Promise(resolve => reads.push({
+    key, finish: () => resolve(structuredClone(savedChart)),
+  }))};
   const background = api.preload(["A", "B", "C"].map(ticker => ({...row, ticker})), controller.signal);
   const saved = api.preload(rows, controller.signal);
   await nextTurn();
   assert.equal(network.length, 3);
-  assert.equal(reads.length, 2);
+  assert.equal(reads.length, 3);
   const mounted = api.mount(container, rows[4], controller.signal);
   reads[0].finish();
   await nextTurn();
-  assert.match(reads[2].url, /cb1-e/);
-  reads[2].finish();
+  assert.equal(reads[3].key, "cb1-e");
+  reads[3].finish();
   await mounted;
   assert.match(container.child.srcdoc, /86400000000/);
   controller.abort();

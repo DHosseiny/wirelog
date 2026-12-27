@@ -255,6 +255,39 @@ for (const from of ["checkpoint", "completed run", "reopened archive"]) {
   });
 }
 
+test("reopening a large saved table reads shared packs even when the current run is unchanged", async () => {
+  const rows = Array.from({length: 8}, (_, i) => ({
+    published_chart_key: "cl1-" + String(i).padStart(24, "0"), lbank_chart_key: "lb1-listing-" + (i + 1),
+  }));
+  const keys = rows.flatMap(row => [row.published_chart_key, row.lbank_chart_key]);
+  const docs = Object.fromEntries(keys.map((key, i) => [key, {tk: String(i), mk: {q: 1}}]));
+  for (const available of [true, false]) {
+    let lookups = 0, downloads = 0, individual = 0;
+    const app = panel(url => {
+      if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "5.json"}]});
+      if (url.includes("signal-packs/index.json")) {
+        lookups++;
+        return available ? json(Object.fromEntries(keys.map(key => [key, digest]))) : json({}, 404);
+      }
+      if (url.includes(`signal-packs/${digest}.gz`)) {
+        downloads++;
+        return compressed(docs);
+      }
+      individual++;
+      const key = keys.find(k => url.includes(`signal-charts/${k}.json`));
+      assert.ok(key);
+      return json(docs[key]);
+    });
+    await app.initialize();
+    app.prepareChartPacks(rows);
+    app.prepareChartPacks(rows);
+    const reads = keys.map(key => app.signalChart(key));
+    assert.equal(await app.latestSignals("5"), null);
+    assert.deepEqual(await Promise.all(reads), Object.values(docs));
+    assert.deepEqual([lookups, downloads, individual], available ? [1, 1, 0] : [1, 0, keys.length]);
+  }
+});
+
 test("missing, corrupt or incomplete packs fall back to canonical chart files", async () => {
   for (const failure of ["404", "gzip", "missing key", "live", "incomplete", "unsupported"]) {
     let downloads = 0, individual = 0;

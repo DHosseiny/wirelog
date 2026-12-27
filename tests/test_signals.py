@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import datetime
 from html import escape
@@ -74,7 +75,7 @@ def chart_index(*listings, day="2026-11-13"):
 
 
 def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None, coin_listing=None, *, lbank=False):
-    calls = SimpleNamespace(chart_index=0, upbit_catalog=0, chart_catalog=0, charts={},
+    calls = SimpleNamespace(chart_index=0, upbit_catalog=0, chart_catalog=0, charts={}, chart_requests=[],
                             cursors=[], delisting_cursors=[], coin_cursors=[], listing_searches=[])
     if index is None:
         index = chart_index("upbit-spot-listing-one")
@@ -86,7 +87,11 @@ def mock_feeds(monkeypatch, pages, index=None, chart_events=(), delistings=None,
     def get(self, url, params=None):
         if url.startswith("https://static.cryptolisting.ws/charts/"):
             slug = url.rsplit("/", 1)[1].removesuffix(".json")
-            return SimpleNamespace(json=lambda: calls.charts.get(slug, {"mk": {"tr": {"t": [1]}}}))
+            calls.chart_requests.append(slug)
+            chart = calls.charts.get(slug, {"mk": {"tr": {"t": [1]}}})
+            if isinstance(chart, Exception):
+                raise chart
+            return SimpleNamespace(json=lambda: chart)
         if url == "https://newlistings.pro/upbit-websocket-listings":
             calls.upbit_catalog += 1
             return SimpleNamespace(content=b"")
@@ -139,7 +144,8 @@ def test_collect_pages_deduplicates_and_counts_accepted_messages(monkeypatch):
     assert rows[0] == {"id": 42, "channel": "NewListingsFeed", "text": "$A, $B listed on Upbit spot (KRW)・\n$B more",
                        "timestamp": "2026-11-13T04:46:42Z", "ticker": "A", "ticker_count": 2, "exchange": "Upbit",
                        "action": "Listing", "market": "Spot", "currency": "KRW", "ticker_position": 1,
-                       "announcement_url": None, "newlistings_url": None, "detected_at": None, "trade_times": None}
+                       "announcement_url": None, "newlistings_url": None, "detected_at": None, "trade_times": None,
+                       "chart_pending": True}
 
 
 def test_schedules_loaded_for_requested_signals_even_with_known_currency(monkeypatch):
@@ -484,11 +490,91 @@ def viewer_chart(row, **extra):
     return {"tk": row["ticker"], "us": round(anchor.timestamp() * 1_000_000), "mk": {"q": 0.001}, **extra}
 
 
+@pytest.mark.parametrize("clock,series,detected", [
+    ({"us": 1794545202123456}, {"tr": {"t": [-10, 20], "p": [100, 2]}}, "2026-11-13T04:46:42.123456Z"),
+    ({"t0": 1794545202123}, {"a": {"s": [-1.123, 1], "c": [100, 2]}}, "2026-11-13T04:46:42.123000Z"),
+])
+def test_published_history_preserves_original_data_across_changed_detection_times(
+        tmp_path, monkeypatch, clock, series, detected):
+    events = []
+    calls = mock_feeds(monkeypatch, {None: page(message(3, "$One listed on Upbit spot"))}, chart_events=events)
+    slug = "upbit-spot-listing-one-2026-11-13"
+    key = "cl1-" + hashlib.sha256(slug.encode()).hexdigest()[:24]
+    original = {"tk": "ONE", **clock, "mk": {"q": 0.01, **series}, "stats": {"p0": 1.0}, "encours": False}
+    calls.charts[slug] = original
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        params = {"count": 1, "include_missing_charts": False}
+        row, = client.get("/api/signals", params=params).json()["rows"]
+        assert row["published_chart_key"] == key
+        assert "chart_pending" not in row and "chart_key" not in row and "mk" not in row
+        assert row["detected_at"] == detected
+        events.append({"cex": "upbit", "type": "spot_listing", "ticker": "ONE", "detected_at_us": 1794545201000000})
+        calls.charts[slug] = requests.Timeout()
+        newer, = client.get("/api/signals?count=1").json()["rows"]
+        assert newer["published_chart_key"] == key and newer["detected_at"] == "2026-11-13T04:46:41.000000Z"
+        assert calls.chart_requests == [slug]
+        assert client.get(f"/api/signal-charts/{key}.json").json() == original
+        assert client.get(f"/api/signal-charts/{key}0.json").status_code == 404
+
+
+@pytest.mark.parametrize("initial", [
+    requests.Timeout(), None, {"encours": True}, {"incomplete": True}, {"tk": "OTHER"}, {"us": 0},
+    {"mk": []}, {"mk": {"q": 0, "tr": {"t": [1], "p": [100]}}},
+    {"mk": {"q": 1, "tr": {"t": [-10, 20], "p": [100]}}},
+    {"mk": {"q": 1, "a": {"s": [0, 1], "c": [100, None]}}},
+])
+def test_published_cache_retries_unavailable_unfinished_and_invalid_histories(tmp_path, monkeypatch, initial):
+    calls = mock_feeds(monkeypatch, {None: page(message(3, "$ONE listed on Upbit spot"))})
+    slug = "upbit-spot-listing-one-2026-11-13"
+    finished = {"tk": "ONE", "us": 1794545202123456, "mk": {"q": 1, "tr": {"t": [-10, 20], "p": [100, 5]}}}
+    calls.charts[slug] = {**finished, **initial} if isinstance(initial, dict) else initial
+    options = dict(count=1, chart_dir=tmp_path, include_missing_charts=False)
+    row, = signals.collect_signals(**options)["rows"]
+    assert row["chart_pending"] and "published_chart_key" not in row
+    if initial == {"tk": "OTHER"}:
+        assert row["detected_at"] is None
+    assert not list(tmp_path.glob("cl1-*.json"))
+    calls.charts[slug] = finished
+    ready, = signals.collect_signals(**options)["rows"]
+    path = tmp_path / (ready["published_chart_key"] + ".json")
+    assert "chart_pending" not in ready and json.loads(path.read_bytes()) == finished
+    assert calls.chart_requests == [slug, slug]
+
+
+def test_unwritable_published_cache_keeps_direct_source_and_lbank_clock(tmp_path, monkeypatch):
+    calls = mock_feeds(monkeypatch, {None: page(message(3, "$ONE listed on Upbit spot"))})
+    calls.charts["upbit-spot-listing-one-2026-11-13"] = {
+        "tk": "ONE", "us": 1794545202123456, "mk": {"q": 1, "tr": {"t": [-10, 20], "p": [100, 5]}}}
+
+    def full(*args, **kwargs):
+        raise OSError("Disk full")
+
+    monkeypatch.setattr("news_panel.signal_charts.NamedTemporaryFile", full)
+    row, = signals.collect_signals(1, chart_dir=tmp_path, include_missing_charts=False)["rows"]
+    assert "chart_key" not in row and "published_chart_key" not in row and row["chart_pending"]
+    assert row["detected_at"] == "2026-11-13T04:46:42.123456Z"
+
+
+def test_published_cache_replaces_damaged_and_mismatched_copies(tmp_path, monkeypatch):
+    calls = mock_feeds(monkeypatch, {None: page(message(3, "$ONE listed on Upbit spot"))})
+    slug = "upbit-spot-listing-one-2026-11-13"
+    chart = calls.charts[slug] = {"tk": "ONE", "us": 1794545202123456,
+                                 "mk": {"q": 1, "b": {"s": [-10, 10], "c": [100, -1]}}}
+    row, = signals.collect_signals(1, chart_dir=tmp_path)["rows"]
+    path = tmp_path / (row["published_chart_key"] + ".json")
+    for bad in ("{", json.dumps({**chart, "tk": "OTHER"}), json.dumps({**chart, "incomplete": True})):
+        path.write_text(bad)
+        assert signals.collect_signals(1, chart_dir=tmp_path)["rows"] == [row]
+        assert json.loads(path.read_bytes()) == chart
+    assert calls.chart_requests == [slug] * 4
+
+
 def test_published_rows_have_independent_cached_lbank_histories_even_with_generated_rows_off(tmp_path, monkeypatch):
     calls = mock_feeds(monkeypatch, {None: page(message(3, "$ONE, $TWO listed on Upbit spot"))},
                        chart_index("upbit-spot-listing-one", "upbit-spot-listing-two"), lbank=True)
     calls.charts["upbit-spot-listing-one-2026-11-13"] = {
-        "us": 1794545202123456, "mk": {"v": "binance_perp", "q": 1, "tr": {"t": [1]}}}
+        "tk": "ONE", "us": 1794545202123456,
+        "mk": {"v": "binance_perp", "q": 1, "tr": {"t": [-10, 20], "p": [99, 2]}}}
     lookups = []
 
     def generate(self, rows, *, lbank_only):
@@ -508,11 +594,13 @@ def test_published_rows_have_independent_cached_lbank_histories_even_with_genera
             query = {"count": 1, "include_missing_charts": False, "lbank_through_ms": 1_200_500}
             first, second = client.get("/api/signals", params=query).json()["rows"]
             assert "chart_key" not in first and "chart_key" not in second
+            assert first["published_chart_key"].startswith("cl1-")
             assert second["ticker"] == "TWO" and "lbank_chart_key" not in second
             assert first["lbank_chart_key"].startswith("lb1-listing-3-")
             chart = client.get(f"/api/signal-charts/{first['lbank_chart_key']}.json").json()
             assert chart["tk"] == "ONE" and chart["mk"]["v"] == "lbank_spot"
     assert lookups == ["ONE", "TWO", "TWO"]
+    assert calls.chart_requests.count("upbit-spot-listing-one-2026-11-13") == 1
 
 
 def test_only_adds_lbank_when_the_primary_did_not_already_resolve_it(tmp_path, monkeypatch):

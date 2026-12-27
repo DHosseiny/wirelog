@@ -18,6 +18,8 @@ from .sources.base import CHANNELS
 
 
 TREE_BATCH_BYTES = 4 * 1024 * 1024
+SIGNAL_CHARTS = (("chart_key", "chart_pending"), ("published_chart_key", "chart_pending"),
+                 ("lbank_chart_key", "lbank_chart_pending"))
 
 
 class ArchiveError(RuntimeError):
@@ -168,7 +170,9 @@ class ArchivePublisher:
         data = self._read("signal-packs/index.json", head, optional=True)
         self._pack_index = json.loads(data) if data else {}
         packs, additions = [], {}
-        for field in ("chart_key", "lbank_chart_key"):
+        # Primary charts are read in row order, regardless of which provider
+        # supplied them. LBank comparisons are read in a separate pass.
+        for supplemental in (False, True):
             batch, size = [], 0
 
             def flush():
@@ -183,8 +187,7 @@ class ArchivePublisher:
                 additions.update(dict.fromkeys((key for key, _ in batch), digest))
 
             for key, links in references.items():
-                row = links[0][0]
-                if (row.get(field) != key or key in self._pack_index or
+                if ((links[0][1] == "lbank_chart_pending") != supplemental or key in self._pack_index or
                         any(item.get(flag) for item, flag in links)):
                     continue
                 path = _local_file(root, key + ".json")
@@ -208,7 +211,7 @@ class ArchivePublisher:
         entries = []
         references = {}
         for row in result.get("rows", []):
-            for field, flag in (("chart_key", "chart_pending"), ("lbank_chart_key", "lbank_chart_pending")):
+            for field, flag in SIGNAL_CHARTS:
                 if key := row.get(field):
                     references.setdefault(key, []).append((row, flag))
         pending, stamps = {}, {}

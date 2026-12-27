@@ -176,12 +176,12 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     return signalChartSlug(row);
   }
 
-  async function viewerChart(key, signal) {
+  async function savedChart(key, signal) {
     if (window.wirelogHosted) return window.wirelogHosted.signalChart(key, signal);
     const response = await fetch(new URL("/api/signal-charts/" + key + ".json", templateUrl), {
       signal, cache: "no-store",
     });
-    if (!response.ok) throw new Error("Could not load the saved Candle Viewer chart.");
+    if (!response.ok) throw new Error("Could not load the saved chart.");
     return response.json();
   }
   const peakPeriods = {"10s": "10 s", "1m": "1 min", "1h": "1 h", "24h": "24 h"};
@@ -206,17 +206,24 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     doc.anchor = anchor;
     doc.us = us;
     doc.t0 = Math.floor(us / 1000);
-    if (origin === us) return null;
     // The provider encodes only the first value relative to its detection.
     // Moving that value keeps every print and candle at its real UTC instant.
     const shift = origin - us;
     const market = doc.mk;
     if (!(market?.q > 0) || !Number.isFinite(market.q)) throw new Error("The chart has no usable price history.");
     const shiftMs = ms => (Math.round(ms * 1000) + shift) / 1000;
-    if (market.tr?.t?.length) market.tr.t[0] += shift;
+    // The source columns can also be used by a second clock or a later query.
+    // Copy only the columns whose first offset actually changes.
+    if (shift && market.tr?.t?.length) {
+      market.tr = {...market.tr, t: market.tr.t.slice()};
+      market.tr.t[0] += shift;
+    }
     for (const [tier] of barSteps) {
       const offsets = market[tier]?.s;
-      if (offsets?.length) offsets[0] = (Math.round(offsets[0] * 1e6) + shift) / 1e6;
+      if (shift && offsets?.length) {
+        market[tier] = {...market[tier], s: offsets.slice()};
+        market[tier].s[0] = (Math.round(offsets[0] * 1e6) + shift) / 1e6;
+      }
     }
     if (Number.isFinite(doc.jusqua_ms)) doc.jusqua_ms = shiftMs(doc.jusqua_ms);
 
@@ -228,7 +235,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }
     }
     if (market.pre) {
-      market.pre[0] = shiftMs(market.pre[0]);
+      market.pre = [shiftMs(market.pre[0]), market.pre[1]];
       prior(market.pre[0], market.pre[1] * market.q, doc.stats?.last_close_ms == null);
     }
     const stats = doc.stats || {};
@@ -236,7 +243,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     if (Number.isFinite(before)) prior(shiftMs(before), stats.p0, Number.isFinite(stats.last_before_ms));
     const coverage = Number.isFinite(stats.coverage_s) ? shiftMs(stats.coverage_s * 1000) : Infinity;
     const elapsed = Math.min(coverage, doc.encours ? doc.jusqua_ms ?? Infinity : Infinity);
-    return {points, elapsed};
+    return {points, elapsed, shift};
   }
 
   function chartProfitLookup(doc, moved, fineOnly = false) {
@@ -298,12 +305,27 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       lastTradeMs = ms;
     });
     if (moved) {
+      // Some older files have only the provider's baseline at time zero.
+      // Never let that fallback override an actual trade or prior close.
+      if (!moved.shift && doc.stats?.p0 > 0 && !moved.points.some(point => point.ms <= 0)) {
+        moved.points.push({ms: 0, start: 0, price: doc.stats.p0, extreme: doc.stats.p0});
+      }
       const result = signalStatistics(moved.points, Boolean(doc.short), moved.elapsed);
+      // Price coverage can extend past the last (24-hour) summary period.
+      const endMs = moved.points.at(-1)?.ms;
       moved.points.length = 0;
-      if (!result) throw new Error("The chart needs prices before and after the signal start time.");
-      doc.stats = result.stats;
-      market.pre = [result.baseline.ms, Math.round(result.baseline.price / unit)];
-      if (!market.tr?.t?.length && barExtremes.length) {
+      if (result) {
+        doc.stats = result.stats;
+        doc.stats.coverage_s = Math.min(endMs, moved.elapsed) / 1000;
+        market.pre = [result.baseline.ms, Math.round(result.baseline.price / unit)];
+      } else if (moved.shift) {
+        throw new Error("The chart needs prices before and after the signal start time.");
+      } else {
+        // A late first quote can still price a delayed entry, without a peak
+        // or a return measured from the unavailable signal price.
+        doc.stats = {coverage_s: doc.stats?.coverage_s};
+      }
+      if (moved.shift && !market.tr?.t?.length && barExtremes.length) {
         doc.min_entry_ms ??= barExtremes.at(-1).step * 1000;
       }
     }
@@ -490,8 +512,16 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     return firstUpdateMs > 0 ? {...prices, short: Boolean(short)} : null;
   }
 
-  function prepareChart(doc, startUs, anchor, lbankOnly) {
-    const moved = startUs != null ? alignStart(doc, startUs, anchor) : null;
+  function prepareChart(source, startUs, anchor, lbankOnly) {
+    // The archive stores provider data. Always derive a fresh view from it,
+    // even when the provider and signal clocks already agree.
+    const doc = {...source};
+    if (source.mk) doc.mk = {...source.mk};
+    if (source.stats) doc.stats = {...source.stats};
+    const origin = doc.us ?? doc.t0 * 1000;
+    const useOriginal = startUs == null && Number.isSafeInteger(origin) && doc.mk?.q > 0;
+    const moved = startUs != null || useOriginal
+      ? alignStart(doc, startUs ?? origin, startUs == null ? doc.anchor : anchor) : null;
     const lbank = lbankMeasurement(doc, moved);
     if (lbankOnly) return {measurement: lbank};
     const minuteOnly = doc.min_entry_ms === 60000 || Boolean(doc.mk?.d && !doc.mk.tr?.t?.length &&
@@ -507,19 +537,20 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }
     }
     return {
-      json: JSON.stringify(doc).replaceAll("<", "\\u003c"),
+      doc,
       measurement: {...chartMeasurement(doc), ...prices, short: Boolean(doc.short), minuteOnly, lbank},
     };
   }
 
-  // Keep the current table in its session. Bound the cross-session cache by
-  // observation count too, since a day of seconds can dwarf a published chart.
+  // Keep only unmodified source data between views in this tab. The durable
+  // copies live in the Wirelog data directory or the hosted archive.
   const completed = new Map();
   let retainedPoints = 0;
-  function remember(key, result, market) {
+  function remember(key, doc) {
+    const market = doc.mk;
     const points = barSteps.reduce((sum, [tier]) => sum + (market?.[tier]?.s?.length || 0), market?.tr?.t?.length || 0);
     retainedPoints += points - (completed.get(key)?.points || 0);
-    completed.set(key, {result, points});
+    completed.set(key, {doc, points});
     while (completed.size > 200 || retainedPoints > 2_000_000) {
       const [oldest, entry] = completed.entries().next().value;
       retainedPoints -= entry.points;
@@ -527,52 +558,59 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     }
   }
 
-  // The public archive keeps completed generated files immutable by chart key.
-  // Store only their JSON under synthetic, same-origin names. Never copy a
-  // GitHub request, its headers or the panel session into browser storage.
-  let storage, writes = 0;
-  async function chartStorage() {
-    return storage ??= window.caches?.open("wirelog-signal-charts-v1");
-  }
-  async function storeChart(url, doc, json) {
-    try {
-      const cache = await chartStorage();
-      if (!cache) return;
-      await cache.put(url, new Response(json ?? JSON.stringify(doc)));
-      // Cache.keys() is in insertion order. Trim periodically, off the read path.
-      if (writes++ % 32 === 0) {
-        const keys = await cache.keys();
-        // A 950-signal lookup can have two generated histories per row.
-        await Promise.all(keys.slice(0, -2000).map(key => cache.delete(key)));
-      }
-    } catch { /* Storage can be disabled or full. */ }
-  }
-
-  function matchesArchiveChart(job, doc) {
-    return doc?.tk === job.ticker && Number.isSafeInteger(doc?.us) && Number.isFinite(doc.mk?.q) && doc.mk.q > 0 &&
-      (job.startUs == null || doc.us === job.startUs);
+  function validPublishedChart(doc, ticker) {
+    const market = doc?.mk;
+    const origin = doc?.us ?? doc?.t0 * 1000;
+    const series = (times, prices) => Array.isArray(times) && times.length > 0 &&
+      Array.isArray(prices) && times.length === prices.length && prices[0] > 0 &&
+      times.every(Number.isFinite) && prices.every(Number.isSafeInteger);
+    return typeof doc?.tk === "string" && doc.tk.toLowerCase() === ticker.toLowerCase() &&
+      Number.isSafeInteger(origin) && origin > 0 && !doc.encours && !doc.incomplete &&
+      Number.isFinite(market?.q) && market.q > 0 &&
+      (series(market.tr?.t, market.tr?.p) ||
+        barSteps.some(([tier, step]) => step < 60 && series(market[tier]?.s, market[tier]?.c)));
   }
 
   function chartSession(signal) {
-    let reading = 0;
-    const charts = new Map(), reads = [];
-    // Keep a slow response from one host from queuing every chart on the other.
+    const charts = new Map();
     const published = {running: 0, queue: []}, archive = {running: 0, queue: []};
     const repository = window.wirelogHosted?.chartScope?.();
-    const scope = typeof repository === "string" && /^[a-z\d-]+\/[a-z\d_.-]+$/i.test(repository)
-      ? repository.toLowerCase() : null;
-    async function json(slug) {
+    const scope = typeof repository === "string" ? repository.toLowerCase() : window.wirelogHosted ? "hosted" : "local";
+    const timeout = () => AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+    let preparationMs = 0;
+
+    async function prepare(doc, startUs, anchor, lbankOnly) {
+      // An entire pack or a filter change can make many histories ready in
+      // the same turn. Let input and painting run between calculation slices.
+      if (preparationMs >= 8) {
+        if (window.scheduler?.yield) await window.scheduler.yield();
+        else await new Promise(resolve => setTimeout(resolve, 0));
+        preparationMs = 0;
+      }
+      signal.throwIfAborted();
+      const start = Date.now();
+      const result = prepareChart(doc, startUs, anchor, lbankOnly);
+      preparationMs += Date.now() - start;
+      return result;
+    }
+
+    async function json({slug, publishedKey, ticker}) {
+      // A published chart retains its CryptoListing link and native clock.
+      // If the archived copy is missing or damaged we can still use the original.
+      if (publishedKey) {
+        try {
+          const doc = await savedChart(publishedKey, timeout());
+          if (validPublishedChart(doc, ticker)) return doc;
+        } catch { signal.throwIfAborted(); }
+      }
       const path = "/charts/" + slug + ".json";
       for (let attempt = 0; ; attempt++) {
         let response;
         try {
           signal.throwIfAborted();
-          if (slug.startsWith("viewer-")) {
-            return await viewerChart(slug.slice(7), AbortSignal.any([signal, AbortSignal.timeout(20000)]));
-          }
+          if (slug.startsWith("viewer-")) return await savedChart(slug.slice(7), timeout());
           response = await fetch(assets + path, {
-            signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
-            credentials: "omit", referrerPolicy: "no-referrer", cache: attempt ? "reload" : "no-cache",
+            signal: timeout(), credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store",
           });
           if (response.status === 404) return null;
           if (!response.ok) throw new Error(`CryptoListing.ws returned HTTP ${response.status} for ${path}.`);
@@ -587,47 +625,16 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }
     }
 
-    function finish(job, doc, cached = false) {
-      signal.throwIfAborted();
-      // Check the original clock before alignStart can change it.
-      const reusable = doc && !doc.encours && !doc.incomplete && !job.pending && (!job.url || matchesArchiveChart(job, doc));
-      // Keep the published JSON as inert text until the frame needs it.
-      const result = doc && prepareChart(doc, job.startUs, job.anchor, job.lbankOnly);
-      if (reusable && result.measurement) {
-        remember(job.key, result, doc.mk);
-        if (!cached && job.url) storeChart(job.url, doc, result.json);
-      }
-      job.resolve(result);
-    }
-
-    async function readChart(job) {
-      try {
-        const response = await (await chartStorage())?.match(job.url);
-        if (response && !signal.aborted) {
-          const doc = await response.json();
-          if (matchesArchiveChart(job, doc) && !doc.encours && !doc.incomplete) {
-            finish(job, doc, true);
-            return;
-          }
-        }
-      } catch { /* Treat unavailable or malformed entries as misses. */ }
-      if (signal.aborted) job.reject(signal.reason);
-      else if (job.foreground) job.host.queue.unshift(job);
-      else job.host.queue.push(job);
-    }
-
     function pump() {
-      // Reopened charts can load from disk even when all network slots are
-      // busy. Decode just two at once, including for large full-day lookups.
-      while (!signal.aborted && reading < 2 && reads.length) {
-        reading++;
-        readChart(reads.shift()).finally(() => { reading--; pump(); });
-      }
       for (const host of [published, archive]) {
         while (!signal.aborted && host.running < 3 && host.queue.length) {
           const job = host.queue.shift();
           host.running++;
-          json(job.slug).then(doc => finish(job, doc)).catch(error => {
+          json(job).then(doc => {
+            signal.throwIfAborted();
+            if (doc && !doc.encours && !doc.incomplete && !job.pending) remember(job.key, doc);
+            job.resolve(doc);
+          }).catch(error => {
             charts.delete(job.key);
             job.reject(error);
           }).finally(() => { host.running--; pump(); });
@@ -637,40 +644,46 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
 
     async function data(slug, row, {foreground = false, lbankOnly = false} = {}) {
       signal.throwIfAborted();
-      // Other feeds without a confirmed time keep the provider's original clock.
       const startUs = row.start_at || row.channel === "coin_listing" || row.detected_at ? signalAnchorMicros(row) : null;
       const anchor = signalAnchorKind(row);
-      const pending = lbankOnly ? row.lbank_chart_pending : row.chart_pending;
-      const source = slug.startsWith("viewer-") ? scope ?? (window.wirelogHosted ? "hosted" : "local") : "published";
-      const clock = startUs ?? (source === "published" ? null : signalTimestampMicros(row.timestamp));
-      const key = JSON.stringify([source, slug, lbankOnly, anchor, clock, Boolean(pending)]);
-      if (completed.has(key)) return completed.get(key).result;
+      const generated = slug.startsWith("viewer-");
+      const publishedKey = !generated && typeof row.published_chart_key === "string" && /^cl1-[a-f0-9]{24}$/.test(row.published_chart_key)
+        ? row.published_chart_key : null;
+      const pending = Boolean(lbankOnly ? row.lbank_chart_pending : row.chart_pending);
+      const key = JSON.stringify([generated || publishedKey ? scope : "published", slug, publishedKey, pending]);
       let job = charts.get(key);
       if (!job) {
-        const persist = scope && !pending && /^viewer-(cb1|lb1)-/.test(slug);
-        const url = persist ? templateUrl.origin + "/.wirelog/charts/" + encodeURIComponent(key) : null;
-        const host = window.wirelogHosted && slug.startsWith("viewer-") ? archive : published;
-        job = {slug, key, startUs, anchor, lbankOnly, pending, url, host, ticker: row.ticker};
-        job.promise = new Promise((resolve, reject) => {
-          job.resolve = resolve;
-          job.reject = reject;
-        });
+        const host = window.wirelogHosted && (generated || publishedKey) ? archive : published;
+        job = {key, slug, publishedKey, ticker: row.ticker, pending, host, views: new Map()};
         charts.set(key, job);
-        (url ? reads : host.queue).push(job);
-      }
-      if (foreground) {
-        job.foreground = true;
-        for (const jobs of [reads, job.host.queue]) {
-          const position = jobs.indexOf(job);
-          if (position > 0) jobs.unshift(...jobs.splice(position, 1));
+        const saved = completed.get(key);
+        if (saved) {
+          job.promise = Promise.resolve(saved.doc);
+        } else {
+          job.promise = new Promise((resolve, reject) => {
+            job.resolve = resolve;
+            job.reject = reject;
+          });
+          host.queue.push(job);
         }
       }
+      if (foreground) {
+        const queue = job.host.queue;
+        const position = queue.indexOf(job);
+        if (position > 0) queue.unshift(...queue.splice(position, 1));
+      }
       pump();
-      return job.promise;
+      // Share a download across clocks and primary/LBank requests. A prepared
+      // view belongs only to this table, including an expanded copy of its row.
+      const view = JSON.stringify([startUs, anchor, lbankOnly]);
+      if (!job.views.has(view)) {
+        job.views.set(view, job.promise.then(doc => doc && prepare(doc, startUs, anchor, lbankOnly)));
+      }
+      return job.views.get(view);
     }
 
     signal.addEventListener("abort", () => {
-      for (const job of [...reads.splice(0), ...published.queue.splice(0), ...archive.queue.splice(0)]) job.reject(signal.reason);
+      for (const job of [...published.queue.splice(0), ...archive.queue.splice(0)]) job.reject(signal.reason);
       charts.clear();
       if (current?.signal === signal) current = null;
     }, {once: true});
@@ -711,7 +724,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     signal.throwIfAborted();
     session.signal.throwIfAborted();
     onMeasurement?.(data?.measurement ?? null);
-    const chartJson = data?.json ?? "null";
+    const chartJson = JSON.stringify(data?.doc ?? null).replaceAll("<", "\\u003c");
     if (chartJson === "null") {
       container.dataset.chartRetry = "refresh";
     }

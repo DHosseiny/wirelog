@@ -1,19 +1,22 @@
-"""Generate and cache signal charts with Candle Viewer's Node readers."""
+"""Cache published signal histories and generate missing ones with Candle Viewer."""
 
 import hashlib
 import json
 import os
 import subprocess
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock, Timer
 from time import monotonic
 
+import requests
 from fastapi import HTTPException
 from platformdirs import user_data_path
 
 from .candle_viewer import CHILD_FLAGS, PACKAGE, SETUP, node_executable
+from .sources.base import HTTP
 
 
 class SignalFeedError(RuntimeError):
@@ -99,17 +102,56 @@ def minute_only(chart):
     if chart.get("min_entry_ms") == 60_000:
         return True
     market = chart.get("mk") or {}
-    if not market.get("d"):
+    if not isinstance(market, dict) or not market.get("d"):
         return False
-    return not any((market.get(tier) or {}).get(column)
+    return not any(isinstance(market.get(tier), dict) and market[tier].get(column)
                    for tier, column in (("tr", "t"), ("a", "s"), ("b", "s"), ("c", "s")))
 
 
-def _cached(path, row, *, lbank_only=False):
+def _published_time(chart):
+    micros = chart.get("us")
+    if micros is None and type(chart.get("t0")) is int:
+        micros = chart["t0"] * 1000
+    if type(micros) is int and 0 < micros <= 2**53 - 1:
+        stamp = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
+        return stamp.isoformat().replace("+00:00", "Z")
+    return None
+
+
+def _published_ticker(chart, ticker):
+    return isinstance(chart.get("tk"), str) and chart["tk"].lower() == ticker.lower()
+
+
+def _published_history(chart, ticker):
+    # Published files retain their provider clock. Each signal can later align
+    # these same deltas to a different announcement or detection time.
+    if not isinstance(chart, dict) or not _published_ticker(chart, ticker) or _pending(chart) or not _published_time(chart):
+        return False
+    market = chart.get("mk")
+    unit = market.get("q") if isinstance(market, dict) else None
+    if type(unit) not in (int, float) or not 0 < unit < float("inf"):
+        return False
+    for tier in ("tr", "a", "b", "c"):
+        series = market.get(tier)
+        if not isinstance(series, dict):
+            continue
+        times, prices = (series.get("t"), series.get("p")) if tier == "tr" else (series.get("s"), series.get("c"))
+        if (isinstance(times, list) and times and isinstance(prices, list) and len(times) == len(prices)
+                and all(type(t) is int or (tier != "tr" and type(t) is float and isfinite(t)) for t in times)
+                and all(type(p) is int for p in prices) and prices[0] > 0):
+            return True
+    return False
+
+
+def _read_chart(path):
     try:
-        chart = json.loads(path.read_bytes())
+        return json.loads(path.read_bytes())
     except (FileNotFoundError, ValueError):
         return None
+
+
+def _cached(path, row, *, lbank_only=False):
+    chart = _read_chart(path)
     if _valid_chart(chart, row) and (not lbank_only or _fine_lbank(chart)):
         return chart
     return None
@@ -118,7 +160,7 @@ def _cached(path, row, *, lbank_only=False):
 _write_lock = Lock()
 
 
-def _save(path, chart, row, *, lbank_only=False):
+def _save(path, chart, read_current, *, lbank_only=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(chart, separators=(",", ":"), allow_nan=False).encode()
     out = NamedTemporaryFile(dir=path.parent, delete=False)
@@ -127,7 +169,7 @@ def _save(path, chart, row, *, lbank_only=False):
         with out:
             out.write(data)
         with _write_lock:
-            saved = _cached(path, row, lbank_only=lbank_only)
+            saved = read_current()
             if saved and not _pending(saved):
                 return saved
             if (saved and lbank_only and _pending(chart)
@@ -172,6 +214,39 @@ class SignalCharts:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
+
+    def published_info(self, slug, ticker):
+        """Return the resolution check, original detection and optional raw history key."""
+        key = "cl1-" + hashlib.sha256(slug.encode()).hexdigest()[:24]
+        path = self.directory / f"{key}.json"
+
+        def cached():
+            try:
+                saved = _read_chart(path)
+            except OSError:
+                return None
+            return saved if _published_history(saved, ticker) else None
+
+        chart = cached()
+        if chart is None:
+            # peaks.json identifies available charts but omits their candle intervals.
+            try:
+                with HTTP() as http:
+                    chart = http.get(f"https://static.cryptolisting.ws/charts/{slug}.json").json()
+            except (requests.RequestException, ValueError):
+                # The browser can still try the original URL on a transient failure.
+                return False, None, None
+            # Never carry a different coin's clock into the LBank lookup.
+            if not isinstance(chart, dict) or ("tk" in chart and not _published_ticker(chart, ticker)):
+                return False, None, None
+            if not _published_history(chart, ticker):
+                key = None
+            else:
+                try:
+                    chart = _save(path, chart, cached)
+                except (OSError, ValueError):
+                    key = None
+        return minute_only(chart), _published_time(chart), key
 
     def _generate(self, rows, *, lbank_only=False):
         """Return primary charts in order and tagged LBank replies as soon as each is ready."""
@@ -380,7 +455,8 @@ class SignalCharts:
                     row[pending_field] = True
                 else:
                     key = _chart_key(row, lbank_only=lbank_only, lbank_through_ms=through)
-                    chart = _save(self.directory / f"{key}.json", chart, row, lbank_only=lbank_only)
+                    path = self.directory / f"{key}.json"
+                    chart = _save(path, chart, lambda: _cached(path, row, lbank_only=lbank_only), lbank_only=lbank_only)
                     link(row, key, chart)
             if on_complete:
                 on_complete(row)

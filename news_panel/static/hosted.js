@@ -67,6 +67,7 @@ window.wirelogHosted = (() => {
     for (const controller of lookups.values()) controller.abort();
     packs.clear();
     chartPacks.clear();
+    packIndex = null;
     cachedRows = null; pending.clear();
     window.wirelogAccess?.disconnect();
   }
@@ -236,6 +237,25 @@ window.wirelogHosted = (() => {
       interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"}, callerSignal);
   }
   const chartPacks = new Map(), packs = new Map();
+  let packIndex;
+  function prepareChartPacks(rows) {
+    // A table restored from its last query can open before latestSignals(),
+    // which skips reading the result file when the run ID hasn't changed.
+    // Recover the batch references from the shared archive in one request.
+    if (packIndex || typeof DecompressionStream === "undefined") return;
+    const keys = rows.flatMap(row => [row.chart_key || row.published_chart_key, row.lbank_chart_key]);
+    if (keys.filter(key => key && !chartPacks.has(key)).length < 16) return;
+    const request = archive("signal-packs/index.json", true, AbortSignal.timeout(8000))
+      .then(file => file?.json()).then(index => {
+        if (packIndex !== request) return;
+        for (const [key, digest] of Object.entries(index || {})) {
+          if (typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest) && !chartPacks.has(key)) {
+            chartPacks.set(key, digest);
+          }
+        }
+      }).catch(() => { /* Individual files are still available. */ });
+    packIndex = request;
+  }
   function registerPacks(result) {
     for (const [digest, keys] of Object.entries(result.chart_packs || {})) {
       if (!/^[a-f0-9]{64}$/.test(digest) || !Array.isArray(keys) || keys.length < 2) continue;
@@ -251,6 +271,11 @@ window.wirelogHosted = (() => {
   async function signalChart(key, signal) {
     if (typeof key !== "string" || !/^[a-z0-9-]{1,120}$/.test(key)) throw new Error("Invalid signal chart key.");
     credential();
+    if (!chartPacks.has(key) && packIndex) {
+      await packIndex;
+      signal?.throwIfAborted();
+      credential();
+    }
     const digest = chartPacks.get(key);
     if (digest && typeof DecompressionStream !== "undefined") {
       // Share a single download across adjacent charts. Keep only a handful
@@ -396,6 +421,6 @@ window.wirelogHosted = (() => {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(href), 10_000);
   }
-  return {initialize, request, disconnect, download, candles, cancelCandles, latestSignals, signalChart,
+  return {initialize, request, disconnect, download, candles, cancelCandles, latestSignals, signalChart, prepareChartPacks,
     chartScope: () => config?.repository};
 })();

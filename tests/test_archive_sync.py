@@ -234,6 +234,38 @@ def test_preview_does_not_finish_lookup_or_lose_concurrent_completion_on_final_p
     assert json.loads(archive.session.files["signals/659.json"]) == expected
 
 
+def test_published_and_generated_histories_share_primary_packs_across_checkpoints(archive, tmp_path, monkeypatch):
+    rows = []
+    primary = []
+    supplements = []
+    for i in range(8):
+        key = f"cl1-{i:024x}" if i % 2 else f"cb1-listing-{i + 1}-test"
+        lbank = f"lb1-listing-{i + 1}-test"
+        primary.append(key)
+        supplements.append(lbank)
+        field = "published_chart_key" if i % 2 else "chart_key"
+        rows.append({field: key, "lbank_chart_key": lbank})
+        for name in (key, lbank):
+            chart = {"tk": str(i), "us": 1794545202123456, "mk": {"q": 1, "tr": {"t": [-10, 20], "p": [100, 8]}}}
+            (tmp_path / f"{name}.json").write_text(json.dumps(chart))
+    changed = "\n".join(f"{key}.json" for key in primary + supplements)
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output", lambda *args, **kwargs: changed)
+    data = json.dumps({"rows": rows}).encode()
+    archive.publish_signals(data, "664", tmp_path, preview=True)
+    archive.publish_signals(data, "664", tmp_path)
+    files = archive.session.files
+    result = json.loads(files["signals/664.json"])
+    assert result == json.loads(files["signal-progress/664.json"])
+    assert result["rows"] == rows
+    assert list(result["chart_packs"].values()) == [primary, supplements]
+    for digest, keys in result["chart_packs"].items():
+        packed = json.loads(gzip.decompress(files[f"signal-packs/{digest}.gz"]))
+        for key in keys:
+            path = f"{key}.json"
+            assert files["signal-charts/" + path] == (tmp_path / path).read_bytes()
+            assert packed[key] == json.loads(files["signal-charts/" + path])
+
+
 def test_signal_packs_round_trip_and_reuse_only_completed_charts(archive, tmp_path, monkeypatch):
     rows = [{"chart_key": f"cb1-{i}", "lbank_chart_key": f"lb1-{i}"} for i in range(10)]
     rows[0]["lbank_chart_pending"] = rows[-1]["chart_pending"] = True

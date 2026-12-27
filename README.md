@@ -32,7 +32,9 @@ Generated charts require price history on both sides of the signal start. Wirelo
 
 Listing Signals skips tickers with only 1-minute candles and checks older posts to fill the requested count. Charts with trades or shorter candles remain eligible even when they also contain 1-minute candles. This applies to published and generated charts, including saved charts.
 
-Wirelog saves generated charts under `signal-charts/` in its local data folder or on the hosted archive branch. Completed charts are reused across queries.
+Wirelog saves the price histories for published CryptoListing.ws charts, Candle Viewer charts and LBank comparisons under `signal-charts/` in its local data folder or on the hosted archive branch. Choose **Load signals** once for an older saved query to add its published histories. Later lookups reuse completed histories and recheck live or incomplete data.
+
+The panel keeps price data in memory while you work. It reads histories from Wirelog again when you reload the page. Each time you open or refresh the table, Wirelog recalculates the profit charts and peak summaries using the current settings. Rendered charts and portfolio results are never saved.
 
 For **Coin Listing**, **Signal start** shows the earlier of the linked announcement’s original publication time and the Telegram post time. The source appears below the time. Wirelog reuses a saved publication time for the same announcement URL when a lookup fails. If it cannot verify a publication time, it uses Telegram. The local app keeps verified times in `signal-charts/announcement-times.sqlite3`.
 
@@ -60,7 +62,7 @@ The two charts in each pair share the same controls. A delay below 1,000 ms requ
 
 On GitHub Pages, large lookups show the table while LBank histories are still being checked. Comparisons marked **Preliminary** use only qualifying histories available so far. The displayed progress counts checks, including markets without usable data. Only the finished lookup replaces the last saved result. If you reload the page, submitting the same request reconnects to the running lookup.
 
-Wirelog reuses completed histories that cover the requested time. The hosted panel downloads groups of completed generated charts together and caches them in your browser when storage is available. If a group is unavailable, the panel reads the individual files. Neither method changes the time range or price resolution.
+The hosted panel downloads completed histories in groups and reads individual files if a group is unavailable. If a saved CryptoListing.ws file is missing or damaged, the panel tries the original source. Both the main and LBank charts keep their original price resolution.
 
 All three LBank charts use the same set of trades. Each needs an entry, a later update and coverage through the time limit. Spot markets can supply historical trades in pages. Some markets supply only recent snapshots, and a long history can exceed the request budget. Wirelog excludes short histories from the entire comparison, even if a target or stop was reached early. It never fills gaps with wider candles or another exchange. On the exit-time chart, each second uses the latest available LBank price, starting with the entry price until the first update.
 

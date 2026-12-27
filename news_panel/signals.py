@@ -1,7 +1,7 @@
 import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import cache
 from heapq import merge
 from itertools import chain, groupby, islice
@@ -18,7 +18,7 @@ from .announcement_time import reuse_announcement_times
 from .coin_listing import coin_listing_headline
 from .listing_currency import listing_currency
 from .newlistings_detection import fill_newlistings_detection_times, load_newlistings_times
-from .signal_charts import SignalCharts, SignalFeedError, coin_listing_start, minute_only
+from .signal_charts import SignalCharts, SignalFeedError, coin_listing_start
 from .signal_detection import CHART_EVENTS, fill_chart_detection_times, load_chart_times
 from .sources.base import HTTP
 
@@ -91,28 +91,6 @@ def _chart_slug(row, day=None):
         ticker = "u-" + ticker.encode("utf-8").hex()
     day = day or row.get("chart_day") or row["timestamp"][:10]
     return f"{event}-{ticker}-{day}"
-
-
-def _published_chart_info(slug):
-    # peaks.json identifies available charts but omits their candle intervals.
-    try:
-        with HTTP() as http:
-            chart = http.get(f"https://static.cryptolisting.ws/charts/{slug}.json").json()
-    except (requests.RequestException, ValueError):
-        # A transient download failure alone does not establish a minute-only chart.
-        return False, None
-    if not isinstance(chart, dict):
-        return False, None
-    # If the catalog lacks this event, the panel uses the published chart's clock.
-    # Use the same instant for a separate LBank history.
-    micros = chart.get("us")
-    if micros is None and type(chart.get("t0")) is int:
-        micros = chart["t0"] * 1000
-    detected = None
-    if type(micros) is int and 0 < micros <= 2**53 - 1:
-        stamp = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
-        detected = stamp.isoformat().replace("+00:00", "Z")
-    return minute_only(chart), detected
 
 
 def _ticker_positions(count, ticker_limit):
@@ -495,7 +473,7 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
         # Resolve chart anchors before generation, fetching each catalog at most once per lookup.
         newlistings_times = cache(load_newlistings_times)
         chart_times = cache(load_chart_times)
-        published_info = cache(_published_chart_info)
+        published_info = cache(viewer.published_info)
 
         def has_published_chart(row):
             return _chart_slug(row) in charts.get(row["action"], ())
@@ -519,17 +497,25 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
                             row["chart_day"] = day
                 fill_newlistings_detection_times(rows, newlistings_times)
                 fill_chart_detection_times(rows, chart_times)
-                published = {_chart_slug(row) for row in chain.from_iterable(batch) if has_published_chart(row)}
-                usable_slugs = {slug: detected for slug, (skip, detected) in zip(published, pool.map(published_info, published))
+                published = {_chart_slug(row): row["ticker"] for row in chain.from_iterable(batch)
+                             if has_published_chart(row)}
+                histories = pool.map(published_info, published, published.values())
+                usable_slugs = {slug: (detected, key) for slug, (skip, detected, key) in zip(published, histories)
                                 if not skip}
                 if include_missing_charts:
                     viewer.attach([row for row in rows if not has_published_chart(row)])
                 for coins in batch:
                     usable = [row for row in coins if "chart_key" in row or _chart_slug(row) in usable_slugs]
                     for row in usable:
-                        if row["channel"] != COIN_LISTING and not row["detected_at"]:
-                            if detected := usable_slugs.get(_chart_slug(row)):
-                                row.update(detected_at=detected, detected_source="CryptoListing.ws")
+                        if "chart_key" in row:
+                            continue
+                        detected, key = usable_slugs[_chart_slug(row)]
+                        if key:
+                            row["published_chart_key"] = key
+                        else:
+                            row["chart_pending"] = True
+                        if detected and row["channel"] != COIN_LISTING and not row["detected_at"]:
+                            row.update(detected_at=detected, detected_source="CryptoListing.ws")
                     if usable:
                         posts.append(usable)
 
