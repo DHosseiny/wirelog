@@ -11,6 +11,8 @@ export interface TradeCapture {
   trades: TimedTrade[];
   coveredTo?: number;
   snapshot?: true;
+  unknownPair?: true;
+  interrupted?: true;
   truncated?: true;
 }
 

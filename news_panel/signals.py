@@ -369,6 +369,23 @@ def _feed_signals(http, channel, exchange, action, required_charts, resume_after
         before = older
 
 
+def saved_signal_timestamp(row):
+    """Validate a saved retry row without changing its chart identity or display fields."""
+    if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1
+            or row.get("action") not in ("Listing", "Delisting") or "market" not in row or not row.get("ticker")
+            or type(row.get("lbank_chart_pending", False)) is not bool
+            or any(row.get(key) is not None and not isinstance(row[key], str)
+                   for key in ("market", "announcement_url", "chart_key", "published_chart_key"))
+            or any(not isinstance(row.get(key), str) for key in ("ticker", "exchange", "timestamp"))):
+        raise ValueError("Invalid saved signal row.")
+    stamp = datetime.fromisoformat(row["timestamp"])
+    anchors = (row.get(key) for key in ("announcement_at", "detected_at", "start_at"))
+    if not stamp.tzinfo or any(value is not None and (
+            not isinstance(value, str) or not datetime.fromisoformat(value).tzinfo) for value in anchors):
+        raise ValueError("Invalid saved signal timestamp.")
+    return stamp
+
+
 def _event_key(row):
     ticker = unicodedata.normalize("NFC", row["ticker"].lower())
     return row["exchange"], ticker, row["action"], row["market"], row["timestamp"][:10]

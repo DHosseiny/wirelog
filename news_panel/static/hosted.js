@@ -383,6 +383,13 @@ window.wirelogHosted = (() => {
         if (!numericId(value)) throw new Error("Invalid signal history cursor.");
         spec[name] = name === "base_run" ? value : Number(value);
       }
+      const retry = url.searchParams.get("lbank_retry");
+      if (retry !== null) {
+        if (!["only", "refresh"].includes(retry) || !spec.base_run || !spec.cached_count || !spec.lbank_through_ms || !schema) {
+          throw new Error("Invalid LBank retry request.");
+        }
+        spec.lbank_retry = retry;
+      }
       return lookup("signals", spec, undefined, onProgress);
     }
     if (url.pathname === "/api/jobs") {

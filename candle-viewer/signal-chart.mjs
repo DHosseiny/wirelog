@@ -119,6 +119,7 @@ export function makeChart(row, history, now = Date.now()) {
     encours: collecting, ...(collecting && {jusqua_ms: elapsed}), ...fine,
     ...(history.incomplete && {incomplete: true}),
     ...(history.lbankUnavailable && {lbank_unavailable: true}),
+    ...(history.lbankUnavailableVerified && !history.incomplete && {lbank_unavailable_verified: true}),
   };
 }
 
@@ -127,9 +128,10 @@ if (import.meta.main) {
   async function lookup(row) {
     try {
       if (!row) throw new Error("Invalid signal chart request.");
+      const status = {};
       const history = await readSignalHistory(row.ticker, signalAnchorMicros(row) / 1000, row.lbank_only === true,
-        row.lbank_through_ms);
-      return {chart: makeChart(row, history)};
+        row.lbank_through_ms, status);
+      return {chart: makeChart(row, history), ...(status.lbankUnavailable && {lbank_unavailable: true})};
     } catch (error) {
       return {error: "Could not load Candle Viewer history. " + error.message};
     }

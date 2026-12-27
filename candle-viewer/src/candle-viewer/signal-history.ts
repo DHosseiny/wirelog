@@ -17,6 +17,7 @@ export interface SignalHistory {
   minutes: Candle[];
   incomplete?: true;
   lbankUnavailable?: true;
+  lbankUnavailableVerified?: true;
   resolutionSeconds?: number;
 }
 
@@ -122,7 +123,8 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
   const lbank = createCandleService(fetcher, clock, undefined, { allowSpotOpenOutsideRange: true });
 
   return async function readHistory(input: string, anchorMs: number, lbankOnly = false,
-    throughMs?: number): Promise<SignalHistory | null> {
+    throughMs?: number, status?: { lbankUnavailable?: true }): Promise<SignalHistory | null> {
+    if (status) delete status.lbankUnavailable;
     // Telegram supplies a bare asset. The viewer also accepts a USDT pair, whose
     // suffix would silently turn a ticker such as SUSDT into a different asset.
     if (/USDT$/i.test(input)) return null;
@@ -202,6 +204,10 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
         source.trades = source === lbankSpot && spotWindow && !window.snapshot
           ? window.trades.filter(t => t.timeMs < (target + 61) * 1000) : window.trades;
       }
+      // Narrowed, interrupted or snapshot-only spot probes can yield useful
+      // prices, but an empty result from them cannot rule out a market.
+      return from === target - 60 && !window.interrupted && !window.truncated
+        && (window.unknownPair || (!window.snapshot && window.coveredTo !== undefined && window.coveredTo >= target + 60));
     }
 
     const checkedMinutes = new Set<SignalHistory>();
@@ -215,22 +221,28 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
       await startMinutes(lbankFutures);
       // The public futures snapshots contain only the latest 100 and 50 executions.
       // Active minutes prove the snapshot has rolled past an older announcement.
-      if (!lbankFutures.minutes.length && lastMinute >= minute + 60) return;
+      if (!lbankFutures.minutes.length && lastMinute >= minute + 60) return true;
       const later = lbankFutures.minutes.filter(bar => bar.time > target + 60 && Number(bar.volume) > 0).length;
-      if (later >= 100) return;
+      if (later >= 100) return true;
       // The snapshot costs one request regardless of range. Keep later executions
       // for LBank-only exits, where minute candles cannot extend the series.
       const to = through ?? target + 60;
-      await probe(lbankFutures, to).catch(() => undefined);
-      if (later >= 50 || resolution(lbankFutures, anchorMs) <= 1) return;
-      lbankFutures.seconds = (await futuresSnapshot(lbankFutures.symbol, target - 60, to, now)).filter(usable);
+      const verified = await probe(lbankFutures, to).catch(() => false);
+      if (later < 50 && resolution(lbankFutures, anchorMs) > 1) {
+        lbankFutures.seconds = (await futuresSnapshot(lbankFutures.symbol, target - 60, to, now)).filter(usable);
+      }
+      return verified;
     }
 
     const probes = await Promise.allSettled([probe(lbankSpot), recentFutures()]);
     const candidates: SignalHistory[] = [lbankFutures, lbankSpot];
     const best = () => candidates.reduce((a, b) => resolution(b, anchorMs) < resolution(a, anchorMs) ? b : a);
-    // Let a subsequent LBank-only lookup skip a verified miss, but retry failed probes.
+    // Keep the existing same-job shortcut. A durable miss applies to every
+    // duration, so even a short lookup waits for the full day and quote buffer.
     const lbankUnavailable = !failedProbe && probes.every(r => r.status === "fulfilled") && resolution(best(), anchorMs) > 1;
+    const duration = Math.max(86_400_000, throughMs ?? 0);
+    const verifiedMiss = lbankUnavailable && now - anchorMs >= duration + 61_000
+      && probes.every(r => r.status === "fulfilled" && r.value);
     if (spotWindow) {
       // The minute probe identifies the contract and rules out expired snapshots.
       // Its prices must never qualify a market or contribute to a calculation.
@@ -271,8 +283,12 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
     }
     const selected = best();
     selected.resolutionSeconds = resolution(selected, anchorMs);
-    if (!Number.isFinite(selected.resolutionSeconds)) return null;
+    if (!Number.isFinite(selected.resolutionSeconds)) {
+      if (lbankOnly && status && verifiedMiss) status.lbankUnavailable = true;
+      return null;
+    }
     if (lbankUnavailable) selected.lbankUnavailable = true;
+    if (verifiedMiss) selected.lbankUnavailableVerified = true;
     if (failedProbe && selected.resolutionSeconds > 0) selected.incomplete = true;
     if (selected.resolutionSeconds > 0) selected.trades = [];
     if (lbankOnly || !direct.includes(selected)) return selected;

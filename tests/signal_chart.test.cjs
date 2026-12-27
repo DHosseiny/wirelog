@@ -766,6 +766,21 @@ test("main and LBank calculations share one raw download and are rebuilt for eac
   }
 });
 
+test("a retry in the open table reloads only mutable LBank files", async () => {
+  const {api, controller, window} = renderer(assert.fail);
+  const requests = [];
+  window.wirelogHosted = {signalChart: async key => {
+    requests.push(key);
+    return {...savedChart, encours: key === "lb1-live"};
+  }};
+  const live = {...row, lbank_chart_key: "lb1-live", lbank_chart_pending: true};
+  const ready = {...row, lbank_chart_key: "lb1-done"};
+  await api.preloadLbank([live, live, ready], controller.signal);
+  await api.preloadLbank([live, ready], controller.signal);
+  assert.deepEqual(requests, ["lb1-live", "lb1-done", "lb1-live"]);
+  controller.abort();
+});
+
 test("live, incomplete and pending charts are fetched again on the next table load", async () => {
   for (const [rowFlags, chartFlags] of [
     [{chart_pending: true, lbank_chart_pending: true}, {}],

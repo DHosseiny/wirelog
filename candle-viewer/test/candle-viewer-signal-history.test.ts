@@ -15,18 +15,20 @@ interface Fixture {
   binance?: number[];
   binanceFutures?: number[];
   spotSeconds?: boolean;
-  minutes?: boolean;
+  minutes?: boolean | "busy";
   reference?: "trades" | "tens";
   failure?: "once" | "persistent";
   failFirstProbe?: boolean;
   spotOutage?: boolean;
+  futuresOutage?: boolean;
+  spotSnapshot?: "unknown" | "empty";
+  spotTimestamp?: number;
   failedRange?: [number, number];
   onSpotPage?: (fromMs: number) => Promise<void>;
   recent?: boolean;
 }
 
-function fixture(options: Fixture) {
-  const now = options.recent ? anchor + 180_000 : later;
+function fixture(options: Fixture, now = options.recent ? anchor + 180_000 : later) {
   const requests: string[] = [];
   let minuteAttempts = 0;
   const fetcher: typeof fetch = async (input, init) => {
@@ -37,6 +39,7 @@ function fixture(options: Fixture) {
       .filter(ms => start <= ms && ms <= end);
     if (path.endsWith("trades.do")) {
       if (options.spotOutage) return new Response(null, { status: 503 });
+      if (options.spotSnapshot) return Response.json({ result: "false", error_code: 10008 });
       const start = Number(params.get("time")) + 1 - anchor;
       if (options.onSpotPage) await options.onSpotPage(start);
       if (options.failedRange && start >= options.failedRange[0] && start < options.failedRange[1]) {
@@ -45,9 +48,13 @@ function fixture(options: Fixture) {
       if (options.failFirstProbe && requests.filter(p => p === path).length === 1) return new Response(null, { status: 503 });
       const data = rows(options.spot ?? [], Number(params.get("time")) + 1, now).slice(0, 500)
         .map((time, i) => ({ id: String(i), time, price: "2.375", qty: "5" }));
-      return Response.json({ result: "true", error_code: 0, ts: now, data });
+      return Response.json({ result: "true", error_code: 0, ts: options.spotTimestamp ?? now, data });
+    }
+    if (path.endsWith("/trade/list")) {
+      return Response.json(options.spotSnapshot === "unknown" ? { code: 50294 } : { code: 200, data: [] });
     }
     if (path.endsWith("/instrument")) {
+      if (options.futuresOutage) return new Response(null, { status: 503 });
       return Response.json({ code: 200, data: [{ instrument: {
         baseCurrency: "1000CARDS", instrumentID: "1000CARDSUSDT", exchangeID: "Exchange",
       }, futuresInstrumentExtend: { multiple: 1000 } }] });
@@ -87,7 +94,8 @@ function fixture(options: Fixture) {
     if (options.failure && spot && end > minute + 45_000 && (options.failure === "persistent" || minuteAttempts++ === 0)) {
       return new Response(null, { status: 503 });
     }
-    const times = options.minutes ? [from, minute - 60, minute, minute + 60, end].filter(t => t >= from && t <= end) : [];
+    const times = options.minutes === "busy" ? Array.from({ length: 100 }, (_, i) => end - i * 60) :
+      options.minutes ? [from, minute - 60, minute, minute + 60, end].filter(t => t >= from && t <= end) : [];
     if (spot) {
       const klines = times.map(time => ({ t: time * 1000, o: "2", h: "3", l: "1", c: "2.5", v: "5" }));
       return Response.json({ code: 200, data: { symbol: params.get("symbol"), interval: "1m", klines } });
@@ -97,7 +105,9 @@ function fixture(options: Fixture) {
     return Response.json({ code: 200, data });
   };
   const read = createSignalHistory(fetcher, () => now, async () => []);
-  return { requests, lookup: (lbankOnly = false, throughMs?: number) => read("CARDS", anchor, lbankOnly, throughMs) };
+  const status: { lbankUnavailable?: true } = {};
+  const lookup = (lbankOnly = false, throughMs?: number) => read("CARDS", anchor, lbankOnly, throughMs, status);
+  return { requests, status, lookup };
 }
 
 test("the full holding period includes the delay, without adding coarse prices to the LBank series", async () => {
@@ -186,8 +196,11 @@ test("the Node worker releases tagged lookups as they finish, and keeps untagged
   const worker = fileURLToPath(new URL("../../signal-chart.mjs", import.meta.url));
   const preload = `
     globalThis.fetch = async input => {
-      const {pathname} = new URL(input);
+      const {pathname, searchParams} = new URL(input);
       if (pathname.endsWith("trades.do")) {
+        const symbol = searchParams.get("symbol");
+        if (symbol === "missing_usdt") return Response.json({result: "true", error_code: 0, ts: ${later}, data: []});
+        if (symbol === "offline_usdt") return new Response(null, {status: 503});
         await new Promise(resolve => setTimeout(resolve, 20));
         const data = [-20, 200, 86_403_010].map((offset, id) =>
           ({id: String(id), price: "2", qty: "5", time: ${anchor} + offset}));
@@ -200,19 +213,68 @@ test("the Node worker releases tagged lookups as they finish, and keeps untagged
   const row = { ticker: "CARDS", timestamp: new Date(anchor).toISOString(), action: "Listing",
     lbank_only: true, lbank_through_ms: 86_400_500 };
   const input = [{ ...row, lbank_request_id: 0 }, { ...row, ticker: "USDT", lbank_request_id: 1 },
-    { ...row, lbank_request_id: 2, lbank_through_ms: -1 }, row, { ...row, ticker: "USDT" }];
+    { ...row, lbank_request_id: 2, lbank_through_ms: -1 }, row, { ...row, ticker: "USDT" },
+    { ...row, ticker: "MISSING", lbank_request_id: 3 }, { ...row, ticker: "OFFLINE", lbank_request_id: 4 }];
   const result = spawnSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload), worker],
     { input: input.map(r => JSON.stringify(r)).join("\n") + "\n", encoding: "utf8", timeout: 10_000 });
   assert.equal(result.status, 0, result.stderr);
   const responses = result.stdout.trim().split("\n").map(line => JSON.parse(line));
   const tagged = responses.filter(r => r.lbank_request_id != null);
-  assert.deepEqual(tagged.map(r => r.lbank_request_id), [1, 2, 0]);
-  assert.equal(tagged[0].chart, null);
+  assert.deepEqual(tagged.map(r => r.lbank_request_id), [1, 2, 0, 3, 4]);
+  assert.deepEqual(tagged[0], { chart: null, lbank_request_id: 1 });
   assert.match(tagged[1].error, /Invalid LBank/);
   assert.equal(tagged[2].chart.lbank_coverage_ms, 86_404_000);
+  assert.equal(tagged[2].lbank_unavailable, undefined);
+  assert.deepEqual(tagged[3], { chart: null, lbank_unavailable: true, lbank_request_id: 3 });
+  assert.deepEqual(tagged[4], { chart: null, lbank_request_id: 4 });
   const untagged = responses.filter(r => r.lbank_request_id == null);
   assert.equal(untagged[0].chart.tk, "CARDS");
   assert.equal(untagged[1].chart, null);
+});
+
+test("only complete, mature LBank misses can be remembered", async () => {
+  const cases: Fixture[] = [{}, { spotSnapshot: "unknown" }, { minutes: "busy" }, { spot: [12] }, { spot: [-104, 85_000] }];
+  for (const options of cases) {
+    const { lookup, status } = fixture(options);
+    assert.equal(await lookup(true, 86_400_500), null);
+    assert.equal(status.lbankUnavailable, true, JSON.stringify(options));
+  }
+  const recent = fixture({ recent: true });
+  assert.equal(await recent.lookup(true, 10_000), null);
+  assert.equal(recent.status.lbankUnavailable, undefined);
+  const justClosed = fixture({}, anchor + 86_400_000 + 61_000);
+  assert.equal(await justClosed.lookup(true, 86_400_000), null);
+  assert.equal(justClosed.status.lbankUnavailable, true);
+  assert.equal(await justClosed.lookup(true, 86_400_500), null);
+  assert.equal(justClosed.status.lbankUnavailable, undefined);
+});
+
+test("outages, narrowed probes, truncated pages and uncertain snapshots leave misses retryable", async () => {
+  const cases: Fixture[] = [
+    { spotOutage: true }, { futuresOutage: true }, { failFirstProbe: true }, { failedRange: [-60_000, -10_000] },
+    { spotSnapshot: "empty" }, { minutes: true }, { spotTimestamp: anchor + 60_000 },
+    { spot: Array(500).fill(-10_000) }, { spot: Array.from({ length: 4000 }, (_, i) => i + 1) },
+  ];
+  for (const options of cases) {
+    const { lookup, status } = fixture(options);
+    assert.equal(await lookup(true, 86_400_500), null);
+    assert.equal(status.lbankUnavailable, undefined, JSON.stringify(options).slice(0, 80));
+  }
+});
+
+test("primary charts distinguish a durable LBank miss from the existing same-job shortcut", async () => {
+  const { makeChart } = await import(new URL("../../signal-chart.mjs", import.meta.url).href);
+  const row = { ticker: "CARDS", timestamp: new Date(anchor).toISOString(), action: "Listing" };
+  const cases: [Fixture, true | undefined][] = [
+    [{}, true], [{ spotSnapshot: "unknown" }, true], [{ minutes: true }, undefined], [{ recent: true }, undefined],
+    [{ failFirstProbe: true }, undefined], [{ spotSnapshot: "empty" }, undefined], [{ spot: Array(500).fill(-10_000) }, undefined],
+  ];
+  for (const [options, verified] of cases) {
+    const { lookup } = fixture({ ...options, reference: "trades" });
+    const chart = makeChart(row, await lookup(), later);
+    assert.equal(chart.lbank_unavailable, true);
+    assert.equal(chart.lbank_unavailable_verified, verified);
+  }
 });
 
 test("LBank-only lookups keep verified one-second prices even when other venues have finer trades", async () => {

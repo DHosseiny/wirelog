@@ -250,6 +250,7 @@ function validSignalRows(rows) {
     (row.published_chart_key == null || (!row.chart_key && typeof row.published_chart_key === "string" &&
       /^cl1-[a-f0-9]{24}$/.test(row.published_chart_key))) &&
     (row.lbank_chart_key == null || (typeof row.lbank_chart_key === "string" && /^lb1-[a-z0-9-]{1,116}$/.test(row.lbank_chart_key))) &&
+    (row.lbank_miss_key == null || /^lbm1-(listing|delisting)-[1-9][0-9]*-[a-f0-9]{24}$/.test(row.lbank_miss_key)) &&
     ((row.exchange !== "Coinbase" && !Object.hasOwn(row, "chart_key")) ||
       (typeof row.chart_key === "string" && /^[a-z0-9-]{1,120}$/.test(row.chart_key))));
 }
@@ -323,6 +324,8 @@ function mergeSignalRows(rows) {
       const merged = {...winner, detected_at: other.detected_at, newlistings_url: other.newlistings_url};
       delete merged.detected_source;
       if (winner.channel !== "coin_listing") {
+        delete merged.lbank_miss_key;
+        if (other.lbank_miss_key) merged.lbank_miss_key = other.lbank_miss_key;
         for (const prefix of ["", "lbank_"]) {
           if (!prefix && !winner.chart_key) continue;
           for (const field of [prefix + "chart_key", prefix + "chart_pending"]) {
@@ -1057,7 +1060,7 @@ function cachedSignalPreview(count) {
 }
 
 function samePrimaryRow(a, b) {
-  const primary = ({lbank_chart_key, lbank_chart_pending, ...row}) => JSON.stringify(row);
+  const primary = ({lbank_chart_key, lbank_chart_pending, lbank_miss_key, ...row}) => JSON.stringify(row);
   return a === b || primary(a) === primary(b);
 }
 
@@ -1071,14 +1074,10 @@ function updateSignalResults(refresh = false, recalculate = false) {
     // A checkpoint changes only supplementary chart links. Leave the table,
     // expanded frames and in-flight primary requests in place.
     const changed = visible.filter((row, i) => row.lbank_chart_key !== signals.visibleRows[i].lbank_chart_key ||
-      row.lbank_chart_pending !== signals.visibleRows[i].lbank_chart_pending);
+      row.lbank_chart_pending !== signals.visibleRows[i].lbank_chart_pending ||
+      (recalculate && row.lbank_chart_pending && row.lbank_chart_key));
     signals.visibleRows = visible;
-    if (changed.length) {
-      for (const row of changed) {
-        if (row.lbank_chart_key) signalCharts.measurementsById.delete(signalMeasurementKey(row, row.lbank_chart_key));
-      }
-      preloadLbankCharts(changed, signalCharts.session.signal);
-    }
+    if (changed.length) preloadLbankCharts(changed, signalCharts.session.signal);
     // A successful incremental lookup can leave the table entirely unchanged.
     // Rebuild both portfolios without restarting the data downloads.
     if (recalculate && visible.length) updateSignalSummaries();
@@ -1133,7 +1132,9 @@ function preloadLbankCharts(rows, signal) {
     if (signal.aborted) return;
     const row = rows[index];
     const key = signalMeasurementKey(row, row.lbank_chart_key);
-    if (signalCharts.measurementsById.get(key) === measurement) return;
+    // Keep an existing series visible if the new download fails.
+    const previous = signalCharts.measurementsById.get(key);
+    if (previous === measurement || (!measurement && previous)) return;
     signalCharts.measurementsById.set(key, measurement);
     changed = true;
   }).then(() => {
@@ -1261,7 +1262,8 @@ function updateSignalStatus() {
     }
     if (signals.visibleRows.length > visibleCount) status.textContent += ` · ${number(signals.visibleRows.length)} coin rows`;
     if (signals.pending) {
-      const progress = signals.pending.refreshCharts ? "Updating charts…" : "Checking for new posts…";
+      const progress = signals.pending.retryMode === "only" ? "Retrying incomplete LBank histories…" :
+        signals.pending.refreshCharts ? "Updating charts…" : "Checking for new posts…";
       status.textContent += (count < requested ? " " : " · ") + progress;
     } else if (needsTickerLookup()) {
       status.textContent += " · Use Load signals to fetch the selected ticker positions.";
@@ -1365,19 +1367,25 @@ function renderSignalsPage() {
   updateSignalResults();
 }
 
-async function loadSignals() {
+async function loadSignals(retryOnly = false) {
   if (signals.loading) return;
-  const count = Number(byId("signal-count").value);
+  const throughMs = lbankThroughMs();
+  // The chart button belongs to the displayed lookup even if the form has
+  // since been edited or the table has been filtered locally.
+  const base = retryOnly && throughMs && throughMs <= signals.result?.lbankThroughMs ? signals.result : null;
+  const selection = base ? {exchange: base.loadedExchange, action: base.loadedAction, market: base.loadedMarket,
+    tickerCount: base.loadedTickerCount, tickerLimit: base.loadedTickerLimit,
+    includeMissingCharts: base.loadedIncludeMissingCharts} : signals;
+  const count = base ? base.requested : Number(byId("signal-count").value);
   if (!Number.isSafeInteger(count) || count < 1) {
     signals.error = "Enter a positive whole number.";
     updateSignalStatus();
     return;
   }
-  signals.count = String(count);
+  if (!base) signals.count = String(count);
   signals.error = "";
   let fresh = false;
-  const key = signalLookupKey();
-  const throughMs = lbankThroughMs();
+  const key = signalLookupKey(selection);
   if (signals.pending?.key === key && signals.pending.count === count && signals.pending.lbankThroughMs === throughMs) return;
   const cached = savedLookup(key);
   const rows = cached?.rows || [];
@@ -1385,18 +1393,22 @@ async function loadSignals() {
   // can prove how much history was checked or serve as the archived base run.
   const preview = cached ? [] : cachedSignalPreview(count);
   const cachedCount = signalPostCount(rows);
-  // Old tables still open immediately. Revisit their rows once to populate the
-  // published histories before using incremental cursors with the new schema.
-  const refreshCharts = (cached && cached.version !== signalCacheVersion) ||
+  const incomplete = rows.filter(row => row.lbank_chart_pending);
+  const retryMode = incomplete.length && throughMs && throughMs <= cached.lbankThroughMs &&
+    cached.version === signalCacheVersion && (!hosted || cached.runId) ? (base ? "only" : "refresh") : null;
+  const requestThrough = retryMode ? cached.lbankThroughMs : throughMs;
+  // A retry can reuse both the saved feed cursors and the primary charts.
+  // Older schemas and longer durations still require a new coverage check.
+  const refreshCharts = !retryMode && ((cached && cached.version !== signalCacheVersion) ||
     rows.some(row => row.chart_pending || row.lbank_chart_pending) ||
-    (rows.length > 0 && throughMs > (cached.lbankThroughMs || 0));
-  const pending = {key, count, refreshCharts, lbankThroughMs: throughMs};
+    (rows.length > 0 && throughMs > (cached.lbankThroughMs || 0)));
+  const pending = {key, count, refreshCharts, retryMode, lbankThroughMs: throughMs};
   signals.pending = pending;
   // Older caches have no exhaustion flag. Check their history once in the background.
-  signals.loading = cached ? cachedCount < count && cached.exhausted === false : !preview.length;
+  signals.loading = retryMode !== "only" && (cached ? cachedCount < count && cached.exhausted === false : !preview.length);
   if (signals.loading) updateSignalStatus();
   try {
-    const {exchange, market, action, tickerCount, tickerLimit, includeMissingCharts} = signals;
+    const {exchange, market, action, tickerCount, tickerLimit, includeMissingCharts} = selection;
     const scope = {requested: count, loadedExchange: exchange, loadedMarket: market, loadedAction: action,
       loadedTickerCount: tickerCount, loadedTickerLimit: tickerLimit, loadedIncludeMissingCharts: includeMissingCharts};
     const params = new URLSearchParams({count});
@@ -1406,7 +1418,7 @@ async function loadSignals() {
     if (tickerCount) params.set("ticker_count", tickerCount);
     if (tickerLimit !== defaultTickerLimit) params.set("ticker_limit", tickerLimit);
     if (!includeMissingCharts) params.set("include_missing_charts", "false");
-    if (throughMs) params.set("lbank_through_ms", throughMs);
+    if (requestThrough) params.set("lbank_through_ms", requestThrough);
     const fullPath = `/api/signals?${params}`;
     if (cached || preview.length) {
       // Show the saved slice immediately while checking for changes.
@@ -1434,6 +1446,7 @@ async function loadSignals() {
         params.set("oldest", rows.at(-1).timestamp);
       }
       if (hosted && rows.length && cached.runId) params.set("base_run", cached.runId);
+      if (hosted && retryMode) params.set("lbank_retry", retryMode);
     }
     const lookup = (path, full = false) => hosted ? hosted.request(path, undefined, signalCacheVersion, page => {
       if (signals.pending !== pending || !page.lbank_progress || !validSignalRows(page.rows)) return;
@@ -1446,26 +1459,38 @@ async function loadSignals() {
       if (refresh) signalCharts.measurementsById.clear();
       if (state.route.section === "signals" && byId("load-signals")) updateSignalResults(refresh);
     }) : request(path);
-    let next = await lookup(`/api/signals?${params}`);
+    const path = `/api/signals?${params}`;
+    let next;
+    if (!hosted && retryMode) {
+      const [page, patch] = await Promise.all([
+        retryMode === "only" ? {rows: [], resume_after: cached.resumeAfter} : lookup(path),
+        request("/api/signals/lbank", {rows: incomplete, lbank_through_ms: requestThrough}),
+      ]);
+      next = {...page, rows: [...page.rows, ...patch.rows], retry_count: patch.rows.length};
+    } else {
+      next = await lookup(path);
+    }
     if (signals.pending !== pending) return;
     let merged = rows.length && !refreshCharts ? mergeSignalRows([...rows, ...next.rows]) : reuseAnnouncementTimes(next.rows, rows);
     fresh = !cached || refreshCharts;
     // A duplicate spanning the cache boundary can consume the last requested
     // post. Refill from all feeds before declaring history exhausted.
-    if (!fresh && !cached.exhausted && signalPostCount(merged) < count &&
-        signalPostCount(merged) < cachedCount + signalPostCount(next.rows)) {
+    const additions = next.retry_count ? next.rows.slice(0, -next.retry_count) : next.rows;
+    if (!fresh && retryMode !== "only" && !cached.exhausted && signalPostCount(merged) < count &&
+        signalPostCount(merged) < cachedCount + signalPostCount(additions)) {
       next = await lookup(fullPath, true);
       if (signals.pending !== pending) return;
       merged = reuseAnnouncementTimes(next.rows, merged);
       fresh = true;
     }
     // A successful lookup that couldn't fill the request reached the end of history.
-    const exhausted = signalPostCount(merged) < count || (!refreshCharts && cached?.exhausted === true);
+    const exhausted = retryMode === "only" ? cached.exhausted :
+      signalPostCount(merged) < count || (!refreshCharts && cached?.exhausted === true);
     // Keep an unchanged archive from growing a chain of empty refreshes.
     const unchanged = !fresh && cached.exhausted === exhausted && merged.length === rows.length &&
-      merged.every((row, i) => row === rows[i]);
+      merged.every((row, i) => row === rows[i] || (retryMode && JSON.stringify(row) === JSON.stringify(rows[i])));
     const resumeAfter = next.resume_after ?? next.empty_after;
-    const requestedThrough = unchanged ? cached.lbankThroughMs : throughMs;
+    const requestedThrough = unchanged ? cached.lbankThroughMs : requestThrough;
     const savedRun = unchanged ? cached.runId : next.runId;
     rememberLookup(key, merged, savedRun, exhausted, resumeAfter, requestedThrough);
     rememberHostedTable(key, savedRun, count);
@@ -1830,7 +1855,7 @@ document.addEventListener("input", event => {
 document.addEventListener("submit", async event => {
   if (event.target.id === "signals-form") {
     event.preventDefault();
-    await loadSignals();
+    await loadSignals(event.submitter?.id?.startsWith("signal-lbank-"));
     return;
   }
   if (event.target.id !== "job-form") return;

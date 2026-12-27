@@ -927,6 +927,41 @@ def test_bad_upstream_is_reported(monkeypatch, pages, error):
         signals.collect_signals(3)
 
 
+def test_local_lbank_retry_only_checks_incomplete_rows(tmp_path, monkeypatch):
+    row = {"ticker": "Z", "exchange": "Coinbase", "id": 13, "market": "Spot", "action": "Listing",
+           "timestamp": "2026-01-01T10:00:00Z", "detected_at": "2026-01-01T09:59:59.124567Z",
+           "text": "signal", "lbank_chart_pending": True, "chart_key": "cb1-existing"}
+    ready = {**row, "id": 14, "lbank_chart_pending": False, "lbank_chart_key": "lb1-existing"}
+    missing = {**row, "id": 15, "lbank_chart_pending": False, "lbank_miss_key": "lbm1-confirmed"}
+    calls = []
+
+    def retry(self, rows):
+        assert self.lbank_through_ms == 86_400_500
+        assert self.directory == tmp_path / "signal-charts"
+        assert rows == [row]
+        calls.append(rows[0]["id"])
+        rows[0].pop("lbank_chart_pending")
+        rows[0]["lbank_chart_key"] = "lb1-result"
+
+    monkeypatch.setattr(SignalCharts, "attach_lbank", retry)
+    monkeypatch.setattr("news_panel.app.collect_signals", lambda *args: pytest.fail("unexpected feed lookup"))
+    body = {"lbank_through_ms": 86_400_500, "rows": [ready, row, missing]}
+    path = "/api/signals/lbank"
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        assert client.post(path, json=body).status_code == 403
+        client.headers.update({"X-Wirelog": "1"})
+        response = client.post(path, json=body)
+        assert response.status_code == 200
+        expected = {**row, "lbank_chart_key": "lb1-result"}
+        expected.pop("lbank_chart_pending")
+        assert response.json() == {"rows": [expected], "retry_count": 1}
+        for invalid in ({"action": "../invalid"}, {"id": True}, {"detected_at": "2026-01-01"}):
+            assert client.post(path, json={**body, "rows": [{**row, **invalid}]}).status_code == 422
+        for value in (0, 172_800_001, 12.5):
+            assert client.post(path, json={**body, "lbank_through_ms": value}).status_code == 422
+    assert calls == [13]
+
+
 def test_api_default_count_validation_and_upstream_error(tmp_path, monkeypatch):
     counts = []
 

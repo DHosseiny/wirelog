@@ -164,6 +164,18 @@ class ArchivePublisher:
 
         self._commit(head, f"Save Wirelog job {job_id}", job_files)
 
+    def read_signals(self, run_id):
+        """Read a completed lookup, never a partial progress snapshot."""
+        if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", run_id):
+            raise ValueError("Invalid signals run ID.")
+        data = self._read(f"signals/{run_id}.json", "archive", optional=True)
+        if not data:
+            raise ValueError("The saved signals lookup is missing.")
+        result = json.loads(data)
+        if not isinstance(result, dict) or not isinstance(result.get("rows"), list):
+            raise ValueError("The saved signals lookup has no table.")
+        return result
+
     def _chart_packs(self, root, references, head):
         """Group immutable histories in display order for cold browser loads."""
         # Another run may have published more packs since the last checkpoint.
@@ -210,18 +222,25 @@ class ArchivePublisher:
         path = f"{folder}/{_job_id(run_id)}.json"
         entries = []
         references = {}
+        misses = set()
         for row in result.get("rows", []):
+            # Miss records travel with the sparse checkout. They contain no
+            # prices and must never be packed or downloaded as chart data.
+            if miss := row.get("lbank_miss_key"):
+                if not re.fullmatch(r"lbm1-(listing|delisting)-[1-9][0-9]*-[a-f0-9]{24}", miss):
+                    raise ValueError("Invalid LBank miss key.")
+                misses.add(miss)
             for field, flag in SIGNAL_CHARTS:
                 if key := row.get(field):
                     references.setdefault(key, []).append((row, flag))
         pending, stamps = {}, {}
         packs, additions = [], {}
-        if references:
+        if references or misses:
             root = Path(directory).resolve()
             changed = set(subprocess.check_output(
                 ["git", "ls-files", "--modified", "--others", "--", "*.json"], cwd=root, text=True,
             ).splitlines())
-            for key in sorted(references):
+            for key in sorted(references.keys() | misses):
                 if not re.fullmatch(r"[a-z0-9-]{1,120}", key):
                     raise ValueError("Invalid signal chart key.")
                 name = key + ".json"
@@ -241,7 +260,7 @@ class ArchivePublisher:
                         blob = self._blob(target, data)
                     else:
                         blob = {"path": target, "mode": "100644", "type": "blob", "content": data.decode("utf-8")}
-                    if any(row.get(flag) for row, flag in references[key]):
+                    if any(row.get(flag) for row, flag in references.get(key, ())):
                         # The race check only needs identity and coverage. Avoid retaining
                         # a second, decoded copy of every day-long price series.
                         info = json.loads(data)

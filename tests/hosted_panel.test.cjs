@@ -108,6 +108,14 @@ test("hosted lookups validate and forward independent Coin Listing cursors", asy
   }
   await app.request("/api/signals?count=193&lbank_through_ms=86400500");
   assert.deepEqual(requests.shift(), {count: 193, lbank_through_ms: 86400500});
+  const retry = "/api/signals?count=950&lbank_through_ms=86400500&cached_count=822&base_run=61&lbank_retry=";
+  await assert.rejects(app.request(retry + "all", undefined, "v5"), /Invalid LBank retry/);
+  await assert.rejects(app.request("/api/signals?lbank_retry=only", undefined, "v5"), /Invalid LBank retry/);
+  for (const mode of ["only", "refresh"]) {
+    await app.request(retry + mode, undefined, "v5");
+    assert.deepEqual(requests.shift(), {count: 950, lbank_through_ms: 86400500, schema: "v5",
+      base_run: "61", cached_count: 822, lbank_retry: mode});
+  }
   await app.request("/api/signals?count=3&before_listing=42&before_coin_listing=12380&after_coin_listing=12393");
   assert.deepEqual(requests, [{count: 3, before_listing: 42, before_coin_listing: 12380, after_coin_listing: 12393}]);
 });

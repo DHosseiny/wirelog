@@ -633,6 +633,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
           json(job).then(doc => {
             signal.throwIfAborted();
             if (doc && !doc.encours && !doc.incomplete && !job.pending) remember(job.key, doc);
+            // A retry can extend this file in place while the same table stays open.
+            if (job.pending && job.slug.startsWith("viewer-lb1-")) charts.delete(job.key);
             job.resolve(doc);
           }).catch(error => {
             charts.delete(job.key);

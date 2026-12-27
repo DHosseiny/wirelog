@@ -42,7 +42,8 @@ class GithubArchive:
             return Reply({"object": {"sha": self.head}})
         if path.startswith("/contents/"):
             assert options["headers"]["Accept"] == "application/vnd.github.raw+json"
-            files = self.trees[self.commits[options["params"]["ref"]]]
+            ref = options["params"]["ref"]
+            files = self.files if ref == "archive" else self.trees[self.commits[ref]]
             name = path.removeprefix("/contents/")
             return Reply(files[name]) if name in files else Reply(status=404)
         if path == "/git/blobs":
@@ -155,6 +156,33 @@ def test_missing_archive_branch_never_falls_back_to_main(archive, tmp_path):
     with pytest.raises(ArchiveError, match="archive branch is missing"):
         archive.publish(tmp_path, "123", results=True)
     assert not archive.session.blobs
+
+
+def test_archived_misses_are_shared_separately_from_price_data(archive, tmp_path, monkeypatch):
+    key = "lbm1-listing-123-" + "a" * 24
+    data = json.dumps({"key": key, "version": 1, "tk": "AAA", "us": 1, "lbank_unavailable": True}).encode()
+    (tmp_path / f"{key}.json").write_bytes(data)
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output", lambda *args, **kwargs: key + ".json\n")
+    result = {"rows": [{"lbank_miss_key": key}]}
+    content = json.dumps(result).encode()
+    archive.publish_signals(content, "41", tmp_path, preview=True)
+    assert archive.session.files[f"signal-charts/{key}.json"] == data
+    with pytest.raises(ValueError, match="missing"):
+        archive.read_signals("41")
+    archive.publish_signals(content, "41", tmp_path)
+    assert archive.read_signals("41") == result
+    assert not any(name.startswith("signal-packs/") for name in archive.session.files)
+    with pytest.raises(ValueError, match="miss key"):
+        archive.publish_signals(b'{"rows":[{"lbank_miss_key":"../other"}]}', "42", tmp_path)
+
+
+def test_read_signals_requires_a_valid_table_and_run_id(archive):
+    archive.session.files["signals/73.json"] = b'{"error":"unavailable"}'
+    with pytest.raises(ValueError, match="no table"):
+        archive.read_signals("73")
+    for bad in ("../signals/73", "0", "1.5", 73, None):
+        with pytest.raises(ValueError, match="run ID"):
+            archive.read_signals(bad)
 
 
 def test_signal_lookup_publishes_new_charts_atomically_and_reuses_saved_ones(archive, tmp_path, monkeypatch):

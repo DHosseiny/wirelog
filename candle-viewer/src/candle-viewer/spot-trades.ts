@@ -46,7 +46,11 @@ async function recent(symbol: string, from: number, to: number, nowMs: number, f
   const url = new URL("/lbk-api/spot-market-center/trade/list", SPOT_ORIGIN);
   url.searchParams.set("symbol", symbol);
   const body = await read(url, fetcher, signal);
-  if (body.code === 50294) return []; // The website also reports an unknown pair.
+  if (body.code === 50294) {
+    // The historical API and the website both report an unknown pair.
+    if (capture) capture.unknownPair = true;
+    return [];
+  }
   if (body.code !== 200 || !Array.isArray(body.data)) throw new AppError("Invalid LBank recent spot trade response.");
   const trades = body.data.map(row => parseTrade(row, true)).reverse();
   if (trades.some((trade, i) => i > 0 && trade.timeMs < trades[i - 1]!.timeMs)) {
@@ -60,7 +64,8 @@ async function recent(symbol: string, from: number, to: number, nowMs: number, f
   return aggregateSecondCandles(trades, from, to, nowMs, width, { from: coveredFrom, to: coveredTo }, capture);
 }
 
-async function readPage(url: URL, fetcher: typeof fetch, signal: AbortSignal, window?: SpotHistoryWindow) {
+async function readPage(url: URL, fetcher: typeof fetch, signal: AbortSignal, window?: SpotHistoryWindow,
+  capture?: TradeCapture) {
   if (!window) return read(url, fetcher, signal);
   // Retry just this cursor. Replaying several successful pages on every
   // timeout quickly exhausts the request budget for day-long windows.
@@ -74,6 +79,7 @@ async function readPage(url: URL, fetcher: typeof fetch, signal: AbortSignal, wi
       if (body.error_code !== 0 && body.error_code !== 10008) throw new AppError("LBank spot history failed.");
       return body;
     } catch (error) {
+      if (capture) capture.interrupted = true;
       if (attempt === 2) throw error;
     }
   }
@@ -96,7 +102,7 @@ export async function getSpotTradeCandles(
     url.search = new URLSearchParams({ symbol, size: String(PAGE_SIZE), time: String(cursor) }).toString();
     let body;
     try {
-      body = await readPage(url, fetcher, signal, window);
+      body = await readPage(url, fetcher, signal, window, capture);
     } catch (error) {
       if (!window || !page) throw error;
       if (capture) capture.truncated = true;
@@ -146,6 +152,7 @@ export async function getSpotTradeCandles(
         break;
       }
       unpageable.add(second);
+      if (capture) capture.interrupted = true;
       if (width === 10) trades.push(...rows);
       cursor = (second + 1) * 1000 - 1;
     } else {

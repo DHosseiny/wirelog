@@ -79,8 +79,8 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
     sessionStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val), removeItem: key => storage.delete(key)},
     localStorage: {get length() { return localStore.size; }, key: i => [...localStore.keys()][i] ?? null,
       getItem: key => localStore.get(key) ?? null, setItem: (key, val) => localStore.set(key, val), removeItem: key => localStore.delete(key)},
-    fetch: async path => Response.json(path === "/api/config" ? config :
-      path === "/static/odaily-filters.json" ? null : await request(path)),
+    fetch: async (path, options) => Response.json(path === "/api/config" ? config :
+      path === "/static/odaily-filters.json" ? null : await request(path, options?.body && JSON.parse(options.body))),
   });
   vm.runInContext(chartScript, context);
   window.wirelogSignalChart = {
@@ -116,7 +116,7 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
     change: (id, value) => handlers.change({target: Object.assign(document.getElementById(id),
       typeof value === "boolean" ? {checked: value} : {value})}),
     schema: vm.runInContext("signalCacheVersion", context),
-    submit: () => handlers.submit({target: {id: "signals-form"}, preventDefault() {}})};
+    submit: submitter => handlers.submit({target: {id: "signals-form"}, submitter, preventDefault() {}})};
 }
 
 test("a minute-only chart discovered during loading leaves the table and calculations", async () => {
@@ -973,6 +973,86 @@ test("LBank uses the same trades for the full day, every target and every stop, 
 });
 
 for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} chart retry skips the feed, completed histories and confirmed misses`, async () => {
+    const calls = [], fetched = [], localStore = new Map(), pending = deferred();
+    const ready = {...row, lbank_chart_key: "lb1-listing-42"};
+    const miss = {...row, id: 41, ticker: "NO", lbank_miss_key: "lbm1-listing-41-" + "a".repeat(24)};
+    const partial = {...row, id: 40, ticker: "PENDING", lbank_chart_pending: true};
+    const initial = [{...roadmap, chart_pending: true}, ready, miss, partial];
+    const panel = await openPanel(hosted, new Map(), (path, body) => {
+      calls.push({path, body});
+      if (calls.length === 1) return {rows: initial, runId: "61", resume_after: {listing: 3600}};
+      return pending.promise;
+    }, undefined, undefined, {localStore, preloadLbank: async rows => {
+      for (const r of rows) if (r.lbank_chart_key) fetched.push(r.lbank_chart_key);
+    }});
+    const field = id => panel.document.getElementById(id);
+    const duration = value => panel.input({id: "signal-duration", valueAsNumber: value, validity: {valid: true}});
+    field("signal-count").value = "950";
+    duration(1440);
+    await panel.submit();
+    duration(20);
+    const button = field("signal-lbank-profit-history");
+    assert.equal(button.hidden, false);
+    const retry = panel.submit(button);
+    assert.match(field("signals-status").textContent, /Retrying incomplete LBank/);
+    assert.equal(calls.length, 2);
+    if (hosted) {
+      const params = new URL(calls[1].path, "https://wirelog.test").searchParams;
+      assert.equal(params.get("lbank_retry"), "only");
+      assert.equal(params.get("cached_count"), "4");
+      assert.equal(params.get("base_run"), "61");
+      assert.equal(params.get("lbank_through_ms"), "86400500");
+    } else {
+      assert.equal(calls[1].path, "/api/signals/lbank");
+      assert.deepEqual(calls[1].body, {rows: [partial], lbank_through_ms: 86400500});
+    }
+    const {lbank_chart_pending, ...resolved} = partial;
+    pending.resolve({rows: [{...resolved, lbank_chart_key: "lb1-listing-40"}],
+      runId: "62", resume_after: {listing: 3600}, retry_count: 1});
+    await retry;
+    duration(1440);
+    assert.equal(button.hidden, true);
+    assert.equal(panel.preloads.length, 1);
+    assert.deepEqual(fetched, ["lb1-listing-42", "lb1-listing-40"]);
+    assert.equal(calls.length, 2);
+    const saved = [...localStore.values()].map(s => JSON.parse(s)).find(entry => entry.rows?.length === 4);
+    assert.equal(saved.rows[2].lbank_miss_key, miss.lbank_miss_key);
+    assert.equal(saved.resumeAfter.listing, 3600);
+    assert.equal(saved.lbankThroughMs, 86400500);
+  });
+
+  test(`${hosted ? "hosted" : "local"} Load signals checks new posts and retries only the pending histories`, async () => {
+    const requests = [];
+    const partial = {...row, lbank_chart_pending: true};
+    const settled = {...row, lbank_miss_key: "lbm1-listing-42-" + "b".repeat(24)};
+    const panel = await openPanel(hosted, new Map(), async (path, body) => {
+      const q = new URL(path, "https://wirelog.test").searchParams;
+      if (path === "/api/signals/lbank") {
+        assert.deepEqual(body.rows, [partial]);
+        return {rows: [settled], retry_count: 1};
+      }
+      requests.push(q);
+      if (requests.length === 1) return {rows: [partial], runId: "63"};
+      if (hosted && requests.length === 2) return {rows: [settled], retry_count: 1, runId: "64"};
+      return {rows: [], runId: "65"};
+    });
+    const field = id => panel.document.getElementById(id);
+    field("signal-count").value = "1";
+    await panel.submit();
+    field("signal-count").value = "950";
+    await panel.submit();
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].get("after_listing"), "42");
+    assert.equal(requests[1].get("lbank_retry"), hosted ? "refresh" : null);
+    assert.equal(field("signal-lbank-tp-history").hidden, true);
+    await panel.submit();
+    assert.equal(requests[2].get("lbank_retry"), null);
+    assert.equal(requests[2].get("cached_count"), "1");
+    if (hosted) assert.equal(requests[2].get("base_run"), "64");
+    assert.equal(panel.preloads.length, 1);
+  });
+
   test(`${hosted ? "hosted" : "local"} refreshes old signals when the LBank deadline moves later`, async () => {
     const requests = [];
     const panel = await openPanel(hosted, new Map(), async path => {

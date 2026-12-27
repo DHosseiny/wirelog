@@ -15,7 +15,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .candle_viewer import CandleViewer
 from .google_sheets import GoogleSheets
-from .signals import DEFAULT_TICKER_LIMIT, SIGNAL_EXCHANGES, SignalFeedError, collect_signals
+from .signal_charts import SignalCharts
+from .signals import DEFAULT_TICKER_LIMIT, SIGNAL_EXCHANGES, SignalFeedError, collect_signals, saved_signal_timestamp
 from .sources import bitget, blockbeats, odaily, tree
 from .sources.base import CHANNELS, DISPLAY_ZONE, HEADERS
 from .store import Store
@@ -26,6 +27,17 @@ ADAPTERS = {"tree": tree, "blockbeats": blockbeats, "odaily": odaily, "bitget": 
 DEFAULTS = {"tree": ["crypto"], "blockbeats": ["crypto"], "odaily": odaily.DEFAULTS, "bitget": ["crypto"]}
 STATIC = Path(__file__).parent / "static"
 IsoDate = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
+
+
+class LBankRetry(BaseModel):
+    lbank_through_ms: int = Field(strict=True, gt=0, le=172_800_000)
+    rows: list[dict]
+
+    @model_validator(mode="after")
+    def check_rows(self):
+        for row in self.rows:
+            saved_signal_timestamp(row)
+        return self
 
 
 class JobInput(BaseModel):
@@ -135,6 +147,13 @@ def create_app(root=None, sheets=None, adapters=None):
             raise HTTPException(422, str(exc)) from exc
         except SignalFeedError as exc:
             raise HTTPException(502, str(exc)) from exc
+
+    @app.post("/api/signals/lbank")
+    def retry_lbank(spec: LBankRetry):
+        rows = [row for row in spec.rows if row.get("lbank_chart_pending")]
+        with SignalCharts(root / "signal-charts", lbank_through_ms=spec.lbank_through_ms) as charts:
+            charts.attach_lbank(rows)
+        return {"rows": rows, "retry_count": len(rows)}
 
     @app.get("/api/signal-charts/{key}.json")
     def signal_chart(key: str):
