@@ -4,6 +4,13 @@ import { aggregateSecondCandles, type TimedTrade, type TradeCapture } from "./tr
 const PAGE_SIZE = 500;
 const MAX_PAGES = 8;
 
+// Shared by every range of one continuous signal history.
+export interface SpotHistoryWindow {
+  through: number;
+  deadline: number;
+  pagesLeft: number;
+}
+
 async function read(url: URL, fetcher: typeof fetch, signal: AbortSignal): Promise<Record<string, unknown>> {
   try {
     const response = await fetcher(url, { signal });
@@ -52,9 +59,28 @@ async function recent(symbol: string, from: number, to: number, nowMs: number, f
   return aggregateSecondCandles(trades, from, to, nowMs, width, { from: coveredFrom, to: coveredTo }, capture);
 }
 
+async function readPage(url: URL, fetcher: typeof fetch, signal: AbortSignal, window?: SpotHistoryWindow) {
+  if (!window) return read(url, fetcher, signal);
+  // Retry just this cursor. Replaying several successful pages on every
+  // timeout quickly exhausts the request budget for day-long windows.
+  for (let attempt = 0; ; attempt++) {
+    if (window.pagesLeft <= 0 || performance.now() >= window.deadline) {
+      throw new AppError("LBank spot history reached the lookup limit.");
+    }
+    window.pagesLeft--;
+    try {
+      const body = await read(url, fetcher, AbortSignal.timeout(12_000));
+      if (body.error_code !== 0 && body.error_code !== 10008) throw new AppError("LBank spot history failed.");
+      return body;
+    } catch (error) {
+      if (attempt === 2) throw error;
+    }
+  }
+}
+
 export async function getSpotTradeCandles(
   symbol: string, from: number, to: number, nowMs: number, fetcher: typeof fetch = fetch, width: 1 | 10 = 1,
-  capture?: TradeCapture,
+  capture?: TradeCapture, window?: SpotHistoryWindow,
 ): Promise<Candle[]> {
   const signal = AbortSignal.timeout(12_000);
   const end = Math.min((to + 1) * 1000 - 1, nowMs);
@@ -65,8 +91,19 @@ export async function getSpotTradeCandles(
   for (let page = 0; page < MAX_PAGES && cursor < end; page++) {
     const url = new URL("https://api.lbank.info/v2/supplement/trades.do");
     url.search = new URLSearchParams({ symbol, size: String(PAGE_SIZE), time: String(cursor) }).toString();
-    const body = await read(url, fetcher, signal);
-    if (body.error_code === 10008 && page === 0) return recent(symbol, from, to, nowMs, fetcher, signal, width, capture);
+    let body;
+    try {
+      body = await readPage(url, fetcher, signal, window);
+    } catch (error) {
+      if (!window || !page) throw error;
+      if (capture) capture.truncated = true;
+      break;
+    }
+    if (body.error_code === 10008 && page === 0) {
+      if (capture) capture.snapshot = true;
+      return recent(symbol, from, window?.through ?? to, nowMs, fetcher,
+        window ? AbortSignal.timeout(12_000) : signal, width, capture);
+    }
     if (body.result !== "true" || body.error_code !== 0 || !Array.isArray(body.data) || body.data.length > PAGE_SIZE
       || typeof body.ts !== "number" || !Number.isSafeInteger(body.ts) || body.ts <= 0) {
       throw new AppError("Invalid LBank spot trade history response.");
@@ -92,6 +129,12 @@ export async function getSpotTradeCandles(
     const last = rows.at(-1)!.timeMs;
     if (rows[0]!.timeMs === last) {
       const second = Math.floor(last / 1000);
+      if (window) {
+        // A missing second invalidates stops and targets for the rest of the trade.
+        coveredTo = second - 1;
+        if (capture) capture.truncated = true;
+        break;
+      }
       unpageable.add(second);
       if (width === 10) trades.push(...rows);
       cursor = (second + 1) * 1000 - 1;

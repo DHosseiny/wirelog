@@ -474,6 +474,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
   function lbankMeasurement(doc, moved) {
     const {mk, short, min_entry_ms, encours, jusqua_ms} = doc;
     const venue = mk?.v ?? doc.venue;
+    // Only the duration-aware reader stops at the first page it couldn't verify.
+    if (doc.incomplete && !doc.lbank_through_ms) return null;
     if (!["lbank_spot", "lbank_perp"].includes(venue) || (doc.venue && doc.venue !== venue) ||
         min_entry_ms > 1000 || !(mk?.tr?.t?.length || mk?.a?.s?.length)) return null;
     // pre, stats.p0 and the alignment's prior prices may be coarse closes. Use

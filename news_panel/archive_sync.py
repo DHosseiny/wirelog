@@ -15,6 +15,9 @@ import requests
 from .sources.base import CHANNELS
 
 
+TREE_BATCH_BYTES = 4 * 1024 * 1024
+
+
 class ArchiveError(RuntimeError):
     pass
 
@@ -180,10 +183,18 @@ class ArchivePublisher:
                 if not chart.is_file():
                     raise ArchiveError("Missing signal chart " + name)
                 if name in changed:
-                    data = chart.read_text(encoding="utf-8")
-                    blob = {"path": "signal-charts/" + name, "mode": "100644", "type": "blob", "content": data}
+                    data = chart.read_bytes()
+                    target = "signal-charts/" + name
+                    # A day of 1-second prices can exceed a whole inline tree batch.
+                    if len(data) >= TREE_BATCH_BYTES:
+                        blob = self._blob(target, data)
+                    else:
+                        blob = {"path": target, "mode": "100644", "type": "blob", "content": data.decode("utf-8")}
                     if any(row.get(flag) for row, flag in references[key]):
-                        pending[key] = (blob, json.loads(data))
+                        # The race check only needs identity and coverage. Avoid retaining
+                        # a second, decoded copy of every day-long price series.
+                        info = json.loads(data)
+                        pending[key] = (blob, info["tk"], info["us"], info.get("stats", {}).get("coverage_s", 0))
                     else:
                         entries.append(blob)
 
@@ -191,20 +202,20 @@ class ArchivePublisher:
             # A concurrent lookup can finish a chart while this run is still collecting.
             files = entries.copy()
             revised = False
-            for key, (blob, chart) in pending.items():
+            for key, (blob, ticker, micros, coverage) in pending.items():
                 existing = self._read(blob["path"], revision, optional=True)
                 try:
                     saved = json.loads(existing) if existing else None
                 except ValueError:
                     saved = None
                 if (not isinstance(saved, dict) or not saved.get("mk")
-                        or saved.get("us") != chart["us"] or saved.get("tk") != chart["tk"]):
+                        or saved.get("us") != micros or saved.get("tk") != ticker):
                     saved = None
                 if saved and not (saved.get("encours") or saved.get("incomplete")):
                     for row, flag in references[key]:
                         row.pop(flag, None)
                     revised = True
-                elif not saved or saved.get("stats", {}).get("coverage_s", 0) <= chart["stats"]["coverage_s"]:
+                elif not saved or saved.get("stats", {}).get("coverage_s", 0) <= coverage:
                     files.append(blob)
             files.append({"path": path, "mode": "100644", "type": "blob",
                           "content": json.dumps(result) if revised else content.decode("utf-8")})
@@ -221,7 +232,7 @@ class ArchivePublisher:
             for index, entry in enumerate(tree_entries, 1):
                 batch.append(entry)
                 size += len(entry.get("content", ""))
-                if size >= 4 * 1024 * 1024 or index == len(tree_entries):
+                if size >= TREE_BATCH_BYTES or index == len(tree_entries):
                     tree = self._request("POST", "/git/trees",
                                          json={"base_tree": tree, "tree": batch}).json()["sha"]
                     batch, size = [], 0

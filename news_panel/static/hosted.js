@@ -6,7 +6,7 @@ window.wirelogHosted = (() => {
   const lookups = new Map();
   const lookupTypes = {
     candles: {name: "candle", field: "candles", result: "a chart", timeout: 600_000},
-    signals: {name: "signals", field: "rows", result: "a signals table", timeout: 3_900_000},
+    signals: {name: "signals", field: "rows", result: "a signals table", timeout: 7_500_000},
   };
   const pending = new Map();
   const openStates = new Set(["queued", "fetching", "export_queued", "exporting"]);
@@ -251,6 +251,11 @@ window.wirelogHosted = (() => {
         throw new Error("Choose whether to include signals without CryptoListing.ws charts.");
       }
       const spec = {count};
+      const through = url.searchParams.get("lbank_through_ms");
+      if (through !== null) {
+        if (!numericId(through) || Number(through) > 172800000) throw new Error("Invalid LBank history duration.");
+        spec.lbank_through_ms = Number(through);
+      }
       if (exchange) spec.exchange = exchange;
       if (market) spec.market = market;
       if (action) spec.action = action;

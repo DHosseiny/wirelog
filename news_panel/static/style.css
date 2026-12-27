@@ -199,6 +199,10 @@ html:has(#messages-dialog[open]) { overflow: hidden; }
 .lbank-comparison { border-top: 1px solid var(--line); --plot-color: #245c80; }
 .lbank-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 16px 20px 0; }
 .lbank-header h3 { color: var(--plot-color); }
+.lbank-header button {
+  background: transparent; border: 0; color: var(--plot-color); font-size: 14px; font-weight: 600;
+  padding: 4px 0; text-decoration: underline; text-underline-offset: 3px;
+}
 .lbank-comparison > .caption { padding: 4px 20px 14px; }
 .profit-plot { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 9px; }
 .profit-plot-scroll { overflow-x: auto; }

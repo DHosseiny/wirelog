@@ -18,6 +18,7 @@ interface Fixture {
   failure?: "once" | "persistent";
   failFirstProbe?: boolean;
   spotOutage?: boolean;
+  failedRange?: [number, number];
   recent?: boolean;
 }
 
@@ -33,6 +34,10 @@ function fixture(options: Fixture) {
       .filter(ms => start <= ms && ms <= end);
     if (path.endsWith("trades.do")) {
       if (options.spotOutage) return new Response(null, { status: 503 });
+      const start = Number(params.get("time")) + 1 - anchor;
+      if (options.failedRange && start >= options.failedRange[0] && start < options.failedRange[1]) {
+        return new Response(null, { status: 503 });
+      }
       if (options.failFirstProbe && requests.filter(p => p === path).length === 1) return new Response(null, { status: 503 });
       const data = rows(options.spot ?? [], Number(params.get("time")) + 1, now).slice(0, 500)
         .map((time, i) => ({ id: String(i), time, price: "2.375", qty: "5" }));
@@ -88,8 +93,68 @@ function fixture(options: Fixture) {
     return Response.json({ code: 200, data });
   };
   const read = createSignalHistory(fetcher, () => now, async () => []);
-  return { requests, lookup: (lbankOnly = false) => read("CARDS", anchor, lbankOnly) };
+  return { requests, lookup: (lbankOnly = false, throughMs?: number) => read("CARDS", anchor, lbankOnly, throughMs) };
 }
+
+test("the full holding period includes the delay, without adding coarse prices to the LBank series", async () => {
+  const through = 86_400_500;
+  const spot = [-120, 209, ...Array.from({ length: 12_340 }, (_, i) => (i + 1) * 7000 + 1), through + 5_000];
+  const { lookup, requests } = fixture({ spot });
+  const result = await lookup(true, through);
+  assert.equal(result?.venue, "lbank_spot");
+  assert.equal(result.incomplete, undefined);
+  assert.deepEqual(result.seconds.map(c => c.time - target), spot.map(t => Math.floor(t / 1000)));
+  assert.ok(result.trades.some(t => t.timeMs === anchor + 209));
+  assert.ok(result.trades.every(t => t.timeMs < anchor + 61_000));
+  assert.equal(result.tens.length + result.minutes.length, 0);
+  assert.ok(requests.filter(path => path.endsWith("trades.do")).length < 35);
+
+  const { makeChart } = await import(new URL("../../signal-chart.mjs", import.meta.url).href);
+  const row = { ticker: "CARDS", timestamp: new Date(anchor).toISOString(), action: "Listing" };
+  const chart = makeChart({ ...row, lbank_only: true, lbank_through_ms: through }, result, later);
+  assert.equal(chart.lbank_through_ms, through);
+  assert.equal(chart.lbank_coverage_ms, 86_406_000);
+  assert.equal(chart.stats.coverage_s, 86_406);
+  assert.equal(chart.encours, false);
+  assert.equal(chart.mk.b, undefined);
+  assert.equal(chart.mk.d, undefined);
+  const primary = makeChart(row, result, later);
+  assert.equal(primary.stats.coverage_s, 86_400);
+  assert.equal(primary.lbank_through_ms, undefined);
+});
+
+test("a failed fine-history page ends coverage even when later ranges succeed", async () => {
+  const { lookup } = fixture({ spot: [-200, 200, 60_001, 120_500, 4_000_500, 9_000_500, 14_400_500],
+    failedRange: [61_000, 3_600_000] });
+  const result = await lookup(true, 14_400_000);
+  assert.equal(result?.incomplete, true);
+  assert.deepEqual(result.seconds.map(c => c.time - target), [-1, 0, 60]);
+});
+
+test("long LBank lookups choose the longer market on a precision tie without mixing futures and spot", async () => {
+  const { lookup } = fixture({ minutes: true, recent: true,
+    spot: [-29, 206, 123_006], futures: [-5000, -89, 46, 62_000, 80_000] });
+  const result = await lookup(true, 120_500);
+  assert.equal(result?.venue, "lbank_spot");
+  assert.deepEqual(result.trades.map(t => t.timeMs - anchor), [-29, 206]);
+  assert.deepEqual(result.seconds.map(c => c.time - target), [-1, 0, 123]);
+  assert.ok(result.seconds.every(c => c.close === "2.375"));
+});
+
+test("a quiet market neither creates a last price nor makes a request for every interval", async () => {
+  const { lookup, requests } = fixture({ spot: [-29, 206, 75_100] });
+  const result = await lookup(true, 86_400_500);
+  assert.equal(result?.seconds.at(-1)?.time, target + 75);
+  assert.ok(requests.filter(path => path.endsWith("trades.do")).length <= 5);
+  const { makeChart } = await import(new URL("../../signal-chart.mjs", import.meta.url).href);
+  const row = { ticker: "CARDS", timestamp: new Date(anchor).toISOString(), action: "Listing",
+    lbank_only: true, lbank_through_ms: 76_500 };
+  assert.equal(makeChart(row, result, anchor + 76_600).encours, true);
+  const completed = makeChart(row, result, later);
+  assert.equal(completed.encours, false);
+  assert.equal(completed.lbank_coverage_ms, 76_000);
+  for (const ms of [0, -1, 0.1, 172_800_001]) await assert.rejects(lookup(true, ms), /Invalid LBank/);
+});
 
 test("LBank-only lookups keep verified one-second prices even when other venues have finer trades", async () => {
   const { lookup, requests } = fixture({ spot: [-1000, 0, 94_000], minutes: true, reference: "trades", binance: [-3, 10] });

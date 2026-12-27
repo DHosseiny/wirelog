@@ -34,7 +34,9 @@ def test_hosted_signals_returns_collector_result(monkeypatch, raw, expected_exch
                                  '{"count":1,"include_missing_charts":"false"}', '{"count":1,"include_missing_charts":0}',
                                  '{"count":1,"ticker_count":"unknown"}', '{"count":1,"ticker_count":[]}',
                                  '{"count":1,"ticker_limit":true}', '{"count":1,"ticker_limit":0}',
-                                 '{"count":1,"ticker_limit":1.5}', '{"count":1,"ticker_limit":"other"}'])
+                                 '{"count":1,"ticker_limit":1.5}', '{"count":1,"ticker_limit":"other"}',
+                                 '{"count":1,"lbank_through_ms":false}', '{"count":1,"lbank_through_ms":0}',
+                                 '{"count":1,"lbank_through_ms":172800001}', '{"count":1,"lbank_through_ms":1.5}'])
 def test_invalid_signals_spec(raw):
     assert hosted_signals.lookup(raw)["error"]
 
@@ -54,7 +56,7 @@ def test_hosted_coinbase_roadmap_query_preserves_filter(monkeypatch, limit):
 
 def test_incremental_lookup_archives_prefix_reference_and_forwards_only_feed_parameters(monkeypatch):
     feed_params = {"count": 3, "before_listing": 42, "before_delisting": 12, "include_missing_charts": False,
-                   "before_coin_listing": 12380, "after_coin_listing": 12393}
+                   "before_coin_listing": 12380, "after_coin_listing": 12393, "lbank_through_ms": 86_400_500}
     query = {**feed_params, "base_run": "99", "schema": "v3"}
 
     def collect(**params):

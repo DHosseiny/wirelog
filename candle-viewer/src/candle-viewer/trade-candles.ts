@@ -10,6 +10,8 @@ export interface TimedTrade {
 export interface TradeCapture {
   trades: TimedTrade[];
   coveredTo?: number;
+  snapshot?: true;
+  truncated?: true;
 }
 
 interface TradeCoverage {

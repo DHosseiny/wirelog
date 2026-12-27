@@ -54,10 +54,56 @@ function emptyHistory(exchange: Exchange, market: Market, symbol: string): Signa
   };
 }
 
+function fineEndMs(source: SignalHistory) {
+  const second = source.seconds.at(-1);
+  return Math.max(source.trades.at(-1)?.timeMs ?? 0, second ? (second.time + 1) * 1000 : 0);
+}
+
+// Keep a single continuous history. A quiet interval with verified coverage is
+// fine, but a failed page can conceal a target or stop and ends the series.
+async function extendLbankSpot(
+  spot: SignalHistory, from: number, to: number, target: number,
+  read: (from: number, to: number) => Promise<TradeCapture & { seconds: Candle[] }>,
+) {
+  if (from > to) return;
+  const width = Math.max(3600, Math.ceil((to - from + 1) / 4));
+  let cutoff = to + 1;
+  async function range(start: number, end: number) {
+    const seconds: Candle[] = [], trades: TimedTrade[] = [];
+    while (start <= end && start < cutoff) {
+      const data = await read(start, end).catch(() => undefined);
+      if (!data || data.snapshot || data.coveredTo === undefined || data.coveredTo < start) break;
+      seconds.push(...data.seconds);
+      // Preserve precise entry and first-minute moves. Later exits use only
+      // completed one-second OHLC, keeping the day-long archive compact.
+      if (spot.trades.length && start <= target + 60) {
+        trades.push(...data.trades.filter(t => t.timeMs < (target + 61) * 1000));
+      }
+      start = data.coveredTo + 1;
+      if (data.truncated) break;
+    }
+    if (start <= end) cutoff = Math.min(cutoff, start);
+    return { seconds, trades, complete: start > end };
+  }
+  const ranges = [];
+  for (let start = from; start <= to; start += width) {
+    ranges.push(range(start, Math.min(start + width - 1, to)));
+  }
+  for (const part of await Promise.all(ranges)) {
+    for (const bar of part.seconds) spot.seconds.push(bar);
+    for (const trade of part.trades) spot.trades.push(trade);
+    if (!part.complete) {
+      spot.incomplete = true;
+      break;
+    }
+  }
+}
+
 export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSnapshot = readFuturesSecondCandles) {
   const lbank = createCandleService(fetcher, clock, undefined, { allowSpotOpenOutsideRange: true });
 
-  return async function readHistory(input: string, anchorMs: number, lbankOnly = false): Promise<SignalHistory | null> {
+  return async function readHistory(input: string, anchorMs: number, lbankOnly = false,
+    throughMs?: number): Promise<SignalHistory | null> {
     // Telegram supplies a bare asset. The viewer also accepts a USDT pair, whose
     // suffix would silently turn a ticker such as SUSDT into a different asset.
     if (/USDT$/i.test(input)) return null;
@@ -70,6 +116,15 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
     const now = clock();
     if (!Number.isFinite(anchorMs) || anchorMs <= 0 || anchorMs >= now) return null;
     const target = Math.floor(anchorMs / 1000);
+    if (throughMs !== undefined && (!lbankOnly || !Number.isSafeInteger(throughMs) || throughMs < 1 || throughMs > 172_800_000)) {
+      throw new AppError("Invalid LBank history duration.", 400);
+    }
+    // Include a short tail so quiet markets can still verify the requested exit.
+    const through = !lbankOnly ? undefined : Math.min(Math.floor(now / 1000) - 1,
+      throughMs === undefined ? target + 3599 : Math.floor((anchorMs + throughMs) / 1000) + 60);
+    // Include retries in both limits and leave time for encoding before the
+    // Python worker's 240-second timeout.
+    const spotWindow = through === undefined ? undefined : { through, deadline: performance.now() + 195_000, pagesLeft: 640 };
     const minute = candleBucketStart(target, 60);
     const lastMinute = Math.min(minute + 86_400, candleBucketStart(Math.floor(now / 1000), 60) - 60);
     const firstMinute = minute - 72 * 60;
@@ -79,7 +134,7 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
     const binanceSpot = emptyHistory("Binance", "spot", coin + "USDT");
     const binanceFutures = emptyHistory("Binance", "futures", coin + "USDT");
     const direct = [lbankFutures, lbankSpot, binanceFutures, binanceSpot];
-    const probed = new Map<SignalHistory, { from: number; to: number }>();
+    const probed = new Map<SignalHistory, { from: number; to: number; snapshot?: boolean }>();
     let failedProbe = false;
 
     async function readMinutes(source: SignalHistory, from: number, to: number) {
@@ -98,7 +153,7 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
       const capture: TradeCapture = { trades: [] };
       let bars: Candle[];
       if (source === lbankSpot) {
-        bars = await getSpotTradeCandles(source.symbol, from, to, now, fetcher, 1, capture);
+        bars = await getSpotTradeCandles(source.symbol, from, to, now, fetcher, 1, capture, spotWindow);
       } else if (source === lbankFutures) {
         bars = await readLbankFuturesPrints(source.symbol, from, to, now, fetcher, capture);
       } else {
@@ -120,7 +175,8 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
           throw error;
         });
       }
-      probed.set(source, { from, to: window.coveredTo ?? to });
+      probed.set(source, { from, to: window.coveredTo ?? to, snapshot: window.snapshot });
+      if (window.truncated) source.incomplete = true;
       source.seconds = window.seconds;
       if (window.trades.some(t => t.timeMs % 1000 !== 0)) source.trades = window.trades;
     }
@@ -141,7 +197,7 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
       if (later >= 100) return;
       // The snapshot costs one request regardless of range. Keep later executions
       // for LBank-only exits, where minute candles cannot extend the series.
-      const to = lbankOnly ? target + 3599 : target + 60;
+      const to = through ?? target + 60;
       await probe(lbankFutures, to).catch(() => undefined);
       if (later >= 50 || resolution(lbankFutures, anchorMs) <= 1) return;
       lbankFutures.seconds = (await futuresSnapshot(lbankFutures.symbol, target - 60, to, now)).filter(usable);
@@ -152,11 +208,21 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
     const best = () => candidates.reduce((a, b) => resolution(b, anchorMs) < resolution(a, anchorMs) ? b : a);
     // Let a subsequent LBank-only lookup skip a verified miss, but retry failed probes.
     const lbankUnavailable = !failedProbe && probes.every(r => r.status === "fulfilled") && resolution(best(), anchorMs) > 1;
-    if (lbankOnly) {
+    if (through !== undefined) {
       // The minute probe identifies the contract and rules out expired snapshots.
       // Its prices must never qualify a market or contribute to a calculation.
       lbankFutures.minutes = [];
       if (probes.every(r => r.status === "rejected")) throw new AppError("Could not retrieve LBank signal history.");
+      const covered = probed.get(lbankSpot);
+      const spotResolution = resolution(lbankSpot, anchorMs);
+      if (covered && spotResolution <= 1 && spotResolution <= resolution(lbankFutures, anchorMs)) {
+        if (!covered.snapshot && !lbankSpot.incomplete) {
+          await extendLbankSpot(lbankSpot, covered.to + 1, through, target,
+            (from, to) => prints(lbankSpot, from, to));
+        }
+        // On a precision tie use the longer verified series, never stitch venues.
+        if (fineEndMs(lbankSpot) > fineEndMs(lbankFutures)) candidates.reverse();
+      }
     } else if (resolution(best(), anchorMs) > 0) {
       // The archive's minute bars can span an earlier announcement and its 24-hour follow-up.
       const documents = await getListingDocuments(coin, target - 86_400, target + 72 * 60, fetcher);
@@ -186,7 +252,7 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
     if (lbankUnavailable) selected.lbankUnavailable = true;
     if (failedProbe && selected.resolutionSeconds > 0) selected.incomplete = true;
     if (selected.resolutionSeconds > 0) selected.trades = [];
-    if (!direct.includes(selected)) return selected;
+    if (lbankOnly || !direct.includes(selected)) return selected;
 
     // Lock every subsequent range to the winning venue and instrument, including volume.
     async function extend<T>(load: () => Promise<T>, empty: (result: T) => boolean) {
@@ -231,10 +297,6 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
       selected.trades.sort((a, b) => a.timeMs - b.timeMs);
       selected.seconds.sort((a, b) => a.time - b.time);
     }
-    if (lbankOnly) {
-      await fillSeconds();
-      return selected;
-    }
     const minuteWindow = (from: number, to: number) => from > to ? [] :
       extend(() => readMinutes(selected, from, to), bars => !bars.length);
     const [older, newer] = await Promise.all([
@@ -248,4 +310,15 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
   };
 }
 
-export const readSignalHistory = createSignalHistory();
+// The v2 spot API permits 200 requests per 10s. Space out all rows and
+// concurrent ranges in this worker, leaving capacity for retries and probes.
+let nextSpotRequest = 0;
+export const readSignalHistory = createSignalHistory(async (url, init) => {
+  if (url instanceof URL && url.pathname === "/v2/supplement/trades.do") {
+    const now = performance.now();
+    const start = Math.max(now, nextSpotRequest);
+    nextSpotRequest = start + 60;
+    if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
+  }
+  return fetch(url, init);
+});

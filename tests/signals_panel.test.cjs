@@ -239,7 +239,7 @@ test("ticker count filters loaded signals by coin, combines with other filters a
   assert.deepEqual(visible(), [43]);
   field("signal-count").value = "1";
   await panel.submit();
-  assert.deepEqual(queries, [{count: "4"}, {count: "1", action: "Listing", exchange: "Upbit", ticker_count: "single"}]);
+  assert.deepEqual(queries, [{count: "4", lbank_through_ms: "1200500"}, {count: "1", lbank_through_ms: "1200500", action: "Listing", exchange: "Upbit", ticker_count: "single"}]);
 });
 
 test("ticker positions select independent rows and calculations or the first pair", async () => {
@@ -264,12 +264,12 @@ test("ticker positions select independent rows and calculations or the first pai
   const savedSingle = await openPanel(false, storage, assert.fail);
   assert.equal(savedSingle.document.getElementById(picker.id).value, "1");
   await panel.change(picker.id, "2");
-  assert.deepEqual(queries[1], {count: "1", action: "Delisting", ticker_limit: "2"});
+  assert.deepEqual(queries[1], {count: "1", lbank_through_ms: "1200500", action: "Delisting", ticker_limit: "2"});
   assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["CVC"]);
   assert.match(field("signals-results").innerHTML, />#2<.*delisting-cvc/s);
   assert.doesNotMatch(field("signals-results").innerHTML, /delisting-aht/);
   await panel.change(picker.id, "first_two");
-  assert.deepEqual(queries[2], {count: "1", action: "Delisting"});
+  assert.deepEqual(queries[2], {count: "1", lbank_through_ms: "1200500", action: "Delisting"});
   const table = field("signals-results").innerHTML;
   assert.match(field("signals-status").textContent, /1 delisting signal .*2 coin rows/);
   assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["AHT", "CVC"]);
@@ -368,7 +368,7 @@ for (const hosted of [false, true]) {
     assert.equal(field("load-signals").disabled, false);
     assert.match(field("signals-status").textContent, /Showing 1 cached signal .*Checking for more matches/);
     assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["CVC"]);
-    assert.deepEqual(requests[2], {count: "300", exchange: "Bithumb", action: "Delisting", ticker_count: "multi", ticker_limit: "2"});
+    assert.deepEqual(requests[2], {count: "300", lbank_through_ms: "1200500", exchange: "Bithumb", action: "Delisting", ticker_count: "multi", ticker_limit: "2"});
     check.resolve({rows: [{...second, id: 629, ticker: "NEW"}, second], runId: "32"});
     await pending;
     assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), ["NEW", "CVC"]);
@@ -413,7 +413,7 @@ for (const [feature, offset] of [["generated charts for all exchanges", -6], ["C
     const pending = panel.submit();
     assert.match(panel.document.getElementById("signals-status").textContent, /Showing 1 cached signal/);
     await pending;
-    assert.equal(path, "/api/signals?count=300&action=Listing");
+    assert.equal(path, "/api/signals?count=300&action=Listing&lbank_through_ms=1200500");
   });
 }
 
@@ -429,7 +429,7 @@ test("the last pre-LBank table is visible but its first refresh checks all coins
   assert.equal(panel.preloads[0].rows.length, 2);
   panel.document.getElementById("signal-count").value = "2";
   await panel.submit();
-  assert.equal(path, "/api/signals?count=2&action=Listing");
+  assert.equal(path, "/api/signals?count=2&action=Listing&lbank_through_ms=1200500");
 });
 
 test("cached signals without valid announcement URLs still show Telegram and copy controls", async () => {
@@ -796,7 +796,7 @@ test("each profit chart is followed by the same calculation using only eligible 
   const rows = [row, {...row, ticker: "B", ticker_position: 2, lbank_chart_key: "lb1-listing-42-b"},
     {...row, ticker: "C", id: 41, ticker_count: 1, exchange: "Bithumb"}];
   const market = (v, gain, extra = {}) => preloadMeasurement({venue: v, stats: {p0: 100}, mk: {q: 1, v,
-    tr: {t: [-100000, 1000000, 60600000], p: [100, gain, 0]}, ...extra}});
+    tr: {t: [-100000, 1000000, 2100000, 58500000], p: [100, gain, 0, 0]}, ...extra}});
   const primary = await Promise.all([
     market("lbank_spot", 10, {b: {s: [0], c: [180], h: [200], l: [50]}}),
     market("binance_perp", 40), market("binance_spot", -50),
@@ -846,9 +846,14 @@ test("each profit chart is followed by the same calculation using only eligible 
     assert.equal(stop.basis, "profit");
   }
   edit("delay", 1000);
-  edit("duration", 2);
   assert.equal(latest(panel.profitCharts, "lbank-profit").delayMs, 1000);
-  assert.equal(latest(panel.profitCharts, "lbank-profit").points.length, 121);
+  edit("duration", 2);
+  assert.equal(latest(panel.profitCharts, "profit").points.length, 121);
+  for (const chart of ["profit", "tp", "trailing"]) {
+    assert.equal(field("signal-lbank-" + chart + "-plot").textContent, "");
+    assert.match(field("signal-lbank-" + chart + "-summary").textContent, /0 of 2 coins.*2 minutes/);
+    assert.equal(field("signal-lbank-" + chart + "-history").hidden, false);
+  }
   panel.change("signal-exchange", "Bithumb");
   for (const chart of ["profit", "tp", "trailing"]) {
     assert.equal(field("signal-lbank-" + chart + "-plot").textContent, "");
@@ -856,6 +861,73 @@ test("each profit chart is followed by the same calculation using only eligible 
   }
   assert.equal(latest(panel.profitCharts, "profit").points[1].tradeCount, 0);
 });
+
+test("LBank uses the same trades for the full day, every target and every stop, including priced misses", async () => {
+  const rows = ["EARLY", "LOSS", "GAIN"].map((ticker, i) => ({...row, ticker, id: 100 + i, ticker_count: 1}));
+  // Both full histories are quiet until 19 s. The early winner has a quote
+  // at 24 h but cannot price the extra 500 ms of entry delay.
+  const primary = await Promise.all([300, -10, 50].map((gain, i) => preloadMeasurement({
+    venue: "lbank_spot", mk: {q: 1, v: "lbank_spot",
+      tr: {t: [-100000, 19100000, 86400000000 - 19000000 + (i ? 500000 : 0)], p: [100, gain, 0]},
+      d: {s: [86400], c: [900]}},
+  })));
+  const panel = await openPanel(false, new Map(), async () => ({rows}),
+    (item, report) => report(primary[rows.findIndex(r => r.id === item.id)]));
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = "3";
+  panel.input({id: "signal-duration", valueAsNumber: 1440, validity: {valid: true}});
+  await panel.submit();
+  const latest = (list, id) => list.findLast(chart => chart.container.id === "signal-lbank-" + id + "-plot");
+  const time = latest(panel.profitCharts, "profit");
+  assert.equal(time.points.length, 86401);
+  assert.ok(time.points.every(point => point.tradeCount === 2));
+  assert.equal(time.points[1].profit, 0);
+  assert.equal(time.points[19].profit, 0.2);
+  assert.equal(time.points.at(-1).profit, 0.2);
+  assert.match(field("signal-lbank-profit-summary").textContent, /2 of 3 signals.*1,440 minutes/);
+  assert.equal(panel.profitCharts.find(chart => chart.container.id === "signal-profit-plot").points[0].tradeCount, 3);
+  for (const source of ["shadows", "close"]) {
+    panel.change("signal-tp-source", source);
+    panel.change("signal-trailing-source", source);
+    const target = latest(panel.tpCharts, "tp");
+    assert.ok(target.points.every(point => point.tradeCount === 2));
+    assert.equal(target.points[10].profit, 0);
+    assert.equal(target.points[144].profit, 0.2);
+    for (const basis of ["price", "profit"]) {
+      panel.change("signal-trailing-basis", basis);
+      const stop = latest(panel.trailingCharts, "trailing");
+      assert.equal(stop.displayedCount, 2);
+      assert.ok(stop.points.every(point => point.tradeCount === 2));
+    }
+  }
+});
+
+for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} refreshes old signals when the LBank deadline moves later`, async () => {
+    const requests = [];
+    const panel = await openPanel(hosted, new Map(), async path => {
+      const query = new URL(path, "https://wirelog.test").searchParams;
+      requests.push(query);
+      return {rows: query.has("cached_count") ? [] : [row], runId: String(20 + requests.length)};
+    });
+    const field = id => panel.document.getElementById(id);
+    const edit = (name, value) => panel.input({id: "signal-" + name, valueAsNumber: value, validity: {valid: true}});
+    field("signal-count").value = "1";
+    await panel.submit();
+    assert.equal(field("signal-lbank-tp-history").hidden, true);
+    edit("duration", 1440);
+    assert.equal(field("signal-lbank-tp-history").hidden, false);
+    await panel.submit();
+    assert.equal(field("signal-lbank-tp-history").hidden, true);
+    edit("delay", 500.1);
+    await panel.submit();
+    edit("duration", 1);
+    await panel.submit();
+    assert.deepEqual(requests.map(q => q.get("lbank_through_ms")), ["1200500", "86400500", "86400501", "60501"]);
+    assert.deepEqual(requests.map(q => q.get("cached_count")), [null, null, null, "1"]);
+    assert.deepEqual(requests.map(q => q.get("base_run")), [null, null, null, hosted ? "23" : null]);
+  });
+}
 
 test("TP and trailing stops independently select closes or shadows for longs and shorts", async () => {
   for (const short of [false, true]) {
@@ -1438,7 +1510,7 @@ for (const isHosted of [false, true]) {
     assert.equal(field(checkbox).checked, true);
     field("signal-count").value = "5";
     await panel.submit();
-    assert.deepEqual(requests[0], {count: "5", action: "Listing"});
+    assert.deepEqual(requests[0], {count: "5", lbank_through_ms: "1200500", action: "Listing"});
     assert.match(table(), /Candle Viewer chart for B"/);
     assert.match(table(), /Candle Viewer chart for CARDS/);
     assert.equal((table().match(/href="https:\/\/cryptolisting\.ws\/listings\//g) || []).length, 1);
@@ -1452,8 +1524,8 @@ for (const isHosted of [false, true]) {
     const pending = panel.submit();
     assert.doesNotMatch(table(), /Candle Viewer chart/);
     await pending;
-    assert.deepEqual(requests[1], {count: "5", action: "Listing", include_missing_charts: "false"});
-    panel = await open({runId: "41", query: {schema: panel.schema, count: 5, action: "Listing", include_missing_charts: false}, rows: [row]});
+    assert.deepEqual(requests[1], {count: "5", lbank_through_ms: "1200500", action: "Listing", include_missing_charts: "false"});
+    panel = await open({runId: "41", query: {schema: panel.schema, count: 5, action: "Listing", lbank_through_ms: 1200500, include_missing_charts: false}, rows: [row]});
     assert.equal(field(checkbox).checked, false);
     field("signal-count").value = "5";
     await panel.submit();
@@ -1505,7 +1577,7 @@ for (const isHosted of [false, true]) {
     assert.equal(table(), "");
     panel.change("signal-action", "Listing");
     await panel.submit();
-    assert.deepEqual(requests[1], {count: "2", exchange: "Coinbase", action: "Listing", market: "Roadmap", ticker_count: "single"});
+    assert.deepEqual(requests[1], {count: "2", lbank_through_ms: "1200500", exchange: "Coinbase", action: "Listing", market: "Roadmap", ticker_count: "single"});
     assert.match(field("signals-status").textContent, /Coinbase Roadmap single-ticker listing signals with charts/);
     if (!isHosted) {
       panel = await open();
@@ -1690,7 +1762,7 @@ for (const isHosted of [false, true]) {
     panel.change("signal-action", "Delisting");
     field("signal-count").value = "1";
     await panel.submit();
-    assert.deepEqual(requests, ["/api/signals?count=3", "/api/signals?count=1&exchange=Upbit&action=Delisting"]);
+    assert.deepEqual(requests, ["/api/signals?count=3&lbank_through_ms=1200500", "/api/signals?count=1&exchange=Upbit&action=Delisting&lbank_through_ms=1200500"]);
     assert.match(field("signals-status").textContent, /1 Upbit delisting signal/);
     panel.change("signal-action", "Listing");
     assert.deepEqual(posts(), []);
@@ -1725,7 +1797,7 @@ for (const isHosted of [false, true]) {
     panel.change("signal-exchange", "Upbit");
     assert.deepEqual(requests, []);
     await panel.submit();
-    assert.deepEqual(requests, ["/api/signals?count=3&exchange=Upbit&action=Listing"]);
+    assert.deepEqual(requests, ["/api/signals?count=3&exchange=Upbit&action=Listing&lbank_through_ms=1200500"]);
     checkExchangeChoices("Upbit");
     assert.deepEqual(visibleIds(), [42, 40]);
     panel.change("signal-exchange", "");
@@ -1759,12 +1831,12 @@ for (const isHosted of [false, true]) {
     checkExchangeChoices("Bithumb");
     assert.deepEqual(visibleIds(), []);
     assert.deepEqual(requests, [
-      "/api/signals?count=3&exchange=Upbit&action=Listing", "/api/signals?count=3&action=Listing",
-      "/api/signals?count=3&exchange=Bithumb&action=Listing",
+      "/api/signals?count=3&exchange=Upbit&action=Listing&lbank_through_ms=1200500", "/api/signals?count=3&action=Listing&lbank_through_ms=1200500",
+      "/api/signals?count=3&exchange=Bithumb&action=Listing&lbank_through_ms=1200500",
     ]);
     panel.change("signal-exchange", "non-upbit");
     await panel.submit();
-    assert.equal(requests.at(-1), "/api/signals?count=3&exchange=non-upbit&action=Listing");
+    assert.equal(requests.at(-1), "/api/signals?count=3&exchange=non-upbit&action=Listing&lbank_through_ms=1200500");
     assert.deepEqual(visibleIds(), [41, 3599]);
   });
 
@@ -1772,7 +1844,7 @@ for (const isHosted of [false, true]) {
     const storage = new Map();
     let requests = 0;
     const request = async path => {
-      assert.equal(path, "/api/signals?count=3&action=Listing");
+      assert.equal(path, "/api/signals?count=3&action=Listing&lbank_through_ms=1200500");
       requests++;
       if (requests === 1) throw Error("Telegram is unavailable");
       return {rows: [row]};
@@ -2070,7 +2142,7 @@ for (const hosted of [false, true]) {
     field("signal-count").value = "2";
     await panel.submit();
     assert.equal(requests[1].oldest, row.timestamp);
-    assert.deepEqual(requests[2], {count: "2", action: "Listing", include_missing_charts: "false"});
+    assert.deepEqual(requests[2], {count: "2", lbank_through_ms: "1200500", action: "Listing", include_missing_charts: "false"});
     assert.match(field("signals-status").textContent, /2 listing signals/);
     assert.doesNotMatch(field("signals-results").innerHTML, /coin_listing/);
   });
@@ -2090,7 +2162,7 @@ test("hosted archive merges duplicate reports per event and keeps other ticker p
 
 test("refresh skips known duplicates while allowing older results from a channel with no winning row", async () => {
   const {schema} = await openPanel(false, new Map());
-  const saved = {runId: "20", query: {schema, count: 1, action: "Listing"}, rows: [row],
+  const saved = {runId: "20", query: {schema, count: 1, action: "Listing", lbank_through_ms: 1200500}, rows: [row],
     resume_after: {listing: 45, coin_listing: 512}};
   let query;
   const panel = await openPanel(true, new Map(), async path => {
@@ -2107,7 +2179,7 @@ test("refresh skips known duplicates while allowing older results from a channel
 
 test("a short hosted archive restores immediately and keeps both feeds current", async () => {
   const {schema} = await openPanel(false, new Map());
-  const saved = {runId: "91", query: {count: 300, exchange: "Upbit", schema}, rows: [row, {...row, action: "Delisting"}]};
+  const saved = {runId: "91", query: {count: 300, exchange: "Upbit", schema, lbank_through_ms: 1200500}, rows: [row, {...row, action: "Delisting"}]};
   let params;
   const panel = await openPanel(true, new Map(), async path => {
     params = new URL(path, "https://wirelog.test").searchParams;
@@ -2118,7 +2190,7 @@ test("a short hosted archive restores immediately and keeps both feeds current",
   const pending = panel.submit();
   assert.match(field("signals-status").textContent, /Found 2 of 300.*Checking for new posts/);
   await pending;
-  assert.deepEqual(Object.fromEntries(params), {count: "300", exchange: "Upbit", cached_count: "2",
+  assert.deepEqual(Object.fromEntries(params), {count: "300", lbank_through_ms: "1200500", exchange: "Upbit", cached_count: "2",
     after_listing: "42", after_delisting: "42", oldest: row.timestamp, base_run: "91"});
 });
 
@@ -2135,7 +2207,7 @@ test("an empty cached query checks for new matches without starting over", async
   const pending = panel.submit();
   assert.match(field("signals-status").textContent, /Found 0 of 300.*Checking for new posts/);
   await pending;
-  assert.deepEqual(Object.fromEntries(requests[1]), {count: "300", action: "Listing", after_listing: "40"});
+  assert.deepEqual(Object.fromEntries(requests[1]), {count: "300", lbank_through_ms: "1200500", action: "Listing", after_listing: "40"});
   assert.match(field("signals-results").innerHTML, /NewListingsFeed\/42/);
 });
 
@@ -2155,5 +2227,5 @@ test("missing fields and outdated table schemas discard the entire cached lookup
     await panel.submit();
     assert.equal(JSON.parse(localStore.get(key)).rows[0].currency, row.currency);
   }
-  assert.deepEqual(paths, Array(3).fill("/api/signals?count=1&action=Listing"));
+  assert.deepEqual(paths, Array(3).fill("/api/signals?count=1&action=Listing&lbank_through_ms=1200500"));
 });

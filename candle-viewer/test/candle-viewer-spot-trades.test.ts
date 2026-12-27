@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { getSpotTradeCandles } from "../src/candle-viewer/spot-trades.js";
+import type { TradeCapture } from "../src/candle-viewer/trade-candles.js";
 
 const from = 1_790_000_000;
 const start = from * 1000;
@@ -9,6 +10,7 @@ const symbol = "btc_usdt";
 const trade = (offset: number, id = String(offset)) => ({ time: start + offset, price: "1.25", qty: "1", id });
 const history = (data: unknown[], ts = now) => Response.json({ result: "true", error_code: 0, data, ts });
 const unsupported = () => Response.json({ result: "false", error_code: 10008 });
+const continuous = () => ({ through: from + 80, pagesLeft: 10, deadline: Infinity });
 
 test("spot history uses exclusive ms cursor, preserves raw decimals, and leaves quiet seconds empty", async () => {
   const result = await getSpotTradeCandles(symbol, from, from + 2, now, async input => {
@@ -60,6 +62,43 @@ test("an overflowing millisecond cannot create a partial candle and later second
   const pages = [history([trade(0), trade(1000), ...full.slice(0, 498)]), history(full), history([trade(2000)])];
   const result = await getSpotTradeCandles(symbol, from, from + 2, now, async () => pages.shift()!);
   assert.deepEqual(result.map(bar => bar.time), [from, from + 2]);
+});
+
+test("a continuous signal history stops before a millisecond that cannot be paged", async () => {
+  const full = Array.from({ length: 500 }, (_, i) => trade(1500, `tie-${i}`));
+  const pages = [history([trade(0), trade(1000), ...full.slice(0, 498)]), history(full)];
+  const capture: TradeCapture = { trades: [] };
+  const result = await getSpotTradeCandles(symbol, from, from + 2, now, async () => pages.shift()!, 1, capture, continuous());
+  assert.equal(capture.truncated, true);
+  assert.equal(capture.coveredTo, from);
+  assert.deepEqual(result.map(bar => bar.time), [from]);
+  assert.deepEqual(capture.trades.map(t => t.timeMs), [start]);
+});
+
+test("a recent-only market supplies its entire bounded snapshot on the initial signal probe", async () => {
+  const native = [0, 1100, 64_500, 70_000].reverse().map(delta =>
+    ({ timestamp: start + delta, price: "2.00", quantity: "1.0" }));
+  const pages = [unsupported(), Response.json({ code: 200, data: native })];
+  const capture: TradeCapture = { trades: [] };
+  const result = await getSpotTradeCandles(symbol, from, from + 5, now, async () => pages.shift()!, 1, capture, continuous());
+  assert.equal(capture.snapshot, true);
+  assert.deepEqual(result.map(bar => bar.time), [from + 1, from + 64]);
+});
+
+test("continuous lookups retry only the failed cursor, keeping verified seconds if the page budget expires", async () => {
+  for (const pagesLeft of [2, 3]) {
+    const requests: number[] = [];
+    const capture: TradeCapture = { trades: [] };
+    const result = await getSpotTradeCandles(symbol, from, from + 5, now, async input => {
+      requests.push(Number(new URL(String(input)).searchParams.get("time")) - start);
+      if (requests.length === 1) return history(Array.from({ length: 500 }, (_, i) => trade(i * 5)));
+      if (requests.length === 2) return new Response(null, { status: 503 });
+      return history([trade(2495), trade(3000)]);
+    }, 1, capture, { ...continuous(), pagesLeft });
+    assert.deepEqual(requests, pagesLeft === 2 ? [-1, 2494] : [-1, 2494, 2494]);
+    assert.deepEqual(result.map(c => c.time - from), pagesLeft === 2 ? [0, 1] : [0, 1, 2, 3]);
+    assert.equal(capture.truncated, pagesLeft === 2 ? true : undefined);
+  }
 });
 
 test("spot pagination has a finite budget and drops the unverified trailing second", async () => {

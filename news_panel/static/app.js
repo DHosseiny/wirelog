@@ -259,6 +259,13 @@ function validSignalDuration(minutes) {
   return Number.isInteger(minutes) && minutes >= 1 && minutes <= maxDurationMinutes;
 }
 
+// History starts at the signal. The holding period starts at the delayed entry.
+function lbankThroughMs() {
+  if (!Number.isFinite(signals.delayMs) || !validSignalDuration(signals.durationMinutes)) return null;
+  const end = Math.ceil(signals.delayMs + signals.durationMinutes * 60000);
+  return end <= 2 * maxDurationMinutes * 60000 ? end : null;
+}
+
 function signalLookupSource() {
   return hosted ? state.config.repository ?? null : "local";
 }
@@ -350,9 +357,9 @@ function savedLookup(key, preview = false) {
   return null;
 }
 
-function rememberLookup(key, rows, runId, exhausted, resumeAfter) {
+function rememberLookup(key, rows, runId, exhausted, resumeAfter, lbankThroughMs) {
   if (!validSignalRows(rows)) return;
-  const entry = {rows, runId, exhausted, resumeAfter, version: signalCacheVersion, savedAt: Date.now()};
+  const entry = {rows, runId, exhausted, resumeAfter, lbankThroughMs, version: signalCacheVersion, savedAt: Date.now()};
   signalLookups.set(key, entry);
   try { localStorage.setItem(key, JSON.stringify(entry)); } catch { /* Keep the in-memory copy. */ }
 }
@@ -389,7 +396,8 @@ function restoreLocalSignals() {
       includeMissingCharts: saved.loadedIncludeMissingCharts});
     const cached = savedLookup(key);
     if (!cached || (cached.exhausted === undefined && cached.rows.length === saved.rows.length)) {
-      rememberLookup(key, saved.rows, undefined, signalPostCount(saved.rows) < saved.requested, saved.resumeAfter);
+      rememberLookup(key, saved.rows, undefined, signalPostCount(saved.rows) < saved.requested, saved.resumeAfter,
+        saved.lbankThroughMs);
     }
   } else {
     try { sessionStorage.removeItem(signalCacheKey); } catch { /* Storage is optional. */ }
@@ -589,7 +597,7 @@ function recordShadowExits(stops, {chart, timeoutProfit}, {delayMs, deadlineMs},
 async function showTrailingChart(group) {
   const {exits, prefix} = group;
   if (!exits) return;
-  const {trailing, duration, displayedCount} = exits;
+  const {trailing, duration, displayedCount, coverage} = exits;
   const seconds = signals.trailingSeconds;
   const byInterval = trailing[signals.trailingSource];
   const plot = byId(prefix + "-trailing-plot");
@@ -627,7 +635,7 @@ async function showTrailingChart(group) {
     : `Stops update at each ${interval} close after entry.`;
   const source = signals.trailingSource === "shadows" ? "highs and lows" : "closes";
   summary.textContent = group === lbankPortfolio
-    ? `Stops use ${source} from LBank data grouped into ${interval} intervals after entry.`
+    ? `${coverage} Stops use ${source} grouped into ${interval} intervals.`
     : `${rule} ${sampling} Open trades close after ${duration}. ` +
       `Each point shows the ${signals.profitMethod} return before fees for trades with a priced exit.`;
   renderSignalTrailingProfitChart(plot, stops.map(signalProfitPoint), displayedCount, signals.profitMethod, signals.trailingBasis);
@@ -636,10 +644,10 @@ async function showTrailingChart(group) {
 function showTakeProfitChart(group) {
   const {exits, prefix} = group;
   if (!exits) return;
-  const {trades, duration} = exits;
+  const {trades, duration, coverage} = exits;
   const source = signals.tpSource === "close" ? "1-second closes" : "candle highs and lows";
   byId(prefix + "-tp-summary").textContent = group === lbankPortfolio
-    ? `Targets use ${source} after entry. Each target includes only coins with a priced exit.`
+    ? `${coverage} Targets use ${source}. Trades that miss the target close at the time limit.`
     : `Targets use ${source} after entry. Each trade closes at its target or ${duration} after entry. ` +
       `Each point shows the ${signals.profitMethod} return before fees across participating coins.`;
   renderSignalTakeProfitChart(byId(prefix + "-tp-plot"), signalTakeProfitPoints(trades), signals.profitMethod);
@@ -656,7 +664,7 @@ function showTargetAndStopCharts(groups = portfolios) {
   }
 }
 
-function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops) {
+function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops, holdEntry = false) {
   const perSecond = trailingTrade(chart), perMinute = trailingTrade(chart);
   const quote = {nextMs: -Infinity, endMs: Infinity};
   let peak = 0, testedClose, profit;
@@ -665,7 +673,12 @@ function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops) {
     const exitMs = delayMs + second * 1000;
     if (exitMs > quote.endMs) break;
     if (exitMs >= quote.nextMs) profit = chart.profitAt(exitMs, delayMs, quote);
-    if (!Number.isFinite(profit)) continue;
+    if (!Number.isFinite(profit)) {
+      // For a fully covered LBank trade the last known price before the first
+      // update is the entry price. A quiet second cannot trigger a stop.
+      if (holdEntry && exitMs < quote.nextMs) counts[second]++;
+      continue;
+    }
     totals[second] += profit;
     counts[second]++;
     if (second === 0) continue;
@@ -684,6 +697,7 @@ function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops) {
 
 async function updateSignalProfitCharts(group, measurements, delayMs, durationMinutes) {
   const {prefix} = group;
+  const lbank = group === lbankPortfolio;
   const plot = byId(prefix + "-profit-plot");
   const summary = byId(prefix + "-profit-summary");
   const tpPlot = byId(prefix + "-tp-plot");
@@ -702,6 +716,11 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
     summary.textContent = tpSummary.textContent = trailingSummary.textContent = "Enter a whole number of minutes from 1 to 1,440.";
     return;
   }
+  if (lbank && !lbankThroughMs()) {
+    summary.textContent = tpSummary.textContent = trailingSummary.textContent =
+      "LBank history supports up to 48 hours including the entry delay. Shorten the delay or duration.";
+    return;
+  }
   if (!measurements.length) {
     let message = "No displayed signal is eligible for calculations.";
     if (group === lbankPortfolio) {
@@ -713,6 +732,7 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
     return;
   }
   const duration = durationMinutes === 1 ? "1 minute" : `${number(durationMinutes)} minutes`;
+  const unit = signals.visibleRows.length > signalPostCount(signals.visibleRows) ? "coins" : "signals";
   const holdingSeconds = durationMinutes * 60;
   const deadlineMs = delayMs + holdingSeconds * 1000;
   summary.textContent = tpSummary.textContent = trailingSummary.textContent = "Calculating profits…";
@@ -725,8 +745,10 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
   let yieldAt = performance.now() + signalCalculationSliceMs;
   for (const chart of measurements) {
     const outcome = chart?.takeProfitWindow?.(delayMs, deadlineMs);
-    if (outcome) {
-      const peakCloseProfit = accumulateSignalCloses(chart, delayMs, totals, counts, closeStops);
+    // Use one LBank sample for every second, target and stop. A partial history
+    // otherwise counts early winners while silently dropping unpriced misses.
+    if (outcome && (!lbank || Number.isFinite(outcome.timeoutProfit))) {
+      const peakCloseProfit = accumulateSignalCloses(chart, delayMs, totals, counts, closeStops, lbank);
       trades.push({chart, ...outcome, peakCloseProfit});
     }
     if (performance.now() >= yieldAt) {
@@ -736,19 +758,27 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
     }
   }
   if (!trades.length) {
-    const hint = group === lbankPortfolio && delayMs < 1000 ? " For 1-second candles, use a delay of at least 1,000 ms." : "";
+    if (lbank) {
+      const hint = delayMs < 1000 ? " Delays under 1,000 ms require millisecond trades." : "";
+      summary.textContent = tpSummary.textContent = trailingSummary.textContent =
+        `0 of ${number(measurements.length)} ${unit} have LBank prices at entry and after ${duration}.` + hint;
+      return;
+    }
     summary.textContent = tpSummary.textContent = trailingSummary.textContent =
-      `No eligible signal has both an entry price and a later price within ${duration}.` + hint;
+      `No eligible signal has both an entry price and a later price within ${duration}.`;
     return;
   }
 
   const points = Array.from(counts, (tradeCount, second) =>
     ({profit: tradeCount ? totals[second] / tradeCount : null, tradeCount}));
-  const unit = signals.visibleRows.length > signalPostCount(signals.visibleRows) ? "coins" : "signals";
-  summary.textContent = `Equal-weight return before fees · ${number(trades.length)} of ${number(measurements.length)} ${unit} with entry and exit data. ` +
-    "Each second averages trades with an exit price.";
+  const count = `${number(trades.length)} of ${number(measurements.length)} ${unit}`;
+  const coverage = `${count} ${trades.length === 1 ? "has" : "have"} LBank prices at entry and after ${duration}.`;
+  summary.textContent = lbank
+    ? `${coverage} Each second uses the last available price, starting at entry.`
+    : `Equal-weight return before fees · ${count} with entry and exit data. Each second averages trades with an exit price.`;
   renderSignalProfitChart(plot, points, delayMs, signals.visibleRows);
-  group.exits = {trades, trailing: {close: closeStops, shadows: {}}, delayMs, deadlineMs, duration, displayedCount: measurements.length};
+  group.exits = {trades, trailing: {close: closeStops, shadows: {}}, delayMs, deadlineMs, duration, coverage,
+    displayedCount: lbank ? trades.length : measurements.length};
   showTargetAndStopCharts([group]);
 }
 
@@ -775,6 +805,21 @@ function updateLbankProfits(rows) {
   // Missing LBank markets don't participate in any return or trade count.
   const settled = prices.includes(undefined) ? null : prices.filter(Boolean);
   updateSignalProfitCharts(lbankPortfolio, settled, signals.delayMs, signals.durationMinutes);
+}
+
+function updateLbankHistoryHint() {
+  const end = lbankThroughMs();
+  const extend = end > (signals.result?.lbankThroughMs || 0);
+  const retry = signals.visibleRows.some(row => row.lbank_chart_pending);
+  const loading = signals.pending?.lbankThroughMs >= end;
+  for (const chart of ["profit", "tp", "trailing"]) {
+    const hint = byId(`signal-lbank-${chart}-history`);
+    if (!hint) continue;
+    hint.hidden = !end || (!extend && !retry);
+    hint.textContent = loading ? "Checking LBank history…" :
+      extend ? "Load signals for the full duration" : "Retry incomplete LBank history";
+    hint.disabled = loading || signals.loading;
+  }
 }
 
 function updateSignalSummaries() {
@@ -875,7 +920,8 @@ function signalTable(rows) {
     return `<p id="${main}-summary" class="caption"></p><div id="${main}-plot" class="profit-chart-body"></div>
       <section class="lbank-comparison" aria-labelledby="${main}-heading ${lbank}-heading">
         <div class="lbank-header"><h3 id="${lbank}-heading">LBank only</h3>
-          <span class="caption">Millisecond trades and 1-second candles</span></div>
+          <span class="caption">Millisecond trades and 1-second candles</span>
+          <button type="submit" form="signals-form" id="${lbank}-history" hidden></button></div>
         <p id="${lbank}-summary" class="caption"></p><div id="${lbank}-plot" class="profit-chart-body"></div>
       </section>`;
   }
@@ -1102,6 +1148,7 @@ async function toggleSignalChart(button) {
 }
 
 function updateSignalStatus() {
+  updateLbankHistoryHint();
   const button = byId("load-signals");
   button.disabled = signals.loading;
   button.textContent = signals.loading ? "Loading…" : signals.error ? "Retry" : "Load signals";
@@ -1185,9 +1232,10 @@ async function signalsPage(version) {
         if (cached?.runId !== runId || cached?.exhausted === undefined) {
           const newerOnly = signalFeeds.some(feed => query["after_" + feed]) && !signalFeeds.some(feed => query["before_" + feed]);
           rememberLookup(key, rows, runId, signalPostCount(rows) < query.count || Boolean(newerOnly),
-            saved.resume_after ?? saved.empty_after);
+            saved.resume_after ?? saved.empty_after, query.lbank_through_ms);
         }
-        signals.result = {rows: firstSignalPosts(rows, query.count), runId, requested: query.count, loadedExchange: signals.exchange,
+        signals.result = {rows: firstSignalPosts(rows, query.count), runId, requested: query.count,
+          lbankThroughMs: query.lbank_through_ms, loadedExchange: signals.exchange,
           loadedMarket: signals.market, loadedAction: signals.action, loadedTickerCount: signals.tickerCount,
           loadedTickerLimit: signals.tickerLimit, loadedIncludeMissingCharts: signals.includeMissingCharts};
         signals.error = "";
@@ -1248,16 +1296,18 @@ async function loadSignals() {
   signals.error = "";
   let fresh = false;
   const key = signalLookupKey();
-  if (signals.pending?.key === key && signals.pending.count === count) return;
+  const throughMs = lbankThroughMs();
+  if (signals.pending?.key === key && signals.pending.count === count && signals.pending.lbankThroughMs === throughMs) return;
   const cached = savedLookup(key);
   const rows = cached?.rows || [];
   // Other queries can supply matching rows immediately, but only an exact lookup
   // can prove how much history was checked or serve as the archived base run.
   const preview = cached ? [] : cachedSignalPreview(count);
   const cachedCount = signalPostCount(rows);
-  // Revisit recent posts until their generated charts have finished collecting.
-  const refreshCharts = rows.some(row => row.chart_pending || row.lbank_chart_pending);
-  const pending = {key, count, refreshCharts};
+  // A cursor-only refresh would skip every old row that needs a longer history.
+  const refreshCharts = rows.some(row => row.chart_pending || row.lbank_chart_pending) ||
+    (rows.length > 0 && throughMs > (cached.lbankThroughMs || 0));
+  const pending = {key, count, refreshCharts, lbankThroughMs: throughMs};
   signals.pending = pending;
   // Older caches have no exhaustion flag. Check their history once in the background.
   signals.loading = cached ? cachedCount < count && cached.exhausted === false : !preview.length;
@@ -1273,11 +1323,12 @@ async function loadSignals() {
     if (tickerCount) params.set("ticker_count", tickerCount);
     if (tickerLimit !== defaultTickerLimit) params.set("ticker_limit", tickerLimit);
     if (!includeMissingCharts) params.set("include_missing_charts", "false");
+    if (throughMs) params.set("lbank_through_ms", throughMs);
     const fullPath = `/api/signals?${params}`;
     if (cached || preview.length) {
       // Show the saved slice immediately while checking for changes.
       signals.result = {...scope, rows: cached ? firstSignalPosts(rows, count) : preview, preview: !cached,
-        runId: cached?.runId, savedAt: Date.now()};
+        runId: cached?.runId, lbankThroughMs: cached?.lbankThroughMs, savedAt: Date.now()};
       updateSignalResults();
     }
     if (cached && !refreshCharts) {
@@ -1321,9 +1372,11 @@ async function loadSignals() {
     const unchanged = !fresh && cached.exhausted === exhausted && merged.length === rows.length &&
       merged.every((row, i) => row === rows[i]);
     const resumeAfter = next.resume_after ?? next.empty_after;
-    rememberLookup(key, merged, unchanged ? cached.runId : next.runId, exhausted, resumeAfter);
+    const requestedThrough = unchanged ? cached.lbankThroughMs : throughMs;
+    rememberLookup(key, merged, unchanged ? cached.runId : next.runId, exhausted, resumeAfter, requestedThrough);
     if (fresh) signalCharts.measurementsById.clear();
-    signals.result = {...scope, rows: firstSignalPosts(merged, count), runId: next.runId, resumeAfter, savedAt: Date.now()};
+    signals.result = {...scope, rows: firstSignalPosts(merged, count), runId: next.runId, resumeAfter,
+      lbankThroughMs: requestedThrough, savedAt: Date.now()};
     cacheSignals(true);
   } catch (error) {
     if (signals.pending === pending) signals.error = message(error);
@@ -1667,6 +1720,7 @@ document.addEventListener("input", event => {
   if (input.id === "signal-delay" || input.id === "signal-duration") {
     const field = input.id === "signal-delay" ? "delayMs" : "durationMinutes";
     signals[field] = input.validity.valid ? input.valueAsNumber : null;
+    updateLbankHistoryHint();
     if (signals.visibleRows.length) updateSignalSummaries();
   }
   if (input.id === "start-date") {

@@ -79,6 +79,11 @@ test("hosted lookups validate and forward independent Coin Listing cursors", asy
   await app.initialize();
   await assert.rejects(app.request("/api/signals?before_coin_listing=0"), /history cursor/);
   await assert.rejects(app.request("/api/signals?after_coin_listing=1.5"), /history cursor/);
+  for (const bad of ["0", "1.5", "172800001", "-1", "NaN"]) {
+    await assert.rejects(app.request("/api/signals?lbank_through_ms=" + bad), /LBank history duration/);
+  }
+  await app.request("/api/signals?count=193&lbank_through_ms=86400500");
+  assert.deepEqual(requests.shift(), {count: 193, lbank_through_ms: 86400500});
   await app.request("/api/signals?count=3&before_listing=42&before_coin_listing=12380&after_coin_listing=12393");
   assert.deepEqual(requests, [{count: 3, before_listing: 42, before_coin_listing: 12380, after_coin_listing: 12393}]);
 });

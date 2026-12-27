@@ -178,6 +178,7 @@ test("LBank requires verified venue and fine prices spanning time zero", async (
     [{venue: "lbank_perp", min_entry_ms: 10000}, {tr}],
     [{venue: "lbank_spot"}, {}],
     [{venue: "lbank_spot"}, {tr, trcut: true}],
+    [{venue: "lbank_spot", incomplete: true}, {tr}],
     [{venue: "lbank_spot"}, {tr: {...tr, v: [1, -1]}}],
     [{venue: "lbank_spot"}, {tr: {t: [100000, 200000], p: [100, 10]}}],
     [{venue: "lbank_spot"}, {a: {s: [-1, 1], c: [100, 10], v: [1, -1]}}],

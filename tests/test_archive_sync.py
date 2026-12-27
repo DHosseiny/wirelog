@@ -203,6 +203,17 @@ def test_lbank_charts_publish_and_finish_independently_of_primary_charts(archive
     assert json.loads(files["signals/657.json"])["rows"] == rows
 
 
+def test_large_lbank_history_uses_a_blob_and_publishes_with_the_lookup(archive, tmp_path, monkeypatch):
+    chart = b'{"mk":{"v":"lbank_spot"},"stats":{"coverage_s":86400.5}}'.ljust(4 * 1024 * 1024)
+    (tmp_path / "lb1-day.json").write_bytes(chart)
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output", lambda *args, **kwargs: "lb1-day.json\n")
+    result = b'{"rows":[{"lbank_chart_key":"lb1-day"}]}'
+    archive.publish_signals(result, "658", tmp_path)
+    assert archive.session.files["signals/658.json"] == result
+    assert archive.session.files["signal-charts/lb1-day.json"] == chart
+    assert list(archive.session.blobs.values()) == [chart]
+
+
 def test_rejects_invalid_paths(archive, tmp_path):
     save_job(tmp_path)
     with pytest.raises(ValueError, match="job ID"):

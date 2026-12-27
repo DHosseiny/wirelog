@@ -17,7 +17,8 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # A full trading day can require hundreds of trade pages per market.
+    timeout-minutes: 120
     env:
       WIRELOG_SIGNAL_CHART_DIR: ${{ github.workspace }}/.signal-cache/signal-charts
     steps:

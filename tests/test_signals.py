@@ -492,7 +492,7 @@ def test_published_rows_have_independent_cached_lbank_histories_even_with_genera
     lookups = []
 
     def generate(self, rows, *, lbank_only):
-        assert lbank_only
+        assert lbank_only and self.lbank_through_ms == 1_200_500
         for row in rows:
             lookups.append(row["ticker"])
             if row["ticker"] == "ONE":
@@ -503,8 +503,10 @@ def test_published_rows_have_independent_cached_lbank_histories_even_with_genera
 
     monkeypatch.setattr(SignalCharts, "_generate", generate)
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        assert client.get("/api/signals?lbank_through_ms=-1").status_code == 422
         for _ in range(2):
-            first, second = client.get("/api/signals?count=1&include_missing_charts=false").json()["rows"]
+            query = {"count": 1, "include_missing_charts": False, "lbank_through_ms": 1_200_500}
+            first, second = client.get("/api/signals", params=query).json()["rows"]
             assert "chart_key" not in first and "chart_key" not in second
             assert second["ticker"] == "TWO" and "lbank_chart_key" not in second
             assert first["lbank_chart_key"].startswith("lb1-listing-3-")

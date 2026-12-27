@@ -92,13 +92,31 @@ export function makeChart(row, history, now = Date.now()) {
   const {baseline, stats} = result;
   const mk = encodeMarket(history, us, baseline);
   const resolution = history.resolutionSeconds ?? (mk.tr ? 0 : mk.a ? 1 : mk.b ? 10 : 60);
-  const collecting = elapsed < (row.lbank_only ? signalPeriodsMs["1h"] : DAY_MS);
+  const throughMs = row.lbank_only ? row.lbank_through_ms : undefined;
+  let collecting = elapsed < (row.lbank_only ? throughMs ?? signalPeriodsMs["1h"] : DAY_MS);
+  const fine = {};
+  if (["lbank_spot", "lbank_perp"].includes(history.venue) && resolution <= 1) {
+    const lastSecond = history.seconds.at(-1), lastTrade = history.trades.at(-1);
+    const lastUs = Math.max(lastSecond ? Math.round((lastSecond.time + 1) * 1e6) : 0,
+      lastTrade ? Math.round(lastTrade.timeMs * 1000) : 0);
+    // The usual statistics stop at 24 h from the signal. LBank exits can be
+    // later, because a full-day hold starts after the entry delay.
+    const endMs = Math.min(elapsed, (lastUs - us) / 1000);
+    if (row.lbank_only) stats.coverage_s = endMs / 1000;
+    fine.lbank_coverage_ms = Math.min(endMs, stats.coverage_s * 1000);
+    if (throughMs !== undefined) {
+      fine.lbank_through_ms = throughMs;
+      // Don't freeze a live chart just before the candle covering a fractional
+      // deadline closes. A quiet market also gets the reader's one-minute tail.
+      if (endMs < throughMs && elapsed < throughMs + 61_000) collecting = true;
+    }
+  }
   return {
     tk: row.ticker, cex: row.exchange,
     type: row.market === "Roadmap" ? "Roadmap" : row.market ? row.market + " " + row.action.toLowerCase() : row.action,
     src: "candle-viewer", venue: history.venue, venueLabel: history.venueLabel, symbol: history.symbol,
     anchor: signalAnchorKind(row), t0, us, short, mk, stats, min_entry_ms: resolution * 1000,
-    encours: collecting, ...(collecting && {jusqua_ms: elapsed}),
+    encours: collecting, ...(collecting && {jusqua_ms: elapsed}), ...fine,
     ...(history.incomplete && {incomplete: true}),
     ...(history.lbankUnavailable && {lbank_unavailable: true}),
   };
@@ -109,7 +127,8 @@ if (import.meta.main) {
   async function lookup(line) {
     try {
       const row = JSON.parse(line);
-      const history = await readSignalHistory(row.ticker, signalAnchorMicros(row) / 1000, row.lbank_only === true);
+      const history = await readSignalHistory(row.ticker, signalAnchorMicros(row) / 1000, row.lbank_only === true,
+        row.lbank_through_ms);
       return {chart: makeChart(row, history)};
     } catch (error) {
       return {error: "Could not load Candle Viewer history. " + error.message};
