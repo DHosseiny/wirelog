@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { createSignalHistory } from "../src/candle-viewer/signal-history.js";
 
 const anchor = Date.parse("2026-11-06T16:57:42Z");
@@ -19,6 +21,7 @@ interface Fixture {
   failFirstProbe?: boolean;
   spotOutage?: boolean;
   failedRange?: [number, number];
+  onSpotPage?: (fromMs: number) => Promise<void>;
   recent?: boolean;
 }
 
@@ -35,6 +38,7 @@ function fixture(options: Fixture) {
     if (path.endsWith("trades.do")) {
       if (options.spotOutage) return new Response(null, { status: 503 });
       const start = Number(params.get("time")) + 1 - anchor;
+      if (options.onSpotPage) await options.onSpotPage(start);
       if (options.failedRange && start >= options.failedRange[0] && start < options.failedRange[1]) {
         return new Response(null, { status: 503 });
       }
@@ -124,11 +128,33 @@ test("the full holding period includes the delay, without adding coarse prices t
 });
 
 test("a failed fine-history page ends coverage even when later ranges succeed", async () => {
-  const { lookup } = fixture({ spot: [-200, 200, 60_001, 120_500, 4_000_500, 9_000_500, 14_400_500],
+  // Fill the opening page so that the next page has to re-read the final second.
+  const { lookup } = fixture({ spot: [-200, ...Array(497).fill(200), 60_001, 120_500, 4_000_500, 9_000_500, 14_400_500],
     failedRange: [61_000, 3_600_000] });
   const result = await lookup(true, 14_400_000);
   assert.equal(result?.incomplete, true);
   assert.deepEqual(result.seconds.map(c => c.time - target), [-1, 0, 60]);
+});
+
+test("idle readers share a dense early stretch without losing or repeating any seconds", async () => {
+  const spot = [-200, ...Array.from({ length: 20_000 }, (_, i) => i * 1000 + 1), 86_405_001];
+  let active = 0, peak = 0, early = 0, earlyPeak = 0;
+  const { lookup, requests } = fixture({ spot, onSpotPage: async start => {
+    const dense = start >= 4_000_000 && start < 20_000_000;
+    peak = Math.max(peak, ++active);
+    if (dense) earlyPeak = Math.max(earlyPeak, ++early);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    if (dense) early--;
+    active--;
+  } });
+  const result = await lookup(true, 86_400_500);
+  assert.ok(result);
+  assert.equal(result.incomplete, undefined);
+  assert.equal(peak, 4);
+  assert.ok(earlyPeak >= 2);
+  assert.deepEqual(result.seconds.map(c => c.time - target), spot.map(t => Math.floor(t / 1000)));
+  assert.ok(result.seconds.every(c => c.volume === "5"));
+  assert.ok(requests.filter(path => path.endsWith("trades.do")).length <= 48);
 });
 
 test("long LBank lookups choose the longer market on a precision tie without mixing futures and spot", async () => {
@@ -145,7 +171,7 @@ test("a quiet market neither creates a last price nor makes a request for every 
   const { lookup, requests } = fixture({ spot: [-29, 206, 75_100] });
   const result = await lookup(true, 86_400_500);
   assert.equal(result?.seconds.at(-1)?.time, target + 75);
-  assert.ok(requests.filter(path => path.endsWith("trades.do")).length <= 5);
+  assert.equal(requests.filter(path => path.endsWith("trades.do")).length, 1);
   const { makeChart } = await import(new URL("../../signal-chart.mjs", import.meta.url).href);
   const row = { ticker: "CARDS", timestamp: new Date(anchor).toISOString(), action: "Listing",
     lbank_only: true, lbank_through_ms: 76_500 };
@@ -154,6 +180,39 @@ test("a quiet market neither creates a last price nor makes a request for every 
   assert.equal(completed.encours, false);
   assert.equal(completed.lbank_coverage_ms, 76_000);
   for (const ms of [0, -1, 0.1, 172_800_001]) await assert.rejects(lookup(true, ms), /Invalid LBank/);
+});
+
+test("the Node worker releases tagged lookups as they finish, and keeps untagged results in order", () => {
+  const worker = fileURLToPath(new URL("../../signal-chart.mjs", import.meta.url));
+  const preload = `
+    globalThis.fetch = async input => {
+      const {pathname} = new URL(input);
+      if (pathname.endsWith("trades.do")) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const data = [-20, 200, 86_403_010].map((offset, id) =>
+          ({id: String(id), price: "2", qty: "5", time: ${anchor} + offset}));
+        return Response.json({result: "true", error_code: 0, ts: ${later}, data});
+      }
+      return Response.json({code: 200, data: []});
+    };
+    Date.now = () => ${later};
+  `;
+  const row = { ticker: "CARDS", timestamp: new Date(anchor).toISOString(), action: "Listing",
+    lbank_only: true, lbank_through_ms: 86_400_500 };
+  const input = [{ ...row, lbank_request_id: 0 }, { ...row, ticker: "USDT", lbank_request_id: 1 },
+    { ...row, lbank_request_id: 2, lbank_through_ms: -1 }, row, { ...row, ticker: "USDT" }];
+  const result = spawnSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload), worker],
+    { input: input.map(r => JSON.stringify(r)).join("\n") + "\n", encoding: "utf8", timeout: 10_000 });
+  assert.equal(result.status, 0, result.stderr);
+  const responses = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+  const tagged = responses.filter(r => r.lbank_request_id != null);
+  assert.deepEqual(tagged.map(r => r.lbank_request_id), [1, 2, 0]);
+  assert.equal(tagged[0].chart, null);
+  assert.match(tagged[1].error, /Invalid LBank/);
+  assert.equal(tagged[2].chart.lbank_coverage_ms, 86_404_000);
+  const untagged = responses.filter(r => r.lbank_request_id == null);
+  assert.equal(untagged[0].chart.tk, "CARDS");
+  assert.equal(untagged[1].chart, null);
 });
 
 test("LBank-only lookups keep verified one-second prices even when other venues have finer trades", async () => {

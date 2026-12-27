@@ -1,4 +1,5 @@
 import base64
+import gzip
 import hashlib
 import json
 
@@ -212,6 +213,89 @@ def test_large_lbank_history_uses_a_blob_and_publishes_with_the_lookup(archive, 
     assert archive.session.files["signals/658.json"] == result
     assert archive.session.files["signal-charts/lb1-day.json"] == chart
     assert list(archive.session.blobs.values()) == [chart]
+
+
+def test_preview_does_not_finish_lookup_or_lose_concurrent_completion_on_final_publish(archive, tmp_path, monkeypatch):
+    complete = b'{"tk":"ONE","us":123,"mk":{"v":"lbank_spot"},"stats":{"coverage_s":86400.5}}'
+    archive.session.files["signal-charts/lb1-old.json"] = complete
+    (tmp_path / "lb1-old.json").write_text('{"tk":"ONE","us":123,"encours":true,"stats":{"coverage_s":10}}')
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output", lambda *args, **kwargs: "lb1-old.json\n")
+    row = {"lbank_chart_key": "lb1-old", "lbank_chart_pending": True}
+    progress = {"done": 1, "total": 12}
+    preview = json.dumps({"rows": [row], "lbank_progress": progress}).encode()
+    archive.publish_signals(preview, "659", tmp_path, preview=True)
+    assert "signals/659.json" not in archive.session.files
+    expected = {"rows": [{"lbank_chart_key": "lb1-old"}]}
+    assert json.loads(archive.session.files["signal-progress/659.json"]) == {**expected, "lbank_progress": progress}
+
+    # The final snapshot still has the original pending flag from the worker.
+    archive.publish_signals(json.dumps({"rows": [row]}).encode(), "659", tmp_path)
+    assert archive.session.files["signal-charts/lb1-old.json"] == complete
+    assert json.loads(archive.session.files["signals/659.json"]) == expected
+
+
+def test_signal_packs_round_trip_and_reuse_only_completed_charts(archive, tmp_path, monkeypatch):
+    rows = [{"chart_key": f"cb1-{i}", "lbank_chart_key": f"lb1-{i}"} for i in range(10)]
+    rows[0]["lbank_chart_pending"] = rows[-1]["chart_pending"] = True
+    pending = {"lb1-0", "cb1-9"}
+    charts = {}
+    for row in rows:
+        for field in ("chart_key", "lbank_chart_key"):
+            key = row[field]
+            body = json.dumps({"tk": key, "us": 1794545201123456, "encours": key in pending,
+                               "mk": {"v": "lbank_spot", "q": 1.23456789012345e-8,
+                                      "a": {"s": [-1.123456, 86402], "c": [123456, -19]}},
+                               "stats": {"coverage_s": 1 if key in pending else 86400.5}}).encode()
+            charts[key] = body
+            (tmp_path / f"{key}.json").write_bytes(body)
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output",
+                        lambda *args, **kwargs: "\n".join(f"{key}.json" for key in charts))
+    archive.publish_signals(json.dumps({"rows": rows}).encode(), "660", tmp_path)
+    files = archive.session.files
+    index = json.loads(files["signal-packs/index.json"])
+    packs = json.loads(files["signals/660.json"])["chart_packs"]
+    assert set(index) == charts.keys() - pending
+    assert list(packs.values()) == [[f"cb1-{i}" for i in range(9)], [f"lb1-{i}" for i in range(1, 10)]]
+    for digest, keys in packs.items():
+        body = gzip.decompress(files[f"signal-packs/{digest}.gz"])
+        assert hashlib.sha256(body).hexdigest() == digest
+        assert list(json.loads(body)) == keys
+        for key in keys:
+            assert index[key] == digest
+            assert charts[key] in body
+    for key, body in charts.items():
+        assert files[f"signal-charts/{key}.json"] == body
+
+    # An independent lookup can use the persisted index without another blob upload.
+    fresh = ArchivePublisher()
+    fresh.session = archive.session
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output", lambda *args, **kwargs: "")
+    monkeypatch.setattr(fresh, "_blob", lambda *args: pytest.fail("uploaded a duplicate pack"))
+    fresh.publish_signals(json.dumps({"rows": rows[1:-1]}).encode(), "661", tmp_path)
+    reused = json.loads(fresh.session.files["signals/661.json"])["chart_packs"]
+    assert set(reused) == set(packs)
+    assert {key for keys in reused.values() for key in keys} == set(index) - {"cb1-0", "lb1-9"}
+
+
+def test_pack_index_keeps_additions_by_another_lookup_between_checkpoints(archive, tmp_path, monkeypatch):
+    def publish(publisher, run, start, *, preview=False):
+        rows = [{"lbank_chart_key": f"lb1-{i}"} for i in range(start, start + 16)]
+        for row in rows:
+            key = row["lbank_chart_key"]
+            (tmp_path / f"{key}.json").write_text(json.dumps({"tk": key, "mk": {"v": "lbank_spot"}}))
+        publisher.publish_signals(json.dumps({"rows": rows}).encode(), run, tmp_path, preview=preview)
+
+    monkeypatch.setattr("news_panel.archive_sync.subprocess.check_output",
+                        lambda *args, **kwargs: "\n".join(p.name for p in tmp_path.glob("*.json")))
+    other = ArchivePublisher()
+    other.session = archive.session
+    publish(archive, "662", 0, preview=True)
+    publish(other, "663", 16)
+    publish(archive, "662", 32)
+    index = json.loads(archive.session.files["signal-packs/index.json"])
+    assert set(index) == {f"lb1-{i}" for i in range(48)}
+    for digest in set(index.values()):
+        assert f"signal-packs/{digest}.gz" in archive.session.files
 
 
 def test_rejects_invalid_paths(archive, tmp_path):

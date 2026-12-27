@@ -1,6 +1,8 @@
 """Publish each Wirelog result and its associated files together on the archive branch."""
 
 import base64
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -68,6 +70,8 @@ class ArchivePublisher:
         if not token:
             raise ArchiveError("GITHUB_TOKEN is required to update the archive branch.")
         self.api = f"https://api.github.com/repos/{repo}"
+        self._published_charts = {}
+        self._pack_index = None
         self.session = requests.Session()
         self.session.headers.update({"Authorization": f"Bearer {token}",
                                      "Accept": "application/vnd.github+json",
@@ -158,23 +162,62 @@ class ArchivePublisher:
 
         self._commit(head, f"Save Wirelog job {job_id}", job_files)
 
-    def publish_signals(self, content, run_id, directory):
+    def _chart_packs(self, root, references, head):
+        """Group immutable histories in display order for cold browser loads."""
+        # Another run may have published more packs since the last checkpoint.
+        data = self._read("signal-packs/index.json", head, optional=True)
+        self._pack_index = json.loads(data) if data else {}
+        packs, additions = [], {}
+        for field in ("chart_key", "lbank_chart_key"):
+            batch, size = [], 0
+
+            def flush():
+                if len(batch) < 2:
+                    return
+                # The individual files remain canonical. Preserve all decimal
+                # digits and delta columns without parsing and re-encoding them.
+                body = b"{" + b",".join(b'"' + key.encode() + b'":' + path.read_bytes()
+                                        for key, path in batch) + b"}"
+                digest = hashlib.sha256(body).hexdigest()
+                packs.append(self._blob(f"signal-packs/{digest}.gz", gzip.compress(body, compresslevel=2, mtime=0)))
+                additions.update(dict.fromkeys((key for key, _ in batch), digest))
+
+            for key, links in references.items():
+                row = links[0][0]
+                if (row.get(field) != key or key in self._pack_index or
+                        any(item.get(flag) for item, flag in links)):
+                    continue
+                path = _local_file(root, key + ".json")
+                length = path.stat().st_size
+                if length > TREE_BATCH_BYTES // 2:
+                    continue
+                if size + length > TREE_BATCH_BYTES or len(batch) >= 32:
+                    flush()
+                    batch, size = [], 0
+                batch.append((key, path))
+                size += length
+            flush()
+        return packs, additions
+
+    def publish_signals(self, content, run_id, directory, *, preview=False):
         """Publish only changed charts from the sparse archive checkout, alongside their lookup."""
         head = self._head()
         result = json.loads(content)
-        path = f"signals/{_job_id(run_id)}.json"
+        folder = "signal-progress" if preview else "signals"
+        path = f"{folder}/{_job_id(run_id)}.json"
         entries = []
         references = {}
         for row in result.get("rows", []):
             for field, flag in (("chart_key", "chart_pending"), ("lbank_chart_key", "lbank_chart_pending")):
                 if key := row.get(field):
                     references.setdefault(key, []).append((row, flag))
-        pending = {}
+        pending, stamps = {}, {}
+        packs, additions = [], {}
         if references:
             root = Path(directory).resolve()
-            changed = subprocess.check_output(
+            changed = set(subprocess.check_output(
                 ["git", "ls-files", "--modified", "--others", "--", "*.json"], cwd=root, text=True,
-            ).splitlines()
+            ).splitlines())
             for key in sorted(references):
                 if not re.fullmatch(r"[a-z0-9-]{1,120}", key):
                     raise ValueError("Invalid signal chart key.")
@@ -183,6 +226,11 @@ class ArchivePublisher:
                 if not chart.is_file():
                     raise ArchiveError("Missing signal chart " + name)
                 if name in changed:
+                    # Checkpoints publish into the remote archive, not the
+                    # checkout. Only upload each local revision once per run.
+                    stamp = chart.stat().st_mtime_ns
+                    if self._published_charts.get(key) == stamp:
+                        continue
                     data = chart.read_bytes()
                     target = "signal-charts/" + name
                     # A day of 1-second prices can exceed a whole inline tree batch.
@@ -196,12 +244,29 @@ class ArchivePublisher:
                         info = json.loads(data)
                         pending[key] = (blob, info["tk"], info["us"], info.get("stats", {}).get("coverage_s", 0))
                     else:
+                        # Recheck pending files at every checkpoint, even when
+                        # another publisher already completed the remote copy.
+                        stamps[key] = stamp
                         entries.append(blob)
+            if len(references) >= 16:
+                # Pack once per group of completed charts. Reuse packs across
+                # runs and filters. A failed optimization must not lose results.
+                try:
+                    packs, additions = self._chart_packs(root, references, head)
+                except (ArchiveError, ValueError, OSError):
+                    packs, additions = [], {}
 
         def signal_files(revision):
             # A concurrent lookup can finish a chart while this run is still collecting.
-            files = entries.copy()
+            files = entries + packs
             revised = False
+            if additions:
+                if revision != head:
+                    previous = self._read("signal-packs/index.json", revision, optional=True)
+                    self._pack_index = json.loads(previous) if previous else {}
+                index = {**self._pack_index, **additions}
+                files.append({"path": "signal-packs/index.json", "mode": "100644", "type": "blob",
+                              "content": json.dumps(index, separators=(",", ":"))})
             for key, (blob, ticker, micros, coverage) in pending.items():
                 existing = self._read(blob["path"], revision, optional=True)
                 try:
@@ -217,11 +282,25 @@ class ArchivePublisher:
                     revised = True
                 elif not saved or saved.get("stats", {}).get("coverage_s", 0) <= coverage:
                     files.append(blob)
+            if self._pack_index or additions:
+                grouped = {}
+                for key, links in references.items():
+                    if any(row.get(flag) for row, flag in links):
+                        continue
+                    digest = additions.get(key) or self._pack_index.get(key)
+                    if digest:
+                        grouped.setdefault(digest, []).append(key)
+                if grouped:
+                    result["chart_packs"] = grouped
+                    revised = True
             files.append({"path": path, "mode": "100644", "type": "blob",
                           "content": json.dumps(result) if revised else content.decode("utf-8")})
             return files
 
         self._commit(head, f"Save Wirelog signals {run_id}", signal_files)
+        self._published_charts.update(stamps)
+        if additions:
+            self._pack_index.update(additions)
 
     def _commit(self, head, message, files):
         for attempt in range(4):

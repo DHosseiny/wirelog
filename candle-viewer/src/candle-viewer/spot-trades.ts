@@ -6,6 +6,7 @@ const MAX_PAGES = 8;
 
 // Shared by every range of one continuous signal history.
 export interface SpotHistoryWindow {
+  anchor: number;
   through: number;
   deadline: number;
   pagesLeft: number;
@@ -89,6 +90,8 @@ export async function getSpotTradeCandles(
   const trades: TimedTrade[] = [];
   const unpageable = new Set<number>();
   for (let page = 0; page < MAX_PAGES && cursor < end; page++) {
+    // A concurrent earlier range can discover a permanent gap.
+    if (window && from > window.through) return [];
     const url = new URL("https://api.lbank.info/v2/supplement/trades.do");
     url.search = new URLSearchParams({ symbol, size: String(PAGE_SIZE), time: String(cursor) }).toString();
     let body;
@@ -121,6 +124,13 @@ export async function getSpotTradeCandles(
     }
     if (rows.length < PAGE_SIZE || rows.at(-1)!.timeMs > end) {
       trades.push(...rows);
+      if (window && from <= window.anchor && window.through > to) {
+        // The API has a start cursor but no end parameter. A probe often
+        // returns many more prints than the opening minute, sometimes the
+        // entire history. A full page can split its final second.
+        to = rows.length < PAGE_SIZE ? window.through :
+          Math.min(window.through, Math.floor(rows.at(-1)!.timeMs / 1000) - 1);
+      }
       const snapshotSecond = Math.floor(snapshotMs / 1000);
       coveredTo = Math.min(to, snapshotSecond < Math.floor(nowMs / 1000) ? snapshotSecond - 1 : snapshotSecond);
       break;

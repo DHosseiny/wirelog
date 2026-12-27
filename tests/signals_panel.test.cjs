@@ -33,7 +33,7 @@ function deferred() {
 }
 
 async function openPanel(isHosted, storage, request, preloadRow = () => {}, mountChart = () => {},
-    {latestSignals = async () => null, localStore = new Map(), timing = {}, preloadLbank = assert.fail} = {}) {
+    {latestSignals = async () => null, localStore = new Map(), timing = {}, preloadLbank = assert.fail, repository} = {}) {
   const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [], mounts = [];
   let scroller;
   const location = {hash: "#signals"};
@@ -72,7 +72,7 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
     body: {classList: {toggle() {}}},
   };
   const window = {addEventListener() {}, getSelection: () => ({isCollapsed: true})};
-  if (isHosted) window.wirelogHosted = {initialize: async () => config, cancelCandles() {}, request, latestSignals};
+  if (isHosted) window.wirelogHosted = {initialize: async () => ({...config, repository}), cancelCandles() {}, request, latestSignals};
   const context = vm.createContext({document, window, location, URL, URLSearchParams, TextEncoder, AbortController, clearTimeout, setTimeout: () => 0,
     performance: {now: () => 0}, requestAnimationFrame: callback => callback(), ...timing,
     navigator: {clipboard: {writeText: async value => { copied.push(value); }}},
@@ -2175,6 +2175,64 @@ test("refresh skips known duplicates while allowing older results from a channel
   assert.equal(query.before_listing, "42");
   assert.equal(query.after_coin_listing, "512");
   assert.equal(query.before_coin_listing, "513");
+});
+
+test("full-day hosted checkpoints update only newly ready LBank charts and keep the original table", async () => {
+  const finished = deferred(), localStore = new Map(), fetched = [];
+  let preview;
+  const panel = await openPanel(true, new Map(), (path, data, schema, onProgress) => {
+    assert.match(path, /lbank_through_ms=86400500/);
+    preview = onProgress;
+    return finished.promise;
+  }, undefined, undefined, {repository: "owner/repo", localStore, preloadLbank: async rows => {
+    for (const item of rows) fetched.push(item.lbank_chart_key);
+  }});
+  const field = id => panel.document.getElementById(id);
+  field("signal-count").value = "2";
+  panel.input({id: "signal-duration", valueAsNumber: 1440, validity: {valid: true}});
+  const submitting = panel.submit();
+  await flush();
+  const rows = [row, {...row, id: 41, ticker: "B", timestamp: "2026-12-01T21:15:07Z"}];
+  const waiting = rows.map(item => ({...item, lbank_chart_pending: true}));
+  const ready = rows.map(item => ({...item, lbank_chart_key: "lb1-" + item.id}));
+  preview({rows: waiting, lbank_progress: {done: 0, total: 2}});
+  assert.match(field("signals-status").textContent, /Checking LBank history \(0\/2\)/);
+  const detail = field("signal-chart-0");
+  preview({rows: [ready[0], waiting[1]], lbank_progress: {done: 1, total: 2}});
+  assert.match(field("signal-lbank-profit-progress").textContent, /Preliminary.*1 of 2/);
+  assert.deepEqual(fetched, ["lb1-42"]);
+  assert.equal(localStore.size, 0);
+  finished.resolve({rows: ready, runId: "21"});
+  await submitting;
+  assert.equal(panel.preloads.length, 1);
+  assert.equal(panel.preloads[0].signal.aborted, false);
+  assert.equal(field("signal-chart-0"), detail);
+  assert.deepEqual(fetched, ["lb1-42", "lb1-41"]);
+  assert.equal(field("signal-lbank-profit-progress").textContent, "");
+  assert.equal(field("signal-lbank-profit-history").hidden, true);
+  assert.ok(localStore.size);
+  const reopened = await openPanel(true, new Map(), assert.fail, undefined, undefined,
+    {repository: "owner/repo", localStore, preloadLbank: async () => {}});
+  assert.match(reopened.main.innerHTML, /id="signal-duration"[^>]+value="1440"/);
+});
+
+test("a hosted reload renders the saved table while checking for a newer run", async () => {
+  const {schema} = await openPanel(false, new Map());
+  const check = deferred(), localStore = new Map(), repository = "owner/repo";
+  const saved = {runId: "21", query: {count: 1, schema, lbank_through_ms: 86400500}, rows: [row]};
+  await openPanel(true, new Map(), assert.fail, undefined, undefined, {localStore, repository, latestSignals: async () => saved});
+  const panel = await openPanel(true, new Map(), assert.fail, undefined, undefined, {localStore, repository,
+    latestSignals: async current => {
+      assert.equal(current, "21");
+      return check.promise;
+    }});
+  assert.equal(panel.preloads[0].rows[0].id, row.id);
+  assert.equal(panel.document.getElementById("signal-lbank-profit-history").hidden, true);
+  check.resolve(null);
+  await flush();
+  assert.equal(panel.preloads.length, 1);
+  const other = await openPanel(true, new Map(), assert.fail, undefined, undefined, {localStore, repository: "owner/other"});
+  assert.equal(other.preloads.length, 0);
 });
 
 test("a short hosted archive restores immediately and keeps both feeds current", async () => {

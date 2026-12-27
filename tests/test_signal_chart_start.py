@@ -91,8 +91,8 @@ def test_legacy_lbank_cache_is_reused_or_extended_without_losing_saved_history(t
         if len(requests) == 1:
             raise SignalFeedError("Temporary worker error.")
         else:
-            yield {**old_chart, "stats": {"coverage_s": 7201}, "lbank_through_ms": self.lbank_through_ms,
-                   "mk": {"v": "lbank_spot", "q": 1, "tr": {"t": [-10, 7_201_000_010], "p": [100, 5]}}}
+            yield row, {**old_chart, "stats": {"coverage_s": 7201}, "lbank_through_ms": self.lbank_through_ms,
+                        "mk": {"v": "lbank_spot", "q": 1, "tr": {"t": [-10, 7_201_000_010], "p": [100, 5]}}}
 
     monkeypatch.setattr(SignalCharts, "_generate", generate)
     for through in (1_200_500, 3_600_500, 7_200_500):
@@ -102,3 +102,77 @@ def test_legacy_lbank_cache_is_reused_or_extended_without_losing_saved_history(t
         assert bool(row.get("lbank_chart_pending")) == (through == 3_600_500)
     assert requests == [3_600_500, 7_200_500]
     assert json.loads(path.read_text()) == old_chart
+
+
+def test_lbank_replies_refill_six_slots_without_waiting_for_the_first_coin(tmp_path):
+    rows = [{"id": i + 1, "ticker": f"COIN{i}", "market": "Spot", "exchange": "Upbit",
+             "action": "Listing", "timestamp": "2026-11-13T04:46:41Z"} for i in range(9)]
+    through = 86_400_500
+    order = [4, 6, 7, 8, 2, 1, 3, 5, 0]
+    sent = StringIO()
+    done = []
+
+    def reply():
+        queries = [json.loads(line) for line in sent.getvalue().splitlines()]
+        assert [q["lbank_request_id"] for q in queries] == list(range(min(6 + len(done), len(rows))))
+        assert all(q["lbank_through_ms"] == through for q in queries)
+        i = order[len(done)]
+        if i == 1:
+            return json.dumps({"lbank_request_id": i, "error": "temporary outage"}) + "\n"
+        chart = {"tk": rows[i]["ticker"], "us": 1794545201000000, "lbank_through_ms": through,
+                 "mk": {"v": "lbank_spot", "q": 1, "a": {"s": [-1, 86401], "c": [100, 1]}}}
+        return json.dumps({"lbank_request_id": i, "chart": None if i == 2 else chart}) + "\n"
+
+    def complete(row):
+        i = order[len(done)]
+        assert row is rows[i]
+        assert bool(row.get("lbank_chart_pending")) == (i == 1)
+        assert all(rows[j].get("lbank_chart_pending") for j in order[len(done) + 1:])
+        if i in (1, 2):
+            assert "lbank_chart_key" not in row
+        else:
+            assert (tmp_path / f"{row['lbank_chart_key']}.json").exists()
+        done.append(i)
+
+    viewer = SignalCharts(tmp_path, lbank_through_ms=through)
+    viewer.process = SimpleNamespace(stdin=sent, stdout=SimpleNamespace(readline=reply), kill=lambda: None)
+    viewer.attach_lbank(rows, on_complete=complete)
+    assert done == order
+
+
+def test_failed_worker_preserves_confirmed_miss_and_marks_unanswered_rows_for_retry(tmp_path):
+    rows = [{"id": i + 1, "ticker": f"COIN{i}", "market": "Spot", "exchange": "Upbit",
+             "action": "Listing", "timestamp": "2026-11-13T04:46:41Z"} for i in range(3)]
+    reply = '{"lbank_request_id":1,"chart":null}\n'
+    viewer = SignalCharts(tmp_path)
+    viewer.process = SimpleNamespace(stdin=StringIO(), stdout=StringIO(reply * 2), kill=lambda: None)
+    done = []
+    viewer.attach_lbank(rows, on_complete=done.append)
+    assert done == [rows[1]]
+    assert [row.get("lbank_chart_pending") for row in rows] == [True, None, True]
+
+
+def test_defer_lbank_reuses_only_verified_complete_history_covering_the_requested_exit(tmp_path):
+    rows = [{"id": 5, "ticker": ticker, "market": "Spot", "exchange": "Upbit", "action": "Listing",
+             "timestamp": "2026-11-13T04:46:41Z"} for ticker in ("READY", "SHORT", "PARTIAL", "WRONG", "PRIMARY")]
+    for row in rows:
+        ticker = row["ticker"]
+        longer = 86_400_500
+        if ticker == "PRIMARY":
+            key = row["chart_key"] = _chart_key(row)
+        else:
+            source = {**row, "market": "Futures"} if ticker == "WRONG" else row
+            key = _chart_key(source, lbank_only=True, lbank_through_ms=longer)
+        seconds = 1200 if ticker == "SHORT" else 86401
+        chart = {"tk": ticker, "us": 1794545201000000, "lbank_through_ms": longer,
+                 "lbank_coverage_ms": seconds * 1000, "incomplete": ticker == "PARTIAL",
+                 "mk": {"v": "lbank_spot", "q": 1, "a": {"s": [-1, seconds], "c": [100, 1]}}}
+        (tmp_path / f"{key}.json").write_text(json.dumps(chart))
+    pending = []
+    with SignalCharts(tmp_path, lbank_through_ms=1_200_500) as viewer:
+        viewer.attach_lbank(rows, defer=pending.extend)
+        assert viewer.process is None
+    assert rows[0]["lbank_chart_key"] == _chart_key(rows[0], lbank_only=True, lbank_through_ms=86_400_500)
+    assert pending == rows[1:4]
+    assert all(row["lbank_chart_pending"] for row in pending)
+    assert "lbank_chart_key" not in rows[4] and "lbank_chart_pending" not in rows[4]

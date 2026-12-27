@@ -497,9 +497,9 @@ def test_published_rows_have_independent_cached_lbank_histories_even_with_genera
             lookups.append(row["ticker"])
             if row["ticker"] == "ONE":
                 assert row["detected_at"] == "2026-11-13T04:46:42.123456Z"
-                yield viewer_chart(row, mk={"v": "lbank_spot", "q": 1, "tr": {"t": [-10, 20], "p": [100, 5]}})
+                yield row, viewer_chart(row, mk={"v": "lbank_spot", "q": 1, "tr": {"t": [-10, 20], "p": [100, 5]}})
             else:
-                yield None
+                yield row, None
 
     monkeypatch.setattr(SignalCharts, "_generate", generate)
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
@@ -527,11 +527,12 @@ def test_only_adds_lbank_when_the_primary_did_not_already_resolve_it(tmp_path, m
             if lbank_only:
                 checked.append(name)
                 if name == "COARSE":
-                    yield viewer_chart(row, mk={"v": "lbank_spot", "b": {"s": [0]}})
+                    yield row, viewer_chart(row, mk={"v": "lbank_spot", "b": {"s": [0]}})
                 elif checked.count(name) == 2:
-                    yield None  # The snapshot rolled past the event. Keep the saved partial data.
+                    yield row, None  # The snapshot rolled past the event. Keep the saved partial data.
                 else:
-                    yield viewer_chart(row, mk={"v": "lbank_perp", "a": {"s": [-1, 1]}}, encours=checked.count(name) == 1)
+                    yield row, viewer_chart(row, mk={"v": "lbank_perp", "a": {"s": [-1, 1]}},
+                                            encours=checked.count(name) == 1)
             else:
                 market = "lbank_spot" if name == "FINE" else "binance_perp"
                 yield viewer_chart(row, mk={"v": market, "tr": {"t": [-1, 2]}}, lbank_unavailable=name == "MISS")

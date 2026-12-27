@@ -4,7 +4,7 @@ import { decodeListingHistory } from "./cryptolisting-chart.js";
 import { getListingDocuments } from "./cryptolisting.js";
 import { readFuturesSecondCandles } from "./futures-trades.js";
 import { readLbankFuturesPrints } from "./lbank-volume.js";
-import { getSpotTradeCandles } from "./spot-trades.js";
+import { getSpotTradeCandles, type SpotHistoryWindow } from "./spot-trades.js";
 import type { TimedTrade, TradeCapture } from "./trade-candles.js";
 
 export interface SignalHistory {
@@ -62,41 +62,60 @@ function fineEndMs(source: SignalHistory) {
 // Keep a single continuous history. A quiet interval with verified coverage is
 // fine, but a failed page can conceal a target or stop and ends the series.
 async function extendLbankSpot(
-  spot: SignalHistory, from: number, to: number, target: number,
+  spot: SignalHistory, from: number, window: SpotHistoryWindow,
   read: (from: number, to: number) => Promise<TradeCapture & { seconds: Candle[] }>,
 ) {
+  const to = window.through;
   if (from > to) return;
-  const width = Math.max(3600, Math.ceil((to - from + 1) / 4));
-  let cutoff = to + 1;
+  const maxRanges = 4;
+  const parts: { start: number; seconds: Candle[]; trades: TimedTrade[] }[] = [];
+  let active = 0;
   async function range(start: number, end: number) {
-    const seconds: Candle[] = [], trades: TimedTrade[] = [];
-    while (start <= end && start < cutoff) {
+    active++;
+    const split = [];
+    while (start <= end && start <= window.through) {
+      const pagesBefore = window.pagesLeft;
       const data = await read(start, end).catch(() => undefined);
       if (!data || data.snapshot || data.coveredTo === undefined || data.coveredTo < start) break;
-      seconds.push(...data.seconds);
       // Preserve precise entry and first-minute moves. Later exits use only
       // completed one-second OHLC, keeping the day-long archive compact.
-      if (spot.trades.length && start <= target + 60) {
-        trades.push(...data.trades.filter(t => t.timeMs < (target + 61) * 1000));
-      }
+      const trades = spot.trades.length && start <= window.anchor + 60
+        ? data.trades.filter(t => t.timeMs < (window.anchor + 61) * 1000) : [];
+      parts.push({ start, seconds: data.seconds, trades });
+      const span = data.coveredTo + 1 - start;
       start = data.coveredTo + 1;
       if (data.truncated) break;
+      // Trading can be concentrated in the first few hours. Let idle readers
+      // share the rest of a busy range, only splitting at verified boundaries.
+      const remaining = end - start + 1;
+      const count = Math.min(maxRanges - active + 1, Math.floor(remaining / span));
+      // When the remaining pages may run out, keep reading forward instead
+      // of spending those pages on a tail we may never be able to join.
+      const pagesNeeded = Math.ceil(remaining / span) * (pagesBefore - window.pagesLeft);
+      if (count > 1 && pagesNeeded <= window.pagesLeft) {
+        const width = Math.ceil(remaining / count);
+        for (let next = start + width; next <= end; next += width) {
+          split.push(range(next, Math.min(next + width - 1, end)));
+        }
+        end = start + width - 1;
+      }
     }
-    if (start <= end) cutoff = Math.min(cutoff, start);
-    return { seconds, trades, complete: start > end };
+    if (start <= end) window.through = Math.min(window.through, start - 1);
+    active--;
+    await Promise.all(split);
   }
+  const width = Math.max(3600, Math.ceil((to - from + 1) / maxRanges));
   const ranges = [];
   for (let start = from; start <= to; start += width) {
     ranges.push(range(start, Math.min(start + width - 1, to)));
   }
-  for (const part of await Promise.all(ranges)) {
+  await Promise.all(ranges);
+  for (const part of parts.sort((a, b) => a.start - b.start)) {
+    if (part.start > window.through) break;
     for (const bar of part.seconds) spot.seconds.push(bar);
     for (const trade of part.trades) spot.trades.push(trade);
-    if (!part.complete) {
-      spot.incomplete = true;
-      break;
-    }
   }
+  if (window.through < to) spot.incomplete = true;
 }
 
 export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSnapshot = readFuturesSecondCandles) {
@@ -122,9 +141,10 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
     // Include a short tail so quiet markets can still verify the requested exit.
     const through = !lbankOnly ? undefined : Math.min(Math.floor(now / 1000) - 1,
       throughMs === undefined ? target + 3599 : Math.floor((anchorMs + throughMs) / 1000) + 60);
-    // Include retries in both limits and leave time for encoding before the
-    // Python worker's 240-second timeout.
-    const spotWindow = through === undefined ? undefined : { through, deadline: performance.now() + 195_000, pagesLeft: 640 };
+    // Six active symbols can share the worker's request budget for 230s.
+    // Leave room for retries and encoding within Python's 300s deadline.
+    const spotWindow = through === undefined ? undefined :
+      { anchor: target, through, deadline: performance.now() + 255_000, pagesLeft: 640 };
     const minute = candleBucketStart(target, 60);
     const lastMinute = Math.min(minute + 86_400, candleBucketStart(Math.floor(now / 1000), 60) - 60);
     const firstMinute = minute - 72 * 60;
@@ -178,7 +198,10 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
       probed.set(source, { from, to: window.coveredTo ?? to, snapshot: window.snapshot });
       if (window.truncated) source.incomplete = true;
       source.seconds = window.seconds;
-      if (window.trades.some(t => t.timeMs % 1000 !== 0)) source.trades = window.trades;
+      if (window.trades.some(t => t.timeMs % 1000 !== 0)) {
+        source.trades = source === lbankSpot && spotWindow && !window.snapshot
+          ? window.trades.filter(t => t.timeMs < (target + 61) * 1000) : window.trades;
+      }
     }
 
     const checkedMinutes = new Set<SignalHistory>();
@@ -208,7 +231,7 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
     const best = () => candidates.reduce((a, b) => resolution(b, anchorMs) < resolution(a, anchorMs) ? b : a);
     // Let a subsequent LBank-only lookup skip a verified miss, but retry failed probes.
     const lbankUnavailable = !failedProbe && probes.every(r => r.status === "fulfilled") && resolution(best(), anchorMs) > 1;
-    if (through !== undefined) {
+    if (spotWindow) {
       // The minute probe identifies the contract and rules out expired snapshots.
       // Its prices must never qualify a market or contribute to a calculation.
       lbankFutures.minutes = [];
@@ -217,7 +240,7 @@ export function createSignalHistory(fetcher = fetch, clock = Date.now, futuresSn
       const spotResolution = resolution(lbankSpot, anchorMs);
       if (covered && spotResolution <= 1 && spotResolution <= resolution(lbankFutures, anchorMs)) {
         if (!covered.snapshot && !lbankSpot.incomplete) {
-          await extendLbankSpot(lbankSpot, covered.to + 1, through, target,
+          await extendLbankSpot(lbankSpot, covered.to + 1, spotWindow,
             (from, to) => prints(lbankSpot, from, to));
         }
         // On a precision tie use the longer verified series, never stitch venues.

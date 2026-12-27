@@ -431,7 +431,7 @@ def _history_posts(feeds):
 def collect_signals(count, exchange=None, action=None, ticker_count=None, before_listing=None, before_delisting=None,
                     after_listing=None, after_delisting=None, cached_count=0, oldest=None, market=None, chart_dir=None,
                     ticker_limit=DEFAULT_TICKER_LIMIT, include_missing_charts=True,
-                    before_coin_listing=None, after_coin_listing=None, lbank_through_ms=None):
+                    before_coin_listing=None, after_coin_listing=None, lbank_through_ms=None, *, defer_lbank=None):
     if type(count) is not int or count < 1:
         raise ValueError("Enter a positive whole number of signals.")
     if exchange is not None and exchange not in SIGNAL_EXCHANGES:
@@ -545,7 +545,10 @@ def collect_signals(count, exchange=None, action=None, ticker_count=None, before
             posts.clear()
             append_matches(_history_posts(history), target)
         rows = list(chain.from_iterable(posts))
-        viewer.attach_lbank(rows)
+        if defer_lbank is None:
+            viewer.attach_lbank(rows)
+        else:
+            viewer.attach_lbank(rows, defer=defer_lbank)
     result = {"rows": rows}
     if resume_after:
         result["resume_after" if rows else "empty_after"] = resume_after

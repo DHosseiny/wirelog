@@ -1,4 +1,7 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -73,3 +76,57 @@ def test_feed_failure_reaches_the_archived_result(monkeypatch):
 
     monkeypatch.setattr(hosted_signals, "collect_signals", unavailable)
     assert hosted_signals.lookup('{"count":20}') == {"error": "Telegram is unavailable."}
+
+
+def test_hosted_full_day_lookup_previews_before_and_during_collection_then_publishes_once(monkeypatch, tmp_path):
+    query = {"count": 51, "include_missing_charts": False, "lbank_through_ms": 86_400_500}
+    snapshots = []
+    initial, partial = Event(), Event()
+
+    class ObservedPool(ThreadPoolExecutor):
+        # Synchronize with actual task completion, including Future.done(), without timed sleeps.
+        def submit(self, fn, *args, **kwargs):
+            event = partial if snapshots else initial
+            future = super().submit(fn, *args, **kwargs)
+            future.add_done_callback(lambda _: event.set())
+            return future
+
+    def collect(*, defer_lbank, **params):
+        assert params == query
+        rows = [{"ticker": "SAVED", "lbank_chart_key": "lb1-saved"}]
+        rows.extend({"ticker": f"COIN{i}", "lbank_chart_pending": True} for i in range(50))
+        defer_lbank(rows[1:])
+        return {"rows": rows}
+
+    def extend(self, pending, *, on_complete):
+        assert self.lbank_through_ms == 86_400_500
+        assert self.directory == tmp_path
+        assert len(pending) == 50 and initial.wait(5)
+        assert len(snapshots) == 1 and snapshots[0][0]
+        for i, row in enumerate(pending):
+            if i == 48:
+                assert partial.wait(5)
+                assert len(snapshots) == 2 and snapshots[1][0]
+            row.pop("lbank_chart_pending")
+            if i != 3:  # A confirmed miss is a finished lookup, too.
+                row["lbank_chart_key"] = f"lb1-{i}"
+            on_complete(row)
+
+    def publish(content, run_id, directory, *, preview=False):
+        snapshots.append((preview, json.loads(content), run_id, directory))
+
+    monkeypatch.setattr(hosted_signals, "ThreadPoolExecutor", ObservedPool)
+    monkeypatch.setattr(hosted_signals, "collect_signals", collect)
+    monkeypatch.setattr(hosted_signals.SignalCharts, "attach_lbank", extend)
+    hosted_signals.publish_lookup(json.dumps(query), "1234", tmp_path, SimpleNamespace(publish_signals=publish))
+    assert [preview for preview, *_ in snapshots] == [True, True, False]
+    for (preview, data, run_id, directory), done in zip(snapshots, (0, 48, 50), strict=True):
+        assert (run_id, directory, data["query"]) == ("1234", tmp_path, query)
+        assert data["rows"][0]["lbank_chart_key"] == "lb1-saved"
+        assert sum(bool(row.get("lbank_chart_pending")) for row in data["rows"]) == 50 - done
+        if preview:
+            assert data["lbank_progress"] == {"done": done, "total": 50}
+        else:
+            assert "lbank_progress" not in data
+            assert data["rows"][4] == {"ticker": "COIN3"}
+            assert data["rows"][-1]["lbank_chart_key"] == "lb1-49"

@@ -10,7 +10,7 @@ const symbol = "btc_usdt";
 const trade = (offset: number, id = String(offset)) => ({ time: start + offset, price: "1.25", qty: "1", id });
 const history = (data: unknown[], ts = now) => Response.json({ result: "true", error_code: 0, data, ts });
 const unsupported = () => Response.json({ result: "false", error_code: 10008 });
-const continuous = () => ({ through: from + 80, pagesLeft: 10, deadline: Infinity });
+const continuous = () => ({ anchor: from, through: from + 80, pagesLeft: 10, deadline: Infinity });
 
 test("spot history uses exclusive ms cursor, preserves raw decimals, and leaves quiet seconds empty", async () => {
   const result = await getSpotTradeCandles(symbol, from, from + 2, now, async input => {

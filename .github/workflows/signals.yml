@@ -18,7 +18,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     # A full trading day can require hundreds of trade pages per market.
-    timeout-minutes: 120
+    timeout-minutes: 300
     env:
       WIRELOG_SIGNAL_CHART_DIR: ${{ github.workspace }}/.signal-cache/signal-charts
     steps:
@@ -46,11 +46,8 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
-      - name: Collect Telegram signals and charts
+      - name: Publish signals and collect full LBank histories
         env:
           WIRELOG_REQUEST: ${{ inputs.request }}
-        run: python -m news_panel.hosted_signals > "$RUNNER_TEMP/signals.json"
-      - name: Save the signals result
-        env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python -m news_panel.archive_sync "$RUNNER_TEMP/signals.json"
+        run: python -m news_panel.hosted_signals

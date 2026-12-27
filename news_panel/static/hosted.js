@@ -6,7 +6,7 @@ window.wirelogHosted = (() => {
   const lookups = new Map();
   const lookupTypes = {
     candles: {name: "candle", field: "candles", result: "a chart", timeout: 600_000},
-    signals: {name: "signals", field: "rows", result: "a signals table", timeout: 7_500_000},
+    signals: {name: "signals", field: "rows", result: "a signals table", timeout: 18_300_000},
   };
   const pending = new Map();
   const openStates = new Set(["queued", "fetching", "export_queued", "exporting"]);
@@ -19,13 +19,14 @@ window.wirelogHosted = (() => {
     if (!token) throw new Error("Sign in with GitHub to open Wirelog.");
     return token;
   }
-  async function github(path, {method = "GET", data, raw = false, signal} = {}) {
+  async function github(path, {method = "GET", data, raw = false, signal, etag} = {}) {
     const headers = {
       Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
       "X-GitHub-Api-Version": "2026-03-10",
       Authorization: `Bearer ${credential()}`,
     };
     if (data !== undefined) headers["Content-Type"] = "application/json";
+    if (etag) headers["If-None-Match"] = etag;
     const url = `https://api.github.com/repos/${config.repository}/${path}`;
     const options = {
       method, headers, body: JSON.stringify(data), cache: "no-store", credentials: "omit", redirect: "error",
@@ -39,6 +40,7 @@ window.wirelogHosted = (() => {
       delete headers.Authorization;
       response = await fetch(url, options);
     }
+    if (etag && response.status === 304) return null;
     if (!response.ok) {
       if (response.status === 401) disconnect();
       const body = await response.json().catch(() => ({}));
@@ -53,9 +55,9 @@ window.wirelogHosted = (() => {
     }
     return response;
   }
-  async function archive(path, allowMissing = false, signal) {
+  async function archive(path, allowMissing = false, signal, etag) {
     try {
-      return await github(`contents/${path}?ref=archive`, {raw: true, signal});
+      return await github(`contents/${path}?ref=archive`, {raw: true, signal, etag});
     } catch (error) {
       if (allowMissing && error.status === 404) return null;
       throw error;
@@ -63,6 +65,8 @@ window.wirelogHosted = (() => {
   }
   function disconnect() {
     for (const controller of lookups.values()) controller.abort();
+    packs.clear();
+    chartPacks.clear();
     cachedRows = null; pending.clear();
     window.wirelogAccess?.disconnect();
   }
@@ -134,15 +138,37 @@ window.wirelogHosted = (() => {
     return {id};
   }
   function cancelCandles() { lookups.get("candles")?.abort(); }
-  function nextPoll(signal) {
+  function nextPoll(signal, delay = 5000) {
     return new Promise((resolve, reject) => {
       signal.throwIfAborted();
-      const timer = setTimeout(() => { signal.removeEventListener("abort", cancel); resolve(); }, 5000);
+      const timer = setTimeout(() => { signal.removeEventListener("abort", cancel); resolve(); }, delay);
       function cancel() { clearTimeout(timer); reject(signal.reason); }
       signal.addEventListener("abort", cancel, {once: true});
     });
   }
-  async function lookup(kind, spec, callerSignal) {
+  // A reload or a second tab should rejoin the same work instead of starting
+  // another full-day collection. Only the exact request and run ID are saved.
+  function runningSignals(spec) {
+    const key = "wirelog.runningSignals." + config.repository;
+    const query = JSON.stringify(spec);
+    function read() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(key));
+        if (saved?.query === query && numericId(saved.id) &&
+            Date.now() - saved.started < lookupTypes.signals.timeout) return saved.id;
+      } catch { /* Optional storage. */ }
+    }
+    return {
+      read,
+      save(id) {
+        try { localStorage.setItem(key, JSON.stringify({query, id, started: Date.now()})); } catch {}
+      },
+      finish(id) {
+        try { if (read() === id) localStorage.removeItem(key); } catch {}
+      },
+    };
+  }
+  async function lookup(kind, spec, callerSignal, onProgress) {
     lookups.get(kind)?.abort();
     const controller = new AbortController();
     lookups.set(kind, controller);
@@ -151,7 +177,11 @@ window.wirelogHosted = (() => {
     const timer = setTimeout(() => controller.abort(new Error(`Timed out waiting for the GitHub ${type.name} lookup.`)), type.timeout);
     try {
       signal.throwIfAborted();
-      const id = await dispatchRun(`actions/workflows/${kind}.yml`, spec, `GitHub accepted the ${type.name} lookup but returned no run ID.`, signal);
+      const active = kind === "signals" && runningSignals(spec);
+      const existing = active && active.read();
+      const id = existing || await dispatchRun(`actions/workflows/${kind}.yml`, spec, `GitHub accepted the ${type.name} lookup but returned no run ID.`, signal);
+      if (active && !existing) active.save(id);
+      let nextProgress = 0, lastDone = -1, polls = 0, progressTag;
       // GitHub can briefly return 404 for the status of an accepted run.
       let consecutiveMisses = 0;
       for (;;) {
@@ -159,7 +189,10 @@ window.wirelogHosted = (() => {
         try {
           run = await (await github(`actions/runs/${id}`, {signal})).json();
         } catch (error) {
-          if (error.status !== 404 || consecutiveMisses >= 6) throw error;
+          if (error.status !== 404 || consecutiveMisses >= 6) {
+            if (active && error.status === 404) active.finish(id);
+            throw error;
+          }
           consecutiveMisses++;
           await nextPoll(signal);
           continue;
@@ -168,12 +201,30 @@ window.wirelogHosted = (() => {
         if (run.status === "completed") {
           const file = await archive(`${kind}/${id}.json`, true, signal);
           const result = file && await file.json();
+          if (active) active.finish(id);
           if (typeof result?.error === "string") throw new Error(result.error);
           if (run.conclusion !== "success") throw new Error(`The GitHub ${type.name} lookup ended with ${run.conclusion || "a failure"}.`);
           if (!Array.isArray(result?.[type.field])) throw new Error(`The ${type.name} lookup finished without ${type.result} in the archive.`);
-          return kind === "signals" ? {...result, runId: id} : result;
+          return kind === "signals" ? {...registerPacks(result), runId: id} : result;
         }
-        await nextPoll(signal);
+        if (active && typeof onProgress === "function" && Date.now() >= nextProgress) {
+          nextProgress = Date.now() + 45000;
+          // A checkpoint is optional. Its absence must never stop the final lookup.
+          try {
+            const file = await archive(`signal-progress/${id}.json`, true, signal, progressTag);
+            const preview = await file?.json();
+            const progress = preview?.lbank_progress;
+            signal.throwIfAborted();
+            if (progress?.done > lastDone && progress.done < progress.total && Array.isArray(preview.rows)) {
+              onProgress(registerPacks(preview));
+              lastDone = progress.done;
+              progressTag = file.headers.get("ETag");
+            }
+          } catch {
+            signal.throwIfAborted();
+          }
+        }
+        await nextPoll(signal, active && ++polls > 12 ? 15000 : 5000);
       }
     } finally {
       clearTimeout(timer);
@@ -184,8 +235,42 @@ window.wirelogHosted = (() => {
     return lookup("candles", {coin: query.get("coin"), at: query.get("at"),
       interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"}, callerSignal);
   }
+  const chartPacks = new Map(), packs = new Map();
+  function registerPacks(result) {
+    for (const [digest, keys] of Object.entries(result.chart_packs || {})) {
+      if (!/^[a-f0-9]{64}$/.test(digest) || !Array.isArray(keys) || keys.length < 2) continue;
+      for (const key of keys) chartPacks.set(key, digest);
+    }
+    return result;
+  }
+  async function unpack(digest, signal) {
+    const response = await archive(`signal-packs/${digest}.gz`, false, signal);
+    const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
+    return new Response(stream).json();
+  }
   async function signalChart(key, signal) {
     if (typeof key !== "string" || !/^[a-z0-9-]{1,120}$/.test(key)) throw new Error("Invalid signal chart key.");
+    credential();
+    const digest = chartPacks.get(key);
+    if (digest && typeof DecompressionStream !== "undefined") {
+      // Share a single download across adjacent charts. Keep only a handful
+      // of decoded packs, and never let chart alignment mutate the stored copy.
+      if (!packs.has(digest)) {
+        packs.set(digest, unpack(digest, signal));
+        if (packs.size > 5) packs.delete(packs.keys().next().value);
+      }
+      try {
+        const doc = (await packs.get(digest))[key];
+        if (doc?.mk?.q > 0 && !doc.encours && !doc.incomplete) return structuredClone(doc);
+      } catch {
+        signal?.throwIfAborted();
+        packs.delete(digest);
+        // A missing or corrupt pack should cost one failed request, not
+        // another failed attempt for every individual chart in the group.
+        for (const [member, group] of chartPacks) if (group === digest) chartPacks.delete(member);
+      }
+      chartPacks.delete(key);
+    }
     return (await archive(`signal-charts/${key}.json`, false, signal)).json();
   }
   async function latestSignals(currentRunId) {
@@ -206,6 +291,7 @@ window.wirelogHosted = (() => {
       const file = await archive(`signals/${path}`, true);
       const result = file && await file.json();
       if (!Array.isArray(result?.rows)) continue;
+      registerPacks(result);
       if (!result.query?.base_run) return {...result, runId};
       // Reassemble additions from both ends of the cached history.
       const pages = [result.rows];
@@ -221,6 +307,7 @@ window.wirelogHosted = (() => {
             (page.query.include_missing_charts ?? true) !== (query.include_missing_charts ?? true) ||
             ["schema", "exchange", "market", "action", "ticker_count", "ticker_limit"].some(key => page.query[key] !== query[key])) break;
         pages.push(page.rows);
+        registerPacks(page);
         if (!result.query.cached_count) count += page.rows.length;
         query = page.query;
       }
@@ -228,7 +315,7 @@ window.wirelogHosted = (() => {
     }
     return null;
   }
-  async function request(path, data, schema) {
+  async function request(path, data, schema, onProgress) {
     credential();
     const url = new URL(path, location.origin);
     if (url.pathname === "/api/signals" && data === undefined) {
@@ -271,7 +358,7 @@ window.wirelogHosted = (() => {
         if (!numericId(value)) throw new Error("Invalid signal history cursor.");
         spec[name] = name === "base_run" ? value : Number(value);
       }
-      return lookup("signals", spec);
+      return lookup("signals", spec, undefined, onProgress);
     }
     if (url.pathname === "/api/jobs") {
       if (data !== undefined) return dispatch(data);
@@ -309,5 +396,6 @@ window.wirelogHosted = (() => {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(href), 10_000);
   }
-  return {initialize, request, disconnect, download, candles, cancelCandles, latestSignals, signalChart};
+  return {initialize, request, disconnect, download, candles, cancelCandles, latestSignals, signalChart,
+    chartScope: () => config?.repository};
 })();

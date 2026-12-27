@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock, Timer
+from time import monotonic
 
 from fastapi import HTTPException
 from platformdirs import user_data_path
@@ -154,6 +155,7 @@ class SignalCharts:
         self.lbank_through_ms = lbank_through_ms
         self._lbank_checked = set()
         self._lbank_ends = {}
+        self._lbank_files = None
 
     def __enter__(self):
         return self
@@ -172,6 +174,7 @@ class SignalCharts:
                     process.kill()
 
     def _generate(self, rows, *, lbank_only=False):
+        """Return primary charts in order and tagged LBank replies as soon as each is ready."""
         if self.process is None:
             try:
                 node = node_executable()
@@ -182,18 +185,37 @@ class SignalCharts:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
             )
         process = self.process
-        for row in rows:
+        # Six histories share the worker's single rate limiter. Its 255-second
+        # LBank budget leaves 45 seconds for final reads and serialization.
+        limit = 6 if lbank_only else 4
+        timeout = 300 if lbank_only else 240
+        deadlines = {}
+        if lbank_only:
+            # A checkpoint can run while other rows are still queued or in flight.
+            retrying = {i for i, row in enumerate(rows) if row.get("lbank_chart_pending")}
+            for row in rows:
+                row["lbank_chart_pending"] = True
+
+        def submit(index):
+            row = rows[index]
             query = {key: row.get(key) for key in ("ticker", "timestamp", "detected_at", "exchange", "action", "market")}
             if start := coin_listing_start(row):
                 query["start_at"] = start
             if lbank_only:
                 query["lbank_only"] = True
+                query["lbank_request_id"] = index
                 if self.lbank_through_ms is not None:
                     query["lbank_through_ms"] = self.lbank_through_ms
             process.stdin.write(json.dumps(query, ensure_ascii=False) + "\n")
-        process.stdin.flush()
-        for row in rows:
-            timer = Timer(240, process.kill)
+            process.stdin.flush()
+            deadlines[index] = monotonic() + timeout
+
+        for index in range(min(limit, len(rows))):
+            submit(index)
+        for received in range(len(rows)):
+            # Fast replies must not continually reset a stuck symbol's deadline.
+            oldest = next(iter(deadlines))
+            timer = Timer(deadlines[oldest] - monotonic(), process.kill)
             timer.start()
             try:
                 line = process.stdout.readline()
@@ -202,16 +224,27 @@ class SignalCharts:
             if not line:
                 raise SignalFeedError(f"Candle Viewer stopped before returning a chart. {SETUP}")
             result = json.loads(line)
-            if isinstance(result, dict) and isinstance(result.get("error"), str):
-                if lbank_only:
-                    # Keep consuming the batch so an outage for one pair doesn't lose other coins.
-                    row["lbank_chart_pending"] = True
-                    yield None
-                    continue
-                raise SignalFeedError(result["error"])
-            if not isinstance(result, dict) or "chart" not in result:
+            if not isinstance(result, dict):
                 raise SignalFeedError("Candle Viewer returned an invalid response.")
-            yield result["chart"]
+            index = result.get("lbank_request_id", oldest)
+            if type(index) is not int or index not in deadlines or (not lbank_only and index != oldest):
+                raise SignalFeedError("Candle Viewer returned an unexpected chart ID.")
+            del deadlines[index]
+            row = rows[index]
+            if isinstance(result.get("error"), str):
+                if not lbank_only:
+                    raise SignalFeedError(result["error"])
+                chart = None  # Keep the error pending without discarding other symbols.
+            elif "chart" in result:
+                chart = result["chart"]
+                if lbank_only and index not in retrying:
+                    row.pop("lbank_chart_pending", None)
+            else:
+                raise SignalFeedError("Candle Viewer returned an invalid response.")
+            # Start the next market before writing or publishing this one.
+            if received + limit < len(rows):
+                submit(received + limit)
+            yield (row, chart) if lbank_only else chart
 
     def attach(self, rows):
         """Only rows with a saved, usable chart receive a key and count as matches."""
@@ -220,7 +253,7 @@ class SignalCharts:
         except (OSError, ValueError) as exc:
             raise SignalFeedError(f"Could not generate or save Candle Viewer charts. {SETUP}") from exc
 
-    def attach_lbank(self, rows):
+    def attach_lbank(self, rows, *, defer=None, on_complete=None):
         """Supplement the final selection without changing which signals made the table."""
         candidates = []
         for row in rows:
@@ -230,16 +263,43 @@ class SignalCharts:
                 row.pop("lbank_chart_pending", None)
             else:
                 candidates.append(row)
+        finished = set()
+
+        def finish(row):
+            finished.add(id(row))
+            if on_complete:
+                on_complete(row)
+
         try:
-            self._attach(candidates, lbank_only=True)
+            self._attach(candidates, lbank_only=True, defer=defer, on_complete=finish)
         except (SignalFeedError, OSError, ValueError):
             # The normal charts remain usable if the optional worker or cache is unavailable.
             for row in candidates:
+                if id(row) in finished:
+                    continue
                 saved = row.get("lbank_chart_key")
                 if not saved or self._lbank_ends.get(saved, 0) < (self.lbank_through_ms or 0):
                     row["lbank_chart_pending"] = True
 
-    def _attach(self, rows, *, lbank_only):
+    def _longer_lbank(self, row, key, legacy):
+        # A duration is part of the digest. Index names once, then inspect only
+        # files for the same action and post ID and verify their full identities.
+        if self._lbank_files is None:
+            self._lbank_files = {}
+            for path in self.directory.glob("lb1-*.json"):
+                self._lbank_files.setdefault(path.stem.rpartition("-")[0], []).append(path)
+        for path in sorted(self._lbank_files.get(key.rpartition("-")[0], ())):
+            if path.stem in (legacy, key):
+                continue
+            chart = _cached(path, row, lbank_only=True)
+            if not chart or _pending(chart) or _lbank_end_ms(chart) < self.lbank_through_ms:
+                continue
+            through = chart.get("lbank_through_ms")
+            if type(through) is int and path.stem == _chart_key(row, lbank_only=True, lbank_through_ms=through):
+                return path.stem, chart
+        return None
+
+    def _attach(self, rows, *, lbank_only, defer=None, on_complete=None):
         key_field = "lbank_chart_key" if lbank_only else "chart_key"
         pending_field = "lbank_chart_pending" if lbank_only else "chart_pending"
         through = self.lbank_through_ms if lbank_only else None
@@ -258,8 +318,10 @@ class SignalCharts:
                         return
                 elif self.lbank_through_ms is None or end >= self.lbank_through_ms:
                     self._lbank_checked.add(key)
-            elif not lbank_only and chart.get("lbank_unavailable"):
-                self._lbank_checked.add(key)
+            elif not lbank_only:
+                self._lbank_ends[key] = 0
+                if chart.get("lbank_unavailable"):
+                    self._lbank_checked.add(key)
             row[key_field] = key
             if _pending(chart):
                 row[pending_field] = True
@@ -271,6 +333,14 @@ class SignalCharts:
             row.pop(key_field, None)
             row.pop(pending_field, None)
             if through:
+                # A deferred worker may not have run the primary lookup itself.
+                primary = row.get("chart_key")
+                if primary and primary not in self._lbank_ends and primary == _chart_key(row):
+                    saved = _cached(self.directory / f"{primary}.json", row, lbank_only=True)
+                    if saved:
+                        self._lbank_ends[primary] = _lbank_end_ms(saved)
+                        if self._lbank_ends[primary] >= through:
+                            continue
                 # Reuse a legacy chart if it reaches the requested exit. A shorter
                 # chart remains available if a fresh lookup cannot extend it.
                 old_key = _chart_key(row, lbank_only=True)
@@ -285,19 +355,32 @@ class SignalCharts:
             # for later prices. Retain the verified series if a refresh misses it.
             if chart and (lbank_only or not _pending(chart)):
                 link(row, key, chart)
+            if through and (not chart or _pending(chart) or self._lbank_ends[key] < through):
+                if longer := self._longer_lbank(row, key, old_key):
+                    link(row, *longer)
+                    continue
             if not chart or _pending(chart):
                 pending.append(row)
-        # Bound concurrent requests even when supplementing a large published table.
-        for i in range(0, len(pending), 4):
-            batch = pending[i:i + 4]
-            charts = self._generate(batch, lbank_only=True) if lbank_only else self._generate(batch)
-            for row, chart in zip(batch, charts, strict=True):
-                if chart is None:
-                    continue
+        if not pending:
+            return
+        if defer:
+            for row in pending:
+                row[pending_field] = True
+            defer(pending)
+            return
+        if lbank_only:
+            results = self._generate(pending, lbank_only=True)
+        else:
+            results = zip(pending, self._generate(pending), strict=True)
+        for row, chart in results:
+            if chart is not None:
                 if not _valid_chart(chart, row) or (lbank_only and not _fine_lbank(chart)):
-                    if lbank_only:
-                        continue
-                    raise SignalFeedError("Candle Viewer returned an invalid chart.")
-                key = _chart_key(row, lbank_only=lbank_only, lbank_through_ms=through)
-                chart = _save(self.directory / f"{key}.json", chart, row, lbank_only=lbank_only)
-                link(row, key, chart)
+                    if not lbank_only:
+                        raise SignalFeedError("Candle Viewer returned an invalid chart.")
+                    row[pending_field] = True
+                else:
+                    key = _chart_key(row, lbank_only=lbank_only, lbank_through_ms=through)
+                    chart = _save(self.directory / f"{key}.json", chart, row, lbank_only=lbank_only)
+                    link(row, key, chart)
+            if on_complete:
+                on_complete(row)

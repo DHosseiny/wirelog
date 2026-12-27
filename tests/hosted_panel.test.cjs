@@ -2,17 +2,19 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {join} = require("node:path");
+const {gzipSync} = require("node:zlib");
 const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "../news_panel/static/hosted.js"), "utf8");
 const config = {repository: "owner/panel", sources: [{id: "tree"}], signal_exchanges: ["Coinbase", "Upbit"]};
 const json = (body, status = 200) => Response.json(body, {status});
 
-function panel(mock, signedIn = true) {
+function panel(mock, signedIn = true, environment = {}) {
   let token = signedIn ? "test-value" : "";
   const context = {
     window: {wirelogAccess: {credential: () => token, disconnect: () => { token = ""; }}},
-    URL, AbortController, setTimeout, clearTimeout, location: {origin: "https://owner.github.io"},
+    URL, AbortController, AbortSignal, Response, structuredClone, DecompressionStream,
+    setTimeout, clearTimeout, location: {origin: "https://owner.github.io"}, ...environment,
     fetch: async (url, options) => {
       assert.equal(token, "test-value", "A locked adapter must not fetch public or authenticated resources");
       if (url === "./wirelog.json") return json(config);
@@ -28,6 +30,28 @@ function panel(mock, signedIn = true) {
   };
   vm.runInNewContext(source, context);
   return context.window.wirelogHosted;
+}
+
+function pollingBrowser() {
+  const saved = new Map(), delays = [];
+  let now = Date.now();
+  const environment = {
+    Date: {now: () => now},
+    localStorage: {
+      getItem: key => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, value),
+      removeItem: key => saved.delete(key),
+    },
+    setTimeout(callback, ms) {
+      // Advance the clock only for poll intervals. Leave the overall timeout dormant.
+      if (ms < 60000) {
+        delays.push(ms);
+        queueMicrotask(() => { now += ms; callback(); });
+      }
+    },
+    clearTimeout() {},
+  };
+  return {saved, delays, environment, advance(ms) { now += ms; }};
 }
 
 test("the locked adapter rejects both reads and writes before a fetch", async () => {
@@ -86,6 +110,177 @@ test("hosted lookups validate and forward independent Coin Listing cursors", asy
   assert.deepEqual(requests.shift(), {count: 193, lbank_through_ms: 86400500});
   await app.request("/api/signals?count=3&before_listing=42&before_coin_listing=12380&after_coin_listing=12393");
   assert.deepEqual(requests, [{count: 3, before_listing: 42, before_coin_listing: 12380, after_coin_listing: 12393}]);
+});
+
+test("signals poll optional checkpoints, report only advances, and wait for the final table", async () => {
+  const {environment, delays} = pollingBrowser();
+  const previews = [], checks = [];
+  const checkpoints = [404, 503, 0, 1, 1, 0, 2, 3];
+  const app = panel(url => {
+    if (url.endsWith("/dispatches")) return json({workflow_run_id: 42});
+    if (url.endsWith("actions/runs/42")) {
+      assert.ok(delays.length < 100);
+      return checkpoints.length ? json({status: "in_progress"}) : json({status: "completed", conclusion: "success"});
+    }
+    if (url.includes("contents/signal-progress/42.json")) {
+      checks.push(environment.Date.now());
+      const done = checkpoints.shift();
+      if (done >= 400) return json({}, done);
+      return json({lbank_progress: {done, total: 3}, rows: [done]});
+    }
+    assert.ok(url.includes("contents/signals/42.json"));
+    return json({rows: ["final"]});
+  }, true, environment);
+  await app.initialize();
+  const result = await app.request("/api/signals?count=3", undefined, "v5", data => {
+    previews.push([data.lbank_progress.done, data.rows[0]]);
+  });
+  assert.deepEqual(previews, [[0, 0], [1, 1], [2, 2]]);
+  assert.equal(checks.length, 8);
+  assert.ok(checks.slice(1).every((time, index) => time - checks[index] >= 45000));
+  assert.ok(delays.includes(5000) && delays.includes(15000));
+  assert.deepEqual(result.rows, ["final"]);
+  assert.equal(result.runId, "42");
+});
+
+test("a failed final archive read can be retried without another workflow", async () => {
+  const {environment} = pollingBrowser();
+  let dispatches = 0, reads = 0;
+  const app = panel(url => {
+    if (url.endsWith("/dispatches")) return json({workflow_run_id: ++dispatches});
+    if (url.endsWith("/actions/runs/1")) return json({status: "completed", conclusion: "success"});
+    assert.ok(url.includes("contents/signals/1.json"));
+    return ++reads === 1 ? json({}, 503) : json({rows: [1]});
+  }, true, environment);
+  await app.initialize();
+  const path = "/api/signals?count=1&lbank_through_ms=86400500";
+  await assert.rejects(app.request(path), /503/);
+  assert.deepEqual((await app.request(path)).rows, [1]);
+  assert.equal(dispatches, 1);
+});
+
+test("reopening an identical active signals request resumes its run, without storing credentials", async () => {
+  const {environment, saved} = pollingBrowser();
+  const path = "/api/signals?count=193&exchange=Upbit&lbank_through_ms=86400500";
+  let dispatches = 0, interrupted = true;
+  const mock = url => {
+    if (url.endsWith("/dispatches")) return json({workflow_run_id: ++dispatches});
+    if (url.endsWith("/actions/runs/1")) {
+      if (interrupted) throw new Error("Offline");
+      return json({status: "completed", conclusion: "success"});
+    }
+    assert.ok(url.includes("contents/signals/1.json"));
+    return json({rows: [1]});
+  };
+  const first = panel(mock, true, environment);
+  await first.initialize();
+  await assert.rejects(first.request(path, undefined, "v5"), /Offline/);
+  assert.equal(saved.size, 1);
+  const [key, value] = [...saved][0];
+  assert.ok(key.includes(config.repository));
+  assert.ok(!value.includes("test-value"));
+  interrupted = false;
+  const reopened = panel(mock, true, environment);
+  await reopened.initialize();
+  assert.equal((await reopened.request(path, undefined, "v5")).runId, "1");
+  assert.equal(dispatches, 1);
+  assert.equal(saved.size, 0);
+});
+
+test("expired runs and different LBank durations cannot hijack a new lookup", async () => {
+  for (const expired of [true, false]) {
+    const {environment, advance} = pollingBrowser();
+    let dispatches = 0;
+    const app = panel(url => {
+      if (url.endsWith("/dispatches")) return json({workflow_run_id: ++dispatches});
+      if (url.endsWith("/actions/runs/1")) throw new Error("Offline");
+      if (url.endsWith("/actions/runs/2")) return json({status: "completed", conclusion: "success"});
+      assert.ok(url.includes("contents/signals/2.json"));
+      return json({rows: []});
+    }, true, environment);
+    await app.initialize();
+    const path = "/api/signals?count=1&lbank_through_ms=";
+    await assert.rejects(app.request(path + "86400500"), /Offline/);
+    if (expired) advance(24 * 3600000);
+    assert.equal((await app.request(path + (expired ? "86400500" : "1200500"))).runId, "2");
+    assert.equal(dispatches, 2);
+  }
+});
+
+const digest = "a".repeat(64);
+const packKeys = ["lb1-listing-10-a", "lb1-listing-11-b"];
+const packedResult = {rows: packKeys.map(lbank_chart_key => ({lbank_chart_key})), chart_packs: {[digest]: packKeys}};
+const packedCharts = Object.fromEntries(packKeys.map((key, index) => [key, {
+  tk: ["A", "B"][index], us: 1796628603000000, mk: {q: 1, tr: {t: [-1, 86400500001], p: [100, index]}},
+}]));
+function compressed(value) {
+  return new Response(gzipSync(JSON.stringify(value)));
+}
+
+for (const from of ["checkpoint", "completed run", "reopened archive"]) {
+  test(`parallel chart reads share one compressed download from a ${from} and keep independent clocks`, async () => {
+    const {environment} = pollingBrowser();
+    let running = from === "checkpoint", downloads = 0, individual = 0;
+    const app = panel(url => {
+      if (url.endsWith("/dispatches")) return json({workflow_run_id: 5});
+      if (url.endsWith("/actions/runs/5")) {
+        return running ? json({status: "in_progress"}) : json({status: "completed", conclusion: "success"});
+      }
+      if (url.includes("contents/signal-progress/5.json")) {
+        running = false;
+        return json({...packedResult, lbank_progress: {done: 2, total: 3}});
+      }
+      if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "5.json"}]});
+      if (url.includes("contents/signals/5.json")) return json(from === "checkpoint" ? {rows: []} : packedResult);
+      if (url.includes(`contents/signal-packs/${digest}.gz`)) {
+        downloads++;
+        return compressed(packedCharts);
+      }
+      individual++;
+      throw new Error("Unexpected request " + url);
+    }, true, environment);
+    await app.initialize();
+    assert.equal(app.chartScope(), config.repository);
+    if (from === "reopened archive") await app.latestSignals();
+    else await app.request("/api/signals?count=2", undefined, "v5", () => {});
+    const [a, b] = await Promise.all(packKeys.map(key => app.signalChart(key, new AbortController().signal)));
+    assert.deepEqual(a, packedCharts[packKeys[0]]);
+    assert.deepEqual(b, packedCharts[packKeys[1]]);
+    a.mk.tr.t[0] = 900;
+    assert.equal((await app.signalChart(packKeys[0])).mk.tr.t[0], -1);
+    assert.equal(downloads, 1);
+    assert.equal(individual, 0);
+    app.disconnect();
+    await assert.rejects(app.signalChart(packKeys[1]), /Sign in with GitHub/);
+  });
+}
+
+test("missing, corrupt or incomplete packs fall back to canonical chart files", async () => {
+  for (const failure of ["404", "gzip", "missing key", "live", "incomplete", "unsupported"]) {
+    let downloads = 0, individual = 0;
+    const key = packKeys[0];
+    const app = panel(url => {
+      if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "5.json"}]});
+      if (url.includes("contents/signals/5.json")) return json(packedResult);
+      if (url.includes("contents/signal-packs/")) {
+        downloads++;
+        if (failure === "404") return json({}, 404);
+        if (failure === "gzip") return new Response("broken");
+        if (failure === "missing key") return compressed({});
+        return compressed({[key]: {mk: {q: 1}, incomplete: failure === "incomplete", encours: failure === "live"}});
+      }
+      const requested = packKeys.find(member => url.includes(`contents/signal-charts/${member}.json`));
+      assert.ok(requested);
+      individual++;
+      return json(packedCharts[requested]);
+    }, true, failure === "unsupported" ? {DecompressionStream: undefined} : {});
+    await app.initialize();
+    await app.latestSignals();
+    assert.deepEqual(await app.signalChart(key), packedCharts[key], failure);
+    assert.deepEqual(await app.signalChart(packKeys[1]), packedCharts[packKeys[1]], failure);
+    assert.equal(downloads, failure === "unsupported" ? 0 : 1);
+    assert.equal(individual, 2);
+  }
 });
 
 test("hosted ticker positions are validated and sent with each lookup", async () => {

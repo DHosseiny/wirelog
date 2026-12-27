@@ -124,9 +124,9 @@ export function makeChart(row, history, now = Date.now()) {
 
 if (import.meta.main) {
   const {readSignalHistory} = await import("./dist/src/candle-viewer/signal-history.js");
-  async function lookup(line) {
+  async function lookup(row) {
     try {
-      const row = JSON.parse(line);
+      if (!row) throw new Error("Invalid signal chart request.");
       const history = await readSignalHistory(row.ticker, signalAnchorMicros(row) / 1000, row.lbank_only === true,
         row.lbank_through_ms);
       return {chart: makeChart(row, history)};
@@ -135,13 +135,30 @@ if (import.meta.main) {
     }
   }
 
-  // Python submits small batches. Start each lookup immediately and reply in input order.
+  // Keep writes serialized even when several large charts finish together.
   let output = Promise.resolve();
-  for await (const line of createInterface({input: process.stdin, crlfDelay: Infinity})) {
-    const pending = lookup(line);
+  function send(result) {
     output = output.then(async () => {
-      if (!process.stdout.write(JSON.stringify(await pending) + "\n")) await once(process.stdout, "drain");
+      if (!process.stdout.write(JSON.stringify(result) + "\n")) await once(process.stdout, "drain");
     });
+    return output;
   }
-  await output;
+  // A tagged LBank response immediately frees a slot for another coin. Other
+  // callers still match responses by position and need the original order.
+  let ordered = Promise.resolve();
+  const active = new Set();
+  for await (const line of createInterface({input: process.stdin, crlfDelay: Infinity})) {
+    let row;
+    try { row = JSON.parse(line); } catch { /* Report a malformed request in its original position. */ }
+    const pending = lookup(row);
+    const id = row?.lbank_request_id;
+    if (row?.lbank_only === true && Number.isSafeInteger(id) && id >= 0) {
+      const reply = pending.then(result => send({...result, lbank_request_id: id}));
+      active.add(reply);
+      reply.then(() => active.delete(reply));
+    } else {
+      ordered = ordered.then(async () => send(await pending));
+    }
+  }
+  await Promise.all([ordered, ...active]);
 }
