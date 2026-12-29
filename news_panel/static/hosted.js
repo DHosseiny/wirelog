@@ -63,6 +63,54 @@ window.wirelogHosted = (() => {
       throw error;
     }
   }
+  // Completed lookups and price files are in the public archive. Use GitHub's
+  // file host for these bulk reads, keeping the token on the API origin only.
+  // The API is authoritative if a file hasn't propagated yet or the file host
+  // is unavailable. Progress checkpoints still go directly to the API.
+  async function signalFile(path, signal, optional = false) {
+    signal.throwIfAborted();
+    credential();
+    const binary = path.endsWith(".gz");
+    const url = `https://raw.githubusercontent.com/${config.repository}/archive/${path}`;
+    const controller = new AbortController();
+    const transfer = AbortSignal.any([signal, controller.signal]);
+    let timer;
+    function watch() {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), 15000);
+    }
+    try {
+      watch();
+      const response = await waitFor(fetch(url, {
+        signal: transfer, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+        cache: binary ? "default" : "no-store",
+      }), transfer);
+      if (response.ok) {
+        // A full-day history can take longer than a short attempt even while
+        // bytes keep arriving. Only abandon a stalled stream or the hard cap.
+        const file = new Response(response.body.pipeThrough(new TransformStream({
+          transform(chunk, output) { watch(); output.enqueue(chunk); },
+        }), {signal: transfer}));
+        const data = await waitFor(binary ? file.arrayBuffer() : file.json(), transfer);
+        credential();
+        if (binary || !(data?.encours || data?.incomplete)) return data;
+      }
+    } catch {
+      signal.throwIfAborted();
+    } finally {
+      clearTimeout(timer);
+    }
+    credential();
+    // Bound a stalled API fallback separately from the entire base-run chain.
+    const read = path.startsWith("signals/") ? downloadSignal(30000, signal) : signal;
+    try {
+      return await waitFor(archive(path, optional, read).then(file =>
+        binary ? file?.arrayBuffer() : file?.json()), read);
+    } catch (error) {
+      if (error?.name !== "TimeoutError" || !path.startsWith("signals/")) throw error;
+      throw new Error("The saved signals table took too long to download. Retry to reopen the completed lookup.");
+    }
+  }
   function disconnect() {
     for (const controller of lookups.values()) controller.abort();
     downloads?.abort();
@@ -70,6 +118,8 @@ window.wirelogHosted = (() => {
     loadingPacks.clear();
     packs.clear();
     chartPacks.clear();
+    requestedKeys = null;
+    sharedDigests = null;
     stagedPackKeys = null;
     packIndex = null;
     cachedRows = null; pending.clear();
@@ -205,8 +255,9 @@ window.wirelogHosted = (() => {
         consecutiveMisses = 0;
         if (run.status === "completed") {
           // A finished workflow can be reopened if its result download stalls.
-          const read = active ? downloadSignal(30000, signal) : signal;
-          const result = await archiveJson(`${kind}/${id}.json`, read, true);
+          const path = `${kind}/${id}.json`;
+          const result = active ? await signalFile(path, downloadSignal(90000, signal), true)
+            : await archiveJson(path, signal, true);
           if (active) active.finish(id);
           if (typeof result?.error === "string") throw new Error(result.error);
           if (run.conclusion !== "success") throw new Error(`The GitHub ${type.name} lookup ended with ${run.conclusion || "a failure"}.`);
@@ -243,7 +294,7 @@ window.wirelogHosted = (() => {
       interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"}, callerSignal);
   }
   const chartPacks = new Map(), packs = new Map(), loadingPacks = new Map();
-  let packIndex, stagedPackKeys, downloads;
+  let packIndex, stagedPackKeys, downloads, requestedKeys, sharedDigests;
   function downloadSignal(ms, parent) {
     parent ??= (downloads ??= new AbortController()).signal;
     return AbortSignal.any([parent, AbortSignal.timeout(ms)]);
@@ -268,8 +319,11 @@ window.wirelogHosted = (() => {
     // which skips reading the result file when the run ID hasn't changed.
     // Stage missing references without fetching anything. A table restored
     // entirely from the browser's price cache will never need this index.
-    if (packIndex || typeof DecompressionStream === "undefined") return;
+    if (typeof DecompressionStream === "undefined") return;
     const keys = rows.flatMap(row => [row.chart_key || row.published_chart_key, row.lbank_chart_key]);
+    requestedKeys = new Set(keys.filter(Boolean));
+    sharedDigests = null;
+    if (packIndex) return;
     const missing = keys.filter(key => key && !chartPacks.has(key));
     stagedPackKeys = missing.length >= 16 ? new Set(missing) : null;
   }
@@ -287,6 +341,7 @@ window.wirelogHosted = (() => {
             chartPacks.set(key, digest);
           }
         }
+        sharedDigests = null;
       }).catch(() => {
         // Use the canonical files now and retry the index on the next table.
         if (packIndex === request) packIndex = null;
@@ -294,17 +349,33 @@ window.wirelogHosted = (() => {
     packIndex = request;
   }
   function registerPacks(result) {
+    sharedDigests = null;
     for (const [digest, keys] of Object.entries(result.chart_packs || {})) {
       if (!/^[a-f0-9]{64}$/.test(digest) || !Array.isArray(keys) || keys.length < 2) continue;
       for (const key of keys) chartPacks.set(key, digest);
     }
     return result;
   }
+  // Filtered tables can need just one ticker in a large, unrelated group.
+  // Count each price file once, including when multiple posts share a chart.
+  function canShare(digest) {
+    if (!requestedKeys || packs.has(digest) || loadingPacks.has(digest)) return true;
+    if (!sharedDigests) {
+      sharedDigests = new Set();
+      const seen = new Set();
+      for (const key of requestedKeys) {
+        const group = chartPacks.get(key);
+        if (!group) continue;
+        if (seen.has(group)) sharedDigests.add(group);
+        seen.add(group);
+      }
+    }
+    return sharedDigests.has(digest);
+  }
   async function unpack(digest, signal) {
-    const response = await archive(`signal-packs/${digest}.gz`, true, signal);
-    if (!response) return null;
     // Distinguish an interrupted transfer from a corrupt immutable file.
-    const bytes = await response.arrayBuffer();
+    const bytes = await signalFile(`signal-packs/${digest}.gz`, signal, true);
+    if (!bytes) return null;
     signal.throwIfAborted();
     try {
       const stream = new Response(bytes).body.pipeThrough(new DecompressionStream("gzip"), {signal});
@@ -316,8 +387,8 @@ window.wirelogHosted = (() => {
   }
   function sharedPack(digest) {
     if (loadingPacks.has(digest)) return loadingPacks.get(digest);
-    // Allow time for a canonical file within the caller's 20s attempt.
-    const signal = downloadSignal(12000);
+    // Reserve time for a canonical file within the caller's 90s attempt.
+    const signal = downloadSignal(60000);
     const request = waitFor(unpack(digest, signal), signal).then(docs => {
       if (loadingPacks.get(digest) !== request) return;
       if (docs) {
@@ -334,7 +405,7 @@ window.wirelogHosted = (() => {
     loadingPacks.set(digest, request);
     return request;
   }
-  async function signalChart(key, signal = downloadSignal(20000)) {
+  async function signalChart(key, signal = downloadSignal(90000)) {
     if (typeof key !== "string" || !/^[a-z0-9-]{1,120}$/.test(key)) throw new Error("Invalid signal chart key.");
     signal.throwIfAborted();
     credential();
@@ -345,7 +416,7 @@ window.wirelogHosted = (() => {
       credential();
     }
     const digest = chartPacks.get(key);
-    if (digest && typeof DecompressionStream !== "undefined") {
+    if (digest && typeof DecompressionStream !== "undefined" && canShare(digest)) {
       let docs = packs.get(digest);
       try {
         docs ??= await waitFor(sharedPack(digest), signal);
@@ -362,14 +433,15 @@ window.wirelogHosted = (() => {
         if (chartPacks.get(key) === digest) chartPacks.delete(key);
       }
     }
-    return archiveJson(`signal-charts/${key}.json`, signal);
+    return signalFile(`signal-charts/${key}.json`, signal);
   }
-  async function latestSignals(currentRunId) {
-    const signal = downloadSignal(30000);
+  async function latestSignals(currentRunId, cachedBase) {
+    const signal = downloadSignal(120000);
     let tree;
     try {
-      const response = await waitFor(github("git/trees/archive:signals", {signal}), signal);
-      tree = (await waitFor(response.json(), signal)).tree;
+      const read = downloadSignal(30000, signal);
+      const response = await waitFor(github("git/trees/archive:signals", {signal: read}), read);
+      tree = (await waitFor(response.json(), read)).tree;
     } catch (error) {
       if (error.status === 404) return null;
       throw error;
@@ -380,7 +452,7 @@ window.wirelogHosted = (() => {
     for (const {path} of files) {
       const runId = path.slice(0, -5);
       if (runId === currentRunId) return null;
-      const result = await archiveJson(`signals/${path}`, signal, true);
+      const result = await signalFile(`signals/${path}`, signal, true);
       if (!Array.isArray(result?.rows)) continue;
       registerPacks(result);
       if (!result.query?.base_run) return {...result, runId};
@@ -392,7 +464,9 @@ window.wirelogHosted = (() => {
         const base = query.base_run;
         if (!numericId(base) || seen.has(base)) break;
         seen.add(base);
-        const page = await archiveJson(`signals/${base}.json`, signal, true);
+        const rows = result.query.cached_count && query.cached_count && cachedBase?.(query);
+        if (Array.isArray(rows)) return {...result, rows: pages.concat([rows]).reverse().flat(), runId};
+        const page = await signalFile(`signals/${base}.json`, signal, true);
         if (!Array.isArray(page?.rows) || !page.query ||
             (page.query.include_missing_charts ?? true) !== (query.include_missing_charts ?? true) ||
             ["schema", "exchange", "market", "action", "ticker_count", "ticker_limit"].some(key => page.query[key] !== query[key])) break;

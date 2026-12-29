@@ -13,12 +13,21 @@ function panel(mock, signedIn = true, environment = {}) {
   let token = signedIn ? "test-value" : "";
   const context = {
     window: {wirelogAccess: {credential: () => token, disconnect: () => { token = ""; }}},
-    URL, AbortController, AbortSignal, Response, structuredClone, DecompressionStream,
+    URL, AbortController, AbortSignal, Response, structuredClone, DecompressionStream, TransformStream,
     setTimeout, clearTimeout, location: {origin: "https://owner.github.io"}, ...environment,
     fetch: async (url, options) => {
       assert.equal(token, "test-value", "A locked adapter must not fetch public or authenticated resources");
       if (url === "./wirelog.json") return json(config);
       const parsed = new URL(url);
+      if (parsed.origin === "https://raw.githubusercontent.com") {
+        assert.ok(parsed.pathname.startsWith("/owner/panel/archive/"));
+        assert.equal(options.credentials, "omit");
+        assert.equal(options.referrerPolicy, "no-referrer");
+        assert.equal(options.redirect, "error");
+        assert.equal(options.headers, undefined);
+        // Most adapter tests exercise the authenticated API fallback.
+        return environment.rawFile?.(parsed.pathname.split("/archive/")[1], options) ?? json({}, 404);
+      }
       assert.equal(parsed.origin, "https://api.github.com");
       assert.ok(parsed.pathname.startsWith("/repos/owner/panel/"));
       if (parsed.pathname.includes("/contents/")) assert.equal(parsed.search, "?ref=archive");
@@ -225,6 +234,82 @@ function compressed(value) {
   return new Response(gzipSync(JSON.stringify(value)));
 }
 
+test("public file reads load the Multi table and skip packs with a single selected ticker", async () => {
+  const reads = [];
+  const app = panel(url => {
+    assert.ok(url.includes("git/trees/"));
+    return json({tree: [{type: "blob", path: "5.json"}]});
+  }, true, {rawFile(path) {
+    reads.push(path);
+    if (path === "signals/5.json") return json(packedResult);
+    if (path === `signal-packs/${digest}.gz`) return compressed(packedCharts);
+    return json(packedCharts[packKeys[0]]);
+  }});
+  await app.initialize();
+  const {rows} = await app.latestSignals();
+  app.prepareChartPacks([rows[0], rows[0]]);
+  assert.deepEqual(await app.signalChart(packKeys[0]), packedCharts[packKeys[0]]);
+  app.prepareChartPacks(rows);
+  assert.deepEqual(await Promise.all(packKeys.map(key => app.signalChart(key))), Object.values(packedCharts));
+  assert.deepEqual(reads, ["signals/5.json", `signal-charts/${packKeys[0]}.json`, `signal-packs/${digest}.gz`]);
+});
+
+test("only inactivity triggers the API fallback during a slow public download", async () => {
+  const chunks = new TextEncoder();
+  const timers = new Set();
+  let stream, apiReads = 0, signal;
+  const app = panel(() => {
+    apiReads++;
+    return json({from: "API"});
+  }, true, {
+    setTimeout(callback, delay) {
+      assert.equal(delay, 15000);
+      timers.add(callback);
+      return callback;
+    },
+    clearTimeout(callback) { timers.delete(callback); },
+    rawFile(path, options) {
+      signal = options.signal;
+      return new Response(new ReadableStream({start(controller) { stream = controller; }}));
+    },
+  });
+  await app.initialize();
+  const read = app.signalChart("cb1-example");
+  const [first] = timers;
+  stream.enqueue(chunks.encode('{"from":'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timers.size, 1);
+  assert.ok(!timers.has(first), "receiving price data resets the idle timer");
+  stream.enqueue(chunks.encode('"archive"}'));
+  stream.close();
+  assert.deepEqual(await read, {from: "archive"});
+  assert.equal(timers.size, 0);
+  assert.equal(apiReads, 0);
+  const stalled = app.signalChart("cb1-other");
+  await new Promise(resolve => setImmediate(resolve));
+  const [expire] = timers;
+  expire();
+  assert.deepEqual(await stalled, {from: "API"});
+  assert.equal(signal.aborted, true);
+  assert.equal(apiReads, 1);
+  assert.equal(timers.size, 0);
+});
+
+test("a saved base ends the archive walk while preserving the order of subsequent patches", async () => {
+  const query = {action: "Listing", ticker_count: "multi", count: 950, cached_count: 157};
+  const app = panel(url => {
+    if (url.includes("git/trees/")) return json({tree: [{type: "blob", path: "7.json"}]});
+    if (url.includes("signals/7.json")) return json({rows: [7], query: {...query, base_run: "6"}});
+    if (url.includes("signals/6.json")) return json({rows: [6], query: {...query, base_run: "5"}});
+    assert.fail("Already have the base table");
+  });
+  await app.initialize();
+  const result = await app.latestSignals("5", spec => spec.base_run === "5" ? [4, 5] : null);
+  assert.deepEqual(Array.from(result.rows), [4, 5, 6, 7]);
+  assert.equal(result.runId, "7");
+  assert.equal(result.query.count, 950);
+});
+
 function downloadClock() {
   const timers = new Map();
   return {
@@ -295,11 +380,15 @@ test("the five decoded pack limit never evicts a still-running download", async 
 test("timed out and interrupted packs fall back once and can be downloaded again", async () => {
   for (const failure of ["stalled", "503", "stream"]) {
     const clock = downloadClock();
+    const started = Promise.withResolvers();
     let downloads = 0, individual = 0;
     const app = await openPackedTable(url => {
       if (url.includes(`signal-packs/${digest}.gz`)) {
         if (++downloads > 1) return compressed(packedCharts);
-        if (failure === "stalled") return new Promise(() => {});
+        if (failure === "stalled") {
+          started.resolve();
+          return new Promise(() => {});
+        }
         if (failure === "503") return json({}, 503);
         return new Response(new ReadableStream({start(controller) { controller.error(new Error("Transfer stopped")); }}));
       }
@@ -308,7 +397,10 @@ test("timed out and interrupted packs fall back once and can be downloaded again
       return json(packedCharts[packKeys[0]]);
     }, clock.environment);
     const read = app.signalChart(packKeys[0]);
-    if (failure === "stalled") clock.expire(12000);
+    if (failure === "stalled") {
+      await started.promise;
+      clock.expire(60000);
+    }
     assert.deepEqual(await read, packedCharts[packKeys[0]]);
     assert.deepEqual(await app.signalChart(packKeys[1]), packedCharts[packKeys[1]]);
     assert.deepEqual([downloads, individual], [2, 1], failure);

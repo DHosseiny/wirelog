@@ -598,10 +598,10 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const scope = chartScope();
     let preparationMs = 0;
 
-    async function readChart(signal, read) {
+    async function readChart(signal, read, archived = false) {
       // Also bound the wait for shared promises and decoding, which may not
       // observe the fetch signal themselves. Always release the queue slot.
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(archived && window.wirelogHosted ? 90000 : 20000)]);
       deadline.throwIfAborted();
       let abort;
       const expired = new Promise((_, reject) => {
@@ -633,7 +633,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       // If the archived copy is missing or damaged we can still use the original.
       if (publishedKey) {
         try {
-          const doc = await readChart(signal, deadline => savedChart(publishedKey, deadline));
+          const doc = await readChart(signal, deadline => savedChart(publishedKey, deadline), true);
           if (validPublishedChart(doc, ticker)) return doc;
         } catch { signal.throwIfAborted(); }
       }
@@ -651,7 +651,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
             const doc = await response.json();
             if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("Invalid CryptoListing.ws data.");
             return doc;
-          });
+          }, slug.startsWith("viewer-"));
         } catch (error) {
           signal.throwIfAborted();
           if (attempt === 2 || (error?.status >= 400 && error.status < 500 && error.status !== 408)) throw error;

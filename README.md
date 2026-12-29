@@ -40,6 +40,8 @@ Once calculations finish, Wirelog also saves all six interactive portfolio chart
 
 Changing filters reuses each coin’s returns, take-profit results and trailing stops. Wirelog combines them for the visible rows and keeps downloads in progress for coins that still match. The browser remembers the latest calculation window for each price history. Changing the entry delay or duration requires new calculations. A replaced price file affects only the results that use it.
 
+Large tables show the first 40 rows immediately and add more as you scroll. Charts and peak summaries use the entire filtered selection, including rows you haven’t scrolled to yet. **Preliminary** charts update as price histories arrive. If a download fails, choose **Retry failed downloads** above the affected chart. This retries only the failed price files for that comparison.
+
 The local panel and each hosted repository have separate caches. If browser storage is full, disabled or cleared, Wirelog downloads missing data as needed.
 
 For **Coin Listing**, **Signal start** shows the earlier of the linked announcement’s original publication time and the Telegram post time. The source appears below the time. Wirelog reuses a saved publication time for the same announcement URL when a lookup fails. If it cannot verify a publication time, it uses Telegram. The local app keeps verified times in `signal-charts/announcement-times.sqlite3`.

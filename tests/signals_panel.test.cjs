@@ -61,7 +61,8 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
       if (!fields.has(id)) {
         const element = {id, dataset: {}, classList: {toggle() {}}, parentElement: {}};
         if (id === "signal-include-missing-charts") element.type = "checkbox";
-        if (id.startsWith("signal-chart-")) {
+        if (/^signal-chart-\d+$/.test(id)) {
+          if (!fields.get("signals-results")?.markup?.includes(`id="${id}"`)) return null;
           const container = {dataset: {}, replaceChildren(...children) { this.children = children; }};
           const metrics = Array.from({length: 9}, () => ({dataset: {state: "loading"}}));
           Object.assign(element, {hidden: true, querySelector: () => container, previousElementSibling: {
@@ -73,7 +74,15 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
             get() { return this.markup; },
             set(value) {
               this.markup = value;
+              if (scroller) scroller.isConnected = false;
               scroller = new EventTarget();
+              scroller.isConnected = true;
+              scroller.querySelector = selector => selector === "tbody" ? {
+                insertAdjacentHTML: (where, html) => {
+                  assert.equal(where, "beforeend");
+                  this.markup = this.markup.replace("</tbody>", html + "</tbody>");
+                },
+              } : null;
               for (const key of fields.keys()) if (key.startsWith("signal-chart-")) fields.delete(key);
               for (const [, name, text] of value.matchAll(/id="(signal-peak-(?:(?:10s|1m|1h|24h)-)?(?:median|count|profit))">([^<]+)</g)) {
                 document.getElementById(name).textContent = text;
@@ -101,6 +110,9 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
   });
   if (caches) {
     window.caches = caches;
+    // The test clock suppresses timers. Let a slow prepareChart slice yield
+    // and resume even when a busy test machine crosses the 8 ms threshold.
+    window.scheduler = {yield: async () => {}};
     Object.assign(context, {Response, AbortSignal});
     vm.runInContext(readFileSync(join(__dirname, "../news_panel/static/signal-cache.js"), "utf8"), context);
   }
@@ -278,6 +290,23 @@ for (const hosted of [false, true]) {
     assert.equal(other.preloads.length, 0);
   });
 }
+
+test("a hosted refresh can reuse only a complete matching archive base for the requested filters", async () => {
+  const options = {repository: "owner/repo", localStore: new Map()};
+  const panel = await openPanel(true, new Map(), async () => ({rows: [row], runId: "12"}), undefined, undefined, options);
+  panel.change("signal-ticker-count", "multi");
+  panel.document.getElementById("signal-count").value = "950";
+  await panel.submit();
+  let base;
+  await openPanel(true, new Map(), assert.fail, undefined, undefined, {...options,
+    latestSignals: async (_, lookup) => { base = lookup; return null; }});
+  const spec = {base_run: "12", cached_count: 1, schema: panel.schema, action: "Listing", ticker_count: "multi"};
+  assert.equal(base(spec)[0].id, row.id);
+  for (const mismatch of [{base_run: "11"}, {cached_count: 2}, {schema: "other"}, {ticker_count: "single"},
+      {ticker_limit: 1}, {action: "Delisting"}, {exchange: "Upbit"}, {include_missing_charts: false}]) {
+    assert.equal(base({...spec, ...mismatch}), undefined);
+  }
+});
 
 test("a local tab keeps its view settings when the full lookup is restored", async () => {
   const options = {localStore: fullStorage(), signalCache: signalBackup()}, storage = new Map();
@@ -1107,6 +1136,7 @@ test("unfinished LBank histories show a cached preview and recheck prices before
   assert.equal(extra.length, 1);
   const summary = reopened.document.getElementById("signal-lbank-profit-summary");
   assert.match(summary.textContent, /Saved preview/);
+  assert.match(reopened.document.getElementById("signal-chart-progress").textContent, /Refreshing saved charts.*0 of 1/);
   assert.equal(reopened.profitCharts.at(-1).points[1].profit, -0.2);
   ready.resolve();
   await flush();
@@ -1220,6 +1250,112 @@ test("each profit chart is followed by the same calculation using only eligible 
     assert.match(field("signal-lbank-" + chart + "-summary").textContent, /No displayed coins.*LBank/);
   }
   assert.equal(latest(panel.profitCharts, "profit").points[1].tradeCount, 0);
+});
+
+test("all-exchange multi listings preview full-day primary charts in batches and save only the settled results", async () => {
+  const rows = Array.from({length: 157}, (_, i) => ({...row, id: 1000 - i, ticker: "TOKEN" + i,
+    exchange: i % 2 ? "Binance" : "Upbit", ticker_position: 1,
+    lbank_miss_key: "lbm1-listing-" + (1000 - i) + "-" + "a".repeat(24)}));
+  const timers = new Map(), signalCache = signalBackup(), repository = "owner/repo";
+  const prices = async gain => preloadMeasurement({mk: {q: 1, tr: {
+    t: [-100000, 1100000, 86400000000], p: [100, gain, 0],
+  }}});
+  const first = await prices(20), last = await prices(-10);
+  const panel = await openPanel(true, new Map(), async path => {
+    assert.deepEqual(Object.fromEntries(new URL(path, "https://example.test").searchParams),
+      {action: "Listing", ticker_count: "multi", ticker_limit: "1", count: "950", lbank_through_ms: "86400500"});
+    return {rows, runId: "123"};
+  }, undefined, undefined, {repository, signalCache, timing: {
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+  }});
+  const field = id => panel.document.getElementById("signal-" + id);
+  field("count").value = "950";
+  panel.change("signal-ticker-count", "multi");
+  panel.change("signal-ticker-limit", "1");
+  panel.input({id: "signal-duration", valueAsNumber: 1440, validity: {valid: true}});
+  await panel.submit();
+  const {report} = panel.preloads[0];
+  report(0, first);
+  for (let i = 1; i < 155; i++) report(i, null);
+  assert.equal(timers.size, 1, "fast disk reads share one preview");
+  const [preview] = timers.keys();
+  preview();
+  await flush();
+  assert.equal(panel.profitCharts.length, 1);
+  assert.equal(panel.profitCharts[0].points.length, 86401);
+  assert.deepEqual({...panel.profitCharts[0].points.at(-1)}, {tradeCount: 1, profit: 0.2});
+  assert.equal(panel.tpCharts[0].points[100].tradeCount, 1);
+  assert.equal(panel.trailingCharts[0].points[50].tradeCount, 1);
+  assert.match(field("chart-progress").textContent, /155 of 157 rows checked/);
+  for (const kind of ["profit", "tp", "trailing"]) {
+    assert.match(field(kind + "-progress").textContent, /Preliminary.*155 of 157 rows checked/);
+    assert.equal(field(kind + "-retry").hidden, true);
+  }
+  assert.equal(await signalCache.get(repository, "signals-plots-v1"), null);
+  report(155, first);
+  assert.equal(panel.profitCharts.length, 1, "keep the preview visible until the next batch");
+  assert.match(field("tp-progress").textContent, /156 of 157/);
+  report(156, last);
+  await flush();
+  assert.equal(timers.size, 0);
+  assert.equal(panel.profitCharts.length, 2);
+  assert.equal(panel.profitCharts.at(-1).points.at(-1).tradeCount, 3);
+  assert.ok(Math.abs(panel.profitCharts.at(-1).points.at(-1).profit - 0.1) < 1e-12);
+  assert.equal(panel.tpCharts.at(-1).points[100].tradeCount, 3);
+  assert.equal(panel.trailingCharts.at(-1).points[50].tradeCount, 3);
+  assert.match(field("profit-summary").textContent, /3 of 157 signals/);
+  assert.equal(field("profit-progress").textContent, "");
+  assert.equal(field("chart-progress").hidden, true);
+  const saved = await signalCache.get(repository, "signals-plots-v1");
+  assert.equal(saved.groups[0].profit.at(-1).tradeCount, 3);
+});
+
+test("primary retries include LBank misses and leave separate failed or successful LBank downloads alone", async () => {
+  const rows = [
+    {...row, lbank_chart_key: "lb1-listing-42"},
+    {...row, id: 41, ticker: "SECOND", lbank_miss_key: "lbm1-listing-41-" + "a".repeat(24)},
+    {...row, id: 40, ticker: "THIRD", lbank_chart_key: "lb1-listing-40"},
+  ];
+  const prices = {peakTimes: {}, profitAt: () => 0.1, shadowCandles: () => [],
+    takeProfitWindow: () => ({peakProfit: 0.1, timeoutProfit: 0.1})};
+  const extra = [];
+  let retry = false;
+  const panel = await openPanel(true, new Map(), async () => ({rows, runId: "123"}), (item, report) => {
+    if (item.id === 40 || retry) report(prices);
+    else report(null, true);
+  }, undefined, {async preloadLbank(items, signal, report) {
+    extra.push(Array.from(items, item => item.id));
+    items.forEach((item, i) => item.id === 40 && !retry ? report(i, null, true) : report(i, prices));
+  }});
+  const field = id => panel.document.getElementById("signal-" + id);
+  const clickRetry = retryDownloads => {
+    const button = {dataset: {retryDownloads}, closest: selector => selector === "button" ? button : null};
+    return panel.click(button);
+  };
+  field("count").value = "3";
+  await panel.submit();
+  await flush();
+  assert.match(panel.document.getElementById("signals-results").innerHTML, /data-retry-downloads="primary"/);
+  assert.match(field("tp-progress").textContent, /2 chart downloads failed/);
+  assert.equal(field("trailing-retry").hidden, false);
+  assert.match(field("lbank-tp-progress").textContent, /1 chart download failed/);
+  const originalLbank = panel.profitCharts.findLast(c => c.container.id === "signal-lbank-profit-plot");
+  retry = true;
+  await clickRetry("primary");
+  await flush();
+  assert.deepEqual(Array.from(panel.preloads[1].rows, item => item.id), [42, 41]);
+  assert.deepEqual(extra, [[42, 40]]);
+  assert.equal(field("profit-progress").textContent, "");
+  assert.equal(field("trailing-retry").hidden, true);
+  assert.match(field("profit-summary").textContent, /3 of 3 signals/);
+  assert.equal(panel.profitCharts.findLast(c => c.container.id === "signal-lbank-profit-plot"), originalLbank);
+  assert.equal(field("lbank-trailing-retry").hidden, false);
+  await clickRetry("");
+  await flush();
+  assert.deepEqual(extra, [[42, 40], [40]]);
+  assert.equal(panel.preloads.length, 2);
+  assert.equal(field("lbank-trailing-progress").textContent, "");
+  assert.equal(field("lbank-trailing-retry").hidden, true);
 });
 
 test("full-day LBank charts show usable downloads while a slow market waits, and retry only failed files", async () => {
@@ -2215,10 +2351,21 @@ test("scrolling past missing charts neither mounts frames nor recalculates the p
   assert.ok(initialLookups > 0);
 
   const scroller = field("signals-results").querySelector(".signal-scroll");
-  for (const top of [600, 1500, 3300, 0]) {
-    scroller.scrollTop = top;
-    scroller.dispatchEvent(new Event("scroll"));
-  }
+  assert.ok(field("signal-chart-39"));
+  assert.equal(field("signal-chart-40"), null);
+  Object.assign(scroller, {scrollTop: 600, clientHeight: 500, scrollHeight: 4000});
+  scroller.dispatchEvent(new Event("scroll"));
+  assert.equal(field("signal-chart-40"), null);
+  scroller.scrollTop = 3300;
+  scroller.dispatchEvent(new Event("scroll"));
+  assert.ok(field("signal-chart-79").previousElementSibling.querySelectorAll(".signal-metric")
+    .every(cell => cell.dataset.state === "unavailable"), "already checked rows should not still say loading");
+  assert.equal(field("signal-chart-80"), null);
+  const focus = new Event("focusin", {bubbles: true});
+  Object.defineProperty(focus, "target", {value: {closest: () => ({nextElementSibling: field("signal-chart-79")})}});
+  scroller.dispatchEvent(focus);
+  assert.ok(field("signal-chart-83"));
+  assert.equal(field("signal-chart-84"), null);
   await flush();
   assert.equal(panel.preloads.length, 1);
   assert.equal(panel.mounts.length, 0);

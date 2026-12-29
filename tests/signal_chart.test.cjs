@@ -1222,7 +1222,7 @@ test("a hung chart releases its slot after bounded retries and a failed file can
   const timers = [];
   const {api, window, controller} = renderer(assert.fail, undefined, {
     AbortSignal: {any: signals => AbortSignal.any(signals), timeout(ms) {
-      assert.equal(ms, 20000);
+      assert.equal(ms, 90000);
       const timer = new AbortController();
       timers.push(timer);
       return timer.signal;
