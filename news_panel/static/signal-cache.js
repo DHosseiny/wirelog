@@ -5,6 +5,7 @@
 window.wirelogSignalCache = (() => {
   const root = new URL("./.signal-data/", document.currentScript.src);
   let opening, disabled = false, full = false;
+  const histories = new WeakMap(), trades = new WeakMap();
 
   function available() {
     try { return !disabled && Boolean(window.caches); }
@@ -44,11 +45,13 @@ window.wirelogSignalCache = (() => {
     return access(scope, key, async (cache, url) => {
       const response = await cache.match(url);
       if (!response) return null;
-      if (response.headers.get("X-Wirelog-Format") === "gzip") {
-        const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
-        return new Response(stream).json();
+      const payload = response.headers.get("X-Wirelog-Format") === "gzip"
+        ? new Response(response.body.pipeThrough(new DecompressionStream("gzip"))) : response;
+      const value = await payload.json();
+      if (key.startsWith("chart/") && value && typeof value === "object") {
+        histories.set(value, {scope, key, revision: response.headers.get("X-Wirelog-Revision") || "original"});
       }
-      return response.json();
+      return value;
     });
   }
 
@@ -61,7 +64,12 @@ window.wirelogSignalCache = (() => {
         const stream = response.body.pipeThrough(new CompressionStream("gzip"));
         response = new Response(stream, {headers: {"X-Wirelog-Format": "gzip"}});
       }
+      // Replacing a file under the same name must invalidate all results
+      // derived from its old contents, including other announcement clocks.
+      const revision = key.startsWith("chart/") ? Date.now() + "-" + Math.random() : null;
+      if (revision) response.headers.set("X-Wirelog-Revision", revision);
       await cache.put(url, response);
+      if (revision) histories.set(value, {scope, key, revision, fresh: true});
       return true;
     }));
   }
@@ -70,5 +78,18 @@ window.wirelogSignalCache = (() => {
     return access(scope, key, (cache, url) => cache.delete(url));
   }
 
-  return {available, get, put, remove};
+  async function bindTrades(document, view, measurement) {
+    const history = histories.get(document);
+    if (!history || !measurement) return;
+    const {scope, revision, fresh} = history;
+    history.fresh = false;
+    async function bind(chart, kind) {
+      const key = "trade-v1/" + JSON.stringify([history.key, view, kind]);
+      const saved = fresh ? null : await get(scope, key);
+      trades.set(chart, {scope, key, revision, saved: saved?.revision === revision ? saved : null});
+    }
+    await Promise.all([bind(measurement, "main"), measurement.lbank && bind(measurement.lbank, "lbank")]);
+  }
+
+  return {available, get, put, remove, bindTrades, tradeStore: chart => trades.get(chart)};
 })();

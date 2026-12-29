@@ -69,7 +69,7 @@ function renderer(readPublic, readLocal, timing = {}) {
   const container = {dataset: {}, replaceChildren(child) { this.child = child; }};
   const calls = [];
   vm.runInNewContext(script, {
-    URL, TextEncoder, window, AbortSignal, setTimeout, clearTimeout, Response, CompressionStream, DecompressionStream, ...timing,
+    URL, TextEncoder, window, AbortController, AbortSignal, setTimeout, clearTimeout, Response, CompressionStream, DecompressionStream, ...timing,
     document: {
       currentScript: {src: "https://example.test/project/static/signal-chart.js"},
       createElement(tag) { assert.equal(tag, "iframe"); return frame; },
@@ -1093,6 +1093,129 @@ test("LBank downloads start alongside a long list of archived primary charts", a
   controller.abort();
   await Promise.all([primary, supplements]);
   assert.equal(reads.length, 5);
+});
+
+test("a filter transfers overlapping primary and LBank work and drops hidden downloads and queued rows", async () => {
+  const {api, window, controller} = renderer(assert.fail);
+  const reads = [], prior = [], received = [];
+  window.wirelogHosted = {signalChart: (key, signal) => new Promise(resolve => {
+    reads.push({key, signal, finish() { this.done = true; resolve(structuredClone(savedChart)); }});
+  })};
+  const rows = Array.from({length: 6}, (_, i) => ({...coinbase, chart_key: "cb1-" + i, lbank_chart_key: "lb1-" + i}));
+  const old = [
+    api.preload(rows.slice(0, 2), controller.signal, i => prior.push(i)),
+    api.preloadLbank(rows.slice(0, 5), controller.signal, i => prior.push(i)),
+    api.preload(rows.slice(2, 5), controller.signal, i => prior.push(i)),
+  ];
+  assert.deepEqual(reads.map(r => r.key), ["cb1-0", "cb1-1", "lb1-0"]);
+  const next = new AbortController();
+  const visible = [rows[3], rows[0], rows[5]];
+  api.retainRows(visible, controller.signal, next.signal);
+  controller.abort();
+  const report = kind => (i, data, failed) => received.push([kind, i, data?.profitAt(86400500, 500), failed]);
+  const primary = api.preload(visible, next.signal, report("main"));
+  const extra = api.preloadLbank(visible, next.signal, report("extra"));
+  assert.deepEqual(reads.map(r => r.signal.aborted), [false, true, false]);
+  await nextTurn();
+  while (reads.some(r => !r.done && !r.signal.aborted)) {
+    for (const read of reads) if (!read.done && !read.signal.aborted) read.finish();
+    await nextTurn();
+  }
+  await Promise.all([...old, primary, extra]);
+  assert.deepEqual(prior, []);
+  assert.deepEqual(reads.map(r => r.key).sort(), ["cb1-0", "cb1-1", "cb1-3", "cb1-5", "lb1-0", "lb1-3", "lb1-5"]);
+  assert.deepEqual(received.sort(), ["extra", "main"].flatMap(kind => [0, 1, 2].map(i => [kind, i, 0.25, false])));
+  next.abort();
+});
+
+test("a retained disk request can miss once and navigation still aborts the shared network request", async () => {
+  const {api, window, controller} = renderer(assert.fail);
+  let release, reads = 0;
+  window.wirelogSignalCache = {
+    available: () => true,
+    get: () => new Promise(resolve => { reads++; release = resolve; }),
+  };
+  const active = [];
+  window.wirelogHosted = {signalChart: (_, signal) => new Promise(() => active.push(signal))};
+  const first = api.preload([coinbase], controller.signal, assert.fail);
+  const second = new AbortController();
+  api.retainRows([coinbase], controller.signal, second.signal);
+  controller.abort();
+  const work = api.preload([coinbase], second.signal, assert.fail);
+  assert.equal(reads, 1);
+  release(null);
+  await nextTurn();
+  assert.equal(active.length, 1);
+  const third = new AbortController();
+  api.retainRows([coinbase], second.signal, third.signal);
+  second.abort();
+  const last = api.preload([coinbase], third.signal, assert.fail);
+  assert.equal(active[0].aborted, false);
+  third.abort();
+  await Promise.all([first, work, last]);
+  assert.equal(active[0].aborted, true);
+  assert.equal(reads, 1);
+});
+
+test("a pending LBank file shared during a preparation yield can still be refreshed when finished", async () => {
+  let time = 0, release;
+  const {api, window, controller} = renderer(assert.fail, undefined, {
+    Date: class extends Date { static now() { return time += 10; } },
+  });
+  window.scheduler = {yield: () => new Promise(resolve => { release = resolve; })};
+  const rows = ["a", "b"].map(id => ({...coinbase, lbank_chart_key: "lb1-" + id, lbank_chart_pending: true}));
+  const reads = [], prior = [], received = [];
+  window.wirelogHosted = {signalChart: async key => { reads.push(key); return structuredClone(savedChart); }};
+  const first = api.preloadLbank(rows, controller.signal, i => prior.push(i));
+  await nextTurn();
+  assert.deepEqual(prior, [0]);
+  const next = new AbortController();
+  api.retainRows([rows[1]], controller.signal, next.signal);
+  controller.abort();
+  const second = api.preloadLbank([rows[1]], next.signal, (_, data) => received.push(data.profitAt(86400500, 500)));
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(prior, [0]);
+  assert.deepEqual(received, [0.25]);
+  assert.deepEqual(reads, ["lb1-a", "lb1-b"]);
+  window.scheduler = null;
+  await api.preloadLbank([rows[1]], next.signal);
+  assert.deepEqual(reads, ["lb1-a", "lb1-b", "lb1-b"]);
+  next.abort();
+});
+
+test("a matching row from another repository cannot inherit an active chart request", async () => {
+  const {api, window, controller} = renderer(assert.fail);
+  const active = [];
+  let repository = "owner/first";
+  window.wirelogHosted = {chartScope: () => repository, signalChart: (_, signal) => {
+    active.push(signal);
+    return new Promise(() => {});
+  }};
+  const first = api.preload([coinbase], controller.signal);
+  const next = new AbortController();
+  repository = "owner/second";
+  api.retainRows([coinbase], controller.signal, next.signal);
+  controller.abort();
+  const second = api.preload([coinbase], next.signal);
+  assert.deepEqual(active.map(signal => signal.aborted), [true, false]);
+  next.abort();
+  await Promise.all([first, second]);
+});
+
+test("a hidden live primary file is released even when the same filter is restored later", async () => {
+  const {api, window, controller} = renderer(assert.fail);
+  let calls = 0;
+  window.wirelogHosted = {signalChart: async () => ({...savedChart, encours: ++calls === 1})};
+  await api.preload([coinbase], controller.signal);
+  const hidden = new AbortController(), shown = new AbortController();
+  api.retainRows([], controller.signal, hidden.signal);
+  controller.abort();
+  api.retainRows([coinbase], hidden.signal, shown.signal);
+  hidden.abort();
+  await api.preload([coinbase], shown.signal);
+  assert.equal(calls, 2);
+  shown.abort();
 });
 
 test("a hung chart releases its slot after bounded retries and a failed file can be reloaded in place", async () => {

@@ -36,7 +36,9 @@ Wirelog saves the price histories for published CryptoListing.ws charts, Candle 
 
 After a successful load, Wirelog saves the latest Signals table, filters, calculation settings and refresh positions in your browser. It saves each complete price history at its original resolution, including the full 24 hours of LBank data plus the entry delay. The hosted panel still requires sign-in and checks for newer results.
 
-Once calculations finish, Wirelog also saves all six interactive portfolio charts, peak summaries and row metrics. Reopening the same table with the same settings restores every chart point and trade count without reading the price histories again. If a history is still being collected, Wirelog labels the saved charts as a preview while it checks for updates. Changing a calculation setting rebuilds the affected charts from the underlying prices.
+Once calculations finish, Wirelog also saves all six interactive portfolio charts, peak summaries and row metrics. Reopening the same table with the same settings restores every chart point and trade count without reading the price histories again. If a history is still being collected, Wirelog labels the saved charts as a preview while it checks for updates.
+
+Changing filters reuses each coin’s returns, take-profit results and trailing stops. Wirelog combines them for the visible rows and keeps downloads in progress for coins that still match. The browser remembers the latest calculation window for each price history. Changing the entry delay or duration requires new calculations. A replaced price file affects only the results that use it.
 
 The local panel and each hosted repository have separate caches. If browser storage is full, disabled or cleared, Wirelog downloads missing data as needed.
 

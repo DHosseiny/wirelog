@@ -584,17 +584,21 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       !(doc.min_entry_ms > 1000) && Boolean(doc.mk.a?.s?.length || (!doc.mk.trcut && doc.mk.tr?.t?.length));
   }
 
+  function chartScope() {
+    const repository = window.wirelogHosted?.chartScope?.();
+    return typeof repository === "string" ? repository.toLowerCase() : window.wirelogHosted ? "hosted" : "local";
+  }
+
   function chartSession(signal) {
     const charts = new Map();
     const hostQueue = () => ({running: 0, queue: [], supplements: [], nextLbank: true});
     const disk = hostQueue(), published = hostQueue(), archive = hostQueue();
     const hosts = [disk, published, archive];
     const cache = window.wirelogSignalCache?.available() ? window.wirelogSignalCache : null;
-    const repository = window.wirelogHosted?.chartScope?.();
-    const scope = typeof repository === "string" ? repository.toLowerCase() : window.wirelogHosted ? "hosted" : "local";
+    const scope = chartScope();
     let preparationMs = 0;
 
-    async function readChart(read) {
+    async function readChart(signal, read) {
       // Also bound the wait for shared promises and decoding, which may not
       // observe the fetch signal themselves. Always release the queue slot.
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
@@ -608,7 +612,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       finally { deadline.removeEventListener("abort", abort); }
     }
 
-    async function prepare(doc, startUs, anchor, lbankOnly) {
+    async function prepare(job, doc, startUs, anchor, lbankOnly) {
       // An entire pack or a filter change can make many histories ready in
       // the same turn. Let input and painting run between calculation slices.
       if (preparationMs >= 8) {
@@ -617,25 +621,26 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
         preparationMs = 0;
       }
       signal.throwIfAborted();
+      if (job.discarded) return null;
       const start = Date.now();
       const result = prepareChart(doc, startUs, anchor, lbankOnly);
       preparationMs += Date.now() - start;
       return result;
     }
 
-    async function json({slug, publishedKey, ticker}) {
+    async function json({slug, publishedKey, ticker}, signal) {
       // A published chart retains its CryptoListing link and native clock.
       // If the archived copy is missing or damaged we can still use the original.
       if (publishedKey) {
         try {
-          const doc = await readChart(deadline => savedChart(publishedKey, deadline));
+          const doc = await readChart(signal, deadline => savedChart(publishedKey, deadline));
           if (validPublishedChart(doc, ticker)) return doc;
         } catch { signal.throwIfAborted(); }
       }
       const path = "/charts/" + slug + ".json";
       for (let attempt = 0; ; attempt++) {
         try {
-          return await readChart(async deadline => {
+          return await readChart(signal, async deadline => {
             if (slug.startsWith("viewer-")) return savedChart(slug.slice(7), deadline);
             const response = await fetch(assets + path, {
               signal: deadline, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store",
@@ -662,8 +667,11 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     }
 
     async function load(job) {
+      // The job can outlive the filter that requested it. Its own signal
+      // follows the download across disk misses and network retries.
+      const {signal} = job.controller ??= new AbortController();
       const local = job.host === disk;
-      const doc = local ? await cache.get(scope, job.cacheKey) : await json(job);
+      const doc = local ? await cache.get(scope, job.cacheKey) : await json(job, signal);
       signal.throwIfAborted();
       if (local && !cacheableChart(doc, job)) {
         // Network misses should never occupy slots needed for other disk hits.
@@ -679,9 +687,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
           signal.throwIfAborted();
         }
       }
-      // Supplements have no iframe. Keep their measured prices, letting
-      // the bounded source cache handle any subsequent reload.
-      if (job.slug.startsWith("viewer-lb1-")) charts.delete(job.key);
+      job.controller = null;
       job.resolve(doc);
     }
 
@@ -696,22 +702,27 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
           host.nextLbank = !supplement;
           host.running++;
           load(job).catch(error => {
-            charts.delete(job.key);
+            if (charts.get(job.key) === job) charts.delete(job.key);
             job.reject(error);
           }).finally(() => { host.running--; pump(); });
         }
       }
     }
 
-    async function data(slug, row, {foreground = false, lbankOnly = false} = {}) {
-      signal.throwIfAborted();
-      const startUs = row.start_at || row.channel === "coin_listing" || row.detected_at ? signalAnchorMicros(row) : null;
-      const anchor = signalAnchorKind(row);
+    function sourceFor(slug, row, lbankOnly) {
       const generated = slug.startsWith("viewer-");
       const publishedKey = !generated && typeof row.published_chart_key === "string" && /^cl1-[a-f0-9]{24}$/.test(row.published_chart_key)
         ? row.published_chart_key : null;
       const pending = Boolean(lbankOnly ? row.lbank_chart_pending : row.chart_pending);
       const key = JSON.stringify([scope, slug, publishedKey, pending]);
+      return {generated, publishedKey, pending, key};
+    }
+
+    async function data(slug, row, {foreground = false, lbankOnly = false} = {}) {
+      signal.throwIfAborted();
+      const startUs = row.start_at || row.channel === "coin_listing" || row.detected_at ? signalAnchorMicros(row) : null;
+      const anchor = signalAnchorKind(row);
+      const {generated, publishedKey, pending, key} = sourceFor(slug, row, lbankOnly);
       let job = charts.get(key);
       if (!job) {
         const source = window.wirelogHosted && (generated || publishedKey) ? archive : published;
@@ -741,12 +752,15 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       // view belongs only to this table, including an expanded copy of its row.
       const view = JSON.stringify([startUs, anchor, lbankOnly]);
       if (!job.views.has(view)) {
-        job.views.set(view, job.promise.then(async doc => {
+        const prepared = job.promise.then(async doc => {
           if (!doc) return null;
           try {
-            const result = await prepare(doc, startUs, anchor, lbankOnly);
+            const result = await prepare(job, doc, startUs, anchor, lbankOnly);
             // A live provider file can precede the archive's pending marker.
-            if (result.measurement && (doc.encours || doc.incomplete)) result.measurement.transient = true;
+            if (result?.measurement && (doc.encours || doc.incomplete)) result.measurement.transient = true;
+            if (job.cacheKey && result?.measurement && !result.measurement.transient) {
+              await cache.bindTrades?.(doc, view, result.measurement);
+            }
             return result;
           }
           catch (error) {
@@ -761,19 +775,57 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
             }
             throw error;
           }
-        }));
+        });
+        // A filter can arrive while a full-day file is being prepared. Share
+        // that work too, then release supplements since they have no iframe.
+        job.views.set(view, slug.startsWith("viewer-lb1-") ? prepared.finally(() => {
+          job.views.delete(view);
+          if (!job.views.size && charts.get(key) === job) charts.delete(key);
+        }) : prepared);
       }
       return job.views.get(view);
     }
 
-    signal.addEventListener("abort", () => {
+    function discardHidden(keep) {
+      const reason = signal.reason ?? new Error("Signal chart is no longer visible.");
       for (const host of hosts) {
-        for (const job of [...host.queue.splice(0), ...host.supplements.splice(0)]) job.reject(signal.reason);
+        host.queue = host.queue.filter(job => keep.has(job.key));
+        host.supplements = host.supplements.filter(job => keep.has(job.key));
       }
-      charts.clear();
+      for (const [key, job] of charts) {
+        if (keep.has(key)) continue;
+        charts.delete(key);
+        job.discarded = true;
+        job.controller?.abort();
+        job.reject?.(reason);
+      }
+    }
+
+    function close() {
+      discardHidden(new Set());
       if (current?.signal === signal) current = null;
-    }, {once: true});
-    return {signal, data};
+    }
+
+    function retain(rows, nextSignal) {
+      if (scope !== chartScope()) return;
+      const keep = new Set();
+      for (const row of rows) {
+        const slug = chartId(row);
+        if (slug) keep.add(sourceFor(slug, row, false).key);
+        if (row.lbank_chart_key) keep.add(sourceFor("viewer-" + row.lbank_chart_key, row, true).key);
+      }
+      signal.removeEventListener("abort", close);
+      discardHidden(keep);
+      signal = nextSignal;
+      signal.addEventListener("abort", close, {once: true});
+    }
+
+    signal.addEventListener("abort", close, {once: true});
+    return {get signal() { return signal; }, data, retain};
+  }
+
+  function retainRows(rows, previousSignal, newSignal) {
+    if (current && current.signal === previousSignal && !newSignal.aborted) current.retain(rows, newSignal);
   }
 
   function preload(rows, signal, onMeasurement, lbankOnly = false) {
@@ -787,7 +839,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       let data, failed = false;
       try { data = slug && await session.data(slug, row, {lbankOnly}); }
       catch { failed = true; }
-      if (!signal.aborted) onMeasurement?.(index, data?.measurement ?? null, failed);
+      if (!signal.aborted && session.signal === signal) onMeasurement?.(index, data?.measurement ?? null, failed);
     }));
   }
 
@@ -808,9 +860,10 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     const provider = slug.startsWith("viewer-") ? "Candle Viewer" : "CryptoListing.ws";
     container.textContent = `Loading ${provider} chart…`;
     const session = current ?? chartSession(signal);
+    const tableSignal = session.signal;
     const data = await session.data(slug, row, {foreground});
     signal.throwIfAborted();
-    session.signal.throwIfAborted();
+    tableSignal.throwIfAborted();
     onMeasurement?.(data?.measurement ?? null);
     const chartJson = JSON.stringify(data?.doc ?? null).replaceAll("<", "\\u003c");
     if (chartJson === "null") {
@@ -819,7 +872,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
 
     const frameTemplate = await template();
     signal.throwIfAborted();
-    session.signal.throwIfAborted();
+    tableSignal.throwIfAborted();
     const frame = document.createElement("iframe");
     frame.title = `${provider} chart for ${row.ticker} on ${row.exchange}`;
     frame.height = "96";
@@ -840,5 +893,5 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     container.replaceChildren(frame);
   }
 
-  window.wirelogSignalChart = {preload, preloadLbank, mount};
+  window.wirelogSignalChart = {preload, preloadLbank, mount, retainRows};
 })();

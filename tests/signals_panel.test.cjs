@@ -49,7 +49,7 @@ function fullStorage() {
 
 async function openPanel(isHosted, storage, request, preloadRow = () => {}, mountChart = () => {},
     {latestSignals = async () => null, localStore = new Map(), timing = {}, preloadLbank = assert.fail, repository,
-      signalCache} = {}) {
+      signalCache, caches} = {}) {
   const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [], mounts = [];
   let scroller;
   const location = {hash: "#signals"};
@@ -99,8 +99,13 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
     fetch: async (path, options) => Response.json(path === "/api/config" ? config :
       path === "/static/odaily-filters.json" ? null : await request(path, options?.body && JSON.parse(options.body))),
   });
+  if (caches) {
+    window.caches = caches;
+    Object.assign(context, {Response, AbortSignal});
+    vm.runInContext(readFileSync(join(__dirname, "../news_panel/static/signal-cache.js"), "utf8"), context);
+  }
   vm.runInContext(chartScript, context);
-  window.wirelogSignalChart = {
+  if (!caches) window.wirelogSignalChart = {
     preloadLbank,
     preload(rows, signal, report) {
       preloads.push({rows, signal, report});
@@ -112,6 +117,11 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
     },
   };
   vm.runInContext(script, context);
+  const calculated = [];
+  if (caches) {
+    const calculate = context.calculateTrade;
+    context.calculateTrade = (...args) => { calculated.push(args[3] ? "LBank" : "primary"); return calculate(...args); };
+  }
   const profitCharts = [], tpCharts = [], trailingCharts = [];
   context.renderSignalProfitChart = (container, points, delayMs) => {
     container.textContent = "Rendered chart";
@@ -126,7 +136,7 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
     trailingCharts.push({container, points, displayedCount, method, basis});
   };
   await flush();
-  return {main, document, location, copied, preloads, mounts, profitCharts, tpCharts, trailingCharts,
+  return {main, document, location, copied, preloads, mounts, profitCharts, tpCharts, trailingCharts, calculated,
     navigate: () => vm.runInContext("navigate()", context),
     click: target => handlers.click({target, detail: 1, preventDefault() {}}),
     input: target => handlers.input({target}),
@@ -146,7 +156,8 @@ test("a minute-only chart discovered during loading leaves the table and calcula
   await panel.submit();
   await flush();
   await flush();
-  assert.deepEqual(Array.from(panel.preloads.at(-1).rows, r => r.ticker), [row.ticker]);
+  assert.equal(panel.preloads.length, 1, "removing the minute-only row leaves the other measurement intact");
+  assert.match(panel.document.getElementById("signals-results").innerHTML, /NewListingsFeed\/42/);
   assert.doesNotMatch(panel.document.getElementById("signals-results").innerHTML, /CARDS/);
   assert.match(panel.document.getElementById("signal-peak-count").textContent, /1/);
 });
@@ -954,7 +965,7 @@ test("the TP chart averages filled targets and timed exits across participating 
 async function preloadMeasurement(doc) {
   const window = {};
   const us = Date.parse(row.detected_at) * 1000 + 456;
-  vm.runInNewContext(chartScript, {window, URL, TextEncoder, AbortSignal,
+  vm.runInNewContext(chartScript, {window, URL, TextEncoder, AbortSignal, AbortController,
     document: {currentScript: {src: "http://localhost/static/signal-chart.js"}},
     fetch: async () => Response.json({us, ...doc})});
   let measurement;
@@ -1280,13 +1291,14 @@ test("primary updates leave a running LBank calculation intact and progress clea
   };
   const panel = await openPanel(true, new Map(), async () => ({rows}), undefined, undefined, {
     timing: {performance: {now: () => now}, setTimeout: fn => tasks.push(fn)},
-    async preloadLbank(items, signal, report) { report(0, prices); report(1, prices); },
+    async preloadLbank(items, signal, report) { report(0, {...prices}); report(1, {...prices}); },
   });
   const field = id => panel.document.getElementById(id);
   const status = () => field("signal-lbank-trailing-progress").textContent;
   field("signal-count").value = "2";
   await panel.submit();
-  assert.match(status(), /Preliminary.*Calculating returns.*1 of 2/);
+  assert.match(status(), /Preliminary.*Calculating returns.*2 of 2/);
+  assert.equal(calls, 2, "the second arrival reuses the first row's calculations");
   const before = calls;
   panel.preloads[0].report(0, {peakTimes: {}});
   assert.equal(calls, before);
@@ -1325,7 +1337,7 @@ test("failed primary files with possible LBank prices can be retried without los
   assert.equal(panel.trailingCharts.at(-1).displayedCount, 2);
 });
 
-test("reopening and refreshing an unchanged table recalculate peaks and both sets of profit charts", async () => {
+test("reopening without disk storage rebuilds the table and an unchanged refresh reuses both portfolios", async () => {
   const rows = [{...row, lbank_chart_key: "lb1-listing-42"}];
   const calculated = new Set();
   function prices(source, profit) {
@@ -1346,8 +1358,8 @@ test("reopening and refreshing an unchanged table recalculate peaks and both set
   const options = {repository: "owner/repo", localStore: new Map(),
     async preloadLbank(items, signal, report) { report(0, lbank); }};
   const open = request => openPanel(true, new Map(), request, (_, report) => report(main), undefined, options);
-  function check(panel) {
-    assert.deepEqual(calculated, new Set(["peak", "main", "LBank"]));
+  function check(panel, fresh = true) {
+    assert.deepEqual(calculated, new Set(fresh ? ["peak", "main", "LBank"] : []));
     calculated.clear();
     assert.equal(panel.document.getElementById("signal-peak-profit").textContent, "+10.00% (1/1)");
     for (const charts of [panel.profitCharts, panel.tpCharts, panel.trailingCharts]) {
@@ -1370,7 +1382,7 @@ test("reopening and refreshing an unchanged table recalculate peaks and both set
   reopened.document.getElementById("signal-count").value = "1";
   await reopened.submit();
   assert.match(requests[0], /base_run=21/);
-  check(reopened);
+  check(reopened, false);
 });
 
 test("LBank uses the same trades for the full day, every target and every stop, including priced misses", async () => {
@@ -1893,7 +1905,7 @@ test("exchange changes immediately reuse measured rows while fresh lookups disca
   panel.change("signal-exchange", "Upbit");
   const upbit = ["250 ms", "4 peak times", "400 ms", "2 peak times"];
   assert.deepEqual(summaries(), upbit);
-  assert.equal(panel.preloads.at(-1).rows.length, 22);
+  assert.equal(panel.preloads.at(-1).rows.length, 20, "two of the 22 visible charts are already measured");
   lateBinanceReport(peaks(50, 60));
   assert.deepEqual(summaries(), upbit);
   panel.change("signal-exchange", "");
@@ -1931,6 +1943,171 @@ test("cached charts for the same coin keep each provider's measurements separate
   assert.equal(field("signal-peak-count").textContent, "0 peak times");
   report({peakTimes: {"10s": 800}});
   assert.equal(field("signal-peak-median").textContent, "800 ms");
+});
+
+test("filtering after a reload reuses per-coin results and a replaced history invalidates just its own returns", async () => {
+  const files = new Map(), downloads = [];
+  const caches = {async open() { return {
+    async match(url) {
+      const saved = files.get(url);
+      if (saved) return new Response(saved.body, {headers: saved.headers});
+    },
+    async put(url, response) { files.set(url, {headers: response.headers, body: await response.arrayBuffer()}); },
+    async delete(url) { return files.delete(url); },
+  }; }};
+  const options = {caches, localStore: new Map()};
+  const rows = ["Upbit", "Bithumb"].map((exchange, i) => ({...row, exchange, id: 100 + i, ticker: "T" + i,
+    chart_key: "cb1-listing-" + i, lbank_chart_key: "lb1-listing-" + i}));
+  let delta = 20;
+  const request = async path => {
+    if (typeof path === "string") return {rows};
+    downloads.push(path.pathname);
+    const item = rows.find(row => path.pathname.endsWith("/" + row.chart_key + ".json") ||
+      path.pathname.endsWith("/" + row.lbank_chart_key + ".json"));
+    const fine = path.pathname.includes("lb1");
+    const gain = fine ? delta : 10;
+    return {tk: item.ticker, venue: fine ? "lbank_spot" : "binance_spot",
+      us: Date.parse(item.detected_at) * 1000 + 456, mk: {q: 1,
+        tr: {t: [-100000, 1100000, 86400000000], p: [100, gain, 0]}}};
+  };
+  const open = () => openPanel(false, new Map(), request, undefined, undefined, options);
+  const first = await open();
+  first.document.getElementById("signal-count").value = "2";
+  first.input({id: "signal-duration", valueAsNumber: 1440, validity: {valid: true}});
+  await first.submit();
+  await flush();
+  assert.equal(first.calculated.length, 4);
+  assert.equal(downloads.splice(0).length, 4);
+  const find = pattern => [...files.keys()].filter(k => pattern.test(decodeURIComponent(k)));
+  assert.equal(find(/trade-v1/).length, 4);
+  const warm = await open();
+  assert.equal(warm.profitCharts.length, 2);
+  warm.change("signal-exchange", "Upbit");
+  await flush();
+  const lbank = panel => panel.profitCharts.findLast(result => result.container.id.includes("lbank"));
+  assert.equal(lbank(warm).points.length, 86401);
+  assert.deepEqual({...lbank(warm).points.at(-1)}, {tradeCount: 1, profit: 0.2});
+  assert.deepEqual(warm.calculated, []);
+  assert.deepEqual(downloads, []);
+  // Simulate eviction of one raw file while its derived record remains.
+  const [evicted] = find(/lb1-listing-0/).filter(k => !decodeURIComponent(k).includes("trade-v1"));
+  assert.ok(files.delete(evicted));
+  delta = -25;
+  const changed = await open();
+  await flush();
+  assert.deepEqual(downloads, ["/api/signal-charts/lb1-listing-0.json"]);
+  assert.deepEqual(changed.calculated, ["LBank"]);
+  assert.deepEqual({...lbank(changed).points.at(-1)}, {tradeCount: 2, profit: (-0.25 + 0.2) / 2});
+});
+
+async function measuredFilterPanel(duration) {
+  const rows = [
+    {...row, ticker: "A", ticker_count: 1, lbank_chart_key: "lb1-listing-42-a"},
+    {...row, ticker: "B", id: 41},
+    {...row, ticker: "C", id: 40, exchange: "Bithumb", ticker_count: 1, lbank_chart_key: "lb1-listing-40-c"},
+    {...row, ticker: "D", id: 39, exchange: "Bithumb", lbank_miss_key: "lbm1-listing-39-" + "d".repeat(24)},
+  ];
+  // The first update comes at 1 s, the second at 61 s. The last trade prices
+  // the full day even with a delayed entry. B's primary is also its LBank market.
+  const prices = (gain, venue = "binance_spot") => preloadMeasurement({venue, mk: {q: 1, v: venue,
+    tr: {t: [-100000, 1100000, 60000000, 86340000000], p: [100, gain, 10, 0]}}});
+  const [a, b, c, d, lbA, lbC] = await Promise.all([
+    prices(10), prices(-20, "lbank_spot"), prices(30), prices(40), prices(20, "lbank_spot"), prices(-10, "lbank_spot"),
+  ]);
+  const calls = {};
+  function track(name, source) {
+    const count = calls[name] = {closes: 0, targets: 0, shadows: 0};
+    // Isolate portfolio sampling from independent peak-time lookups.
+    return {...source, peakTimes: {},
+      profitAt(...args) { count.closes++; return source.profitAt(...args); },
+      takeProfitWindow(...args) { count.targets++; return source.takeProfitWindow(...args); },
+      shadowCandles(...args) { count.shadows++; return source.shadowCandles(...args); }};
+  }
+  const primary = {A: track("A", a), B: track("B", b), C: track("C", c), D: track("D", d)};
+  primary.B.lbank = track("LBank B", b.lbank);
+  const extra = {A: track("LBank A", lbA.lbank), C: track("LBank C", lbC.lbank)};
+  const panel = await openPanel(false, new Map(), async () => ({rows}), (item, report) => {
+    // Reopening a hidden source can create a fresh view of the same prices.
+    const source = primary[item.ticker];
+    report({...source, lbank: source.lbank && {...source.lbank}});
+  }, undefined, {async preloadLbank(items, signal, report) {
+    items.forEach((item, i) => { if (item.lbank_chart_key) report(i, {...extra[item.ticker]}); });
+  }});
+  const edit = (name, value) => panel.input({id: "signal-" + name, valueAsNumber: value, validity: {valid: true}});
+  panel.document.getElementById("signal-count").value = String(rows.length);
+  edit("duration", duration);
+  await panel.submit();
+  await flush();
+  for (const [name, count] of Object.entries(calls)) {
+    assert.ok(count.closes && count.targets && count.shadows, name + " was calculated");
+  }
+  const chart = (renders, id) => renders.findLast(render => render.container.id === "signal-" + id + "-plot");
+  return {panel, edit, chart, calls};
+}
+
+test("overlapping filters reuse each coin’s close, target and shadow calculations in both portfolios", async () => {
+  const {panel, chart, calls} = await measuredFilterPanel(1);
+  const settled = structuredClone(calls);
+  function check(main, lbank) {
+    for (const [prefix, gains] of [["", main], ["lbank-", lbank]]) {
+      const sample = (point, profits) => {
+        assert.equal(point.tradeCount, gains.length);
+        const average = profits.reduce((sum, gain) => sum + gain, 0) / profits.length;
+        assert.ok(Math.abs(point.profit - average) < 1e-12, `${prefix}expected ${average}, got ${point.profit}`);
+      };
+      sample(chart(panel.profitCharts, prefix + "profit").points[60], gains);
+      sample(chart(panel.tpCharts, prefix + "tp").points[15], gains.map(gain => Math.min(gain, 0.15)));
+      const stop = chart(panel.trailingCharts, prefix + "trailing");
+      assert.equal(stop.displayedCount, gains.length);
+      sample(stop.points[10], gains.map(gain => Math.max(gain, -0.1)));
+    }
+    assert.deepEqual(calls, settled);
+  }
+  check([0.1, -0.2, 0.3, 0.4], [0.2, -0.2, -0.1]);
+  panel.change("signal-exchange", "Upbit");
+  check([0.1, -0.2], [0.2, -0.2]);
+  panel.change("signal-ticker-count", "single");
+  check([0.1], [0.2]);
+  panel.change("signal-exchange", "");
+  check([0.1, 0.3], [0.2, -0.1]);
+  panel.change("signal-ticker-count", "multi");
+  check([-0.2, 0.4], [-0.2]);
+  panel.change("signal-ticker-count", "");
+  check([0.1, -0.2, 0.3, 0.4], [0.2, -0.2, -0.1]);
+});
+
+test("full-day filter changes reuse 86,401 samples and recalculate at a different delay or duration", async () => {
+  const {panel, edit, chart, calls} = await measuredFilterPanel(1440);
+  const settled = structuredClone(calls);
+  function checkDay(mainCount, lbankCount, mainGain, lbankGain) {
+    for (const [id, count, gain] of [["profit", mainCount, mainGain], ["lbank-profit", lbankCount, lbankGain]]) {
+      const time = chart(panel.profitCharts, id);
+      assert.equal(time.delayMs, 500);
+      assert.equal(time.points.length, 86401);
+      assert.ok(time.points.every((point, i) => point.tradeCount === count &&
+        Math.abs(point.profit - (i === 0 ? 0 : i <= 60 ? gain : gain + 0.1)) < 1e-12));
+    }
+    assert.deepEqual(calls, settled);
+  }
+  checkDay(4, 3, 0.15, -0.1 / 3);
+  panel.change("signal-exchange", "Upbit");
+  checkDay(2, 2, -0.05, 0);
+  panel.change("signal-exchange", "");
+  checkDay(4, 3, 0.15, -0.1 / 3);
+  function recalculate(name, value, main, lbank) {
+    const before = structuredClone(calls);
+    edit(name, value);
+    for (const [coin, count] of Object.entries(calls)) {
+      for (const key of Object.keys(count)) assert.ok(count[key] > before[coin][key], `${name} changed ${coin} ${key}`);
+    }
+    for (const [id, gain] of [["profit", main], ["lbank-profit", lbank]]) {
+      const {points} = chart(panel.profitCharts, id);
+      assert.equal(points.length, 61);
+      assert.ok(Math.abs(points.at(-1).profit - gain) < 1e-12);
+    }
+  }
+  recalculate("duration", 1, 0.15, -0.1 / 3);
+  recalculate("delay", 1000, (10 / 110 + 10 / 80 + 10 / 130 + 10 / 140) / 4, (10 / 120 + 10 / 80 + 10 / 90) / 3);
 });
 
 test("the day-long portfolio reuses sparse quotes without extending coverage or skipping flat stops", async () => {

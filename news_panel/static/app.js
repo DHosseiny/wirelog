@@ -213,6 +213,7 @@ const signalFilterFields = {"signal-exchange": "exchange", "signal-market": "mar
   "signal-include-missing-charts": "includeMissingCharts"};
 const maxDurationMinutes = 24 * 60;
 const maxTakeProfitPercent = 300;
+const maxTrailingStopPercent = 50;
 const signalCalculationSliceMs = 8;
 const signalCharts = {session: null, mounted: new Map(), measurementsById: new Map(), failed: new Set(),
   summaryFrame: null, lbankFrame: null, restored: false, refreshingPlots: false, saving: Promise.resolve()};
@@ -446,7 +447,7 @@ function validSignalPlots(saved, signature) {
     Array.isArray(saved.groups) && saved.groups.length === portfolios.length &&
     saved.groups.every(g => count(g?.displayedCount) && texts(g.summaries, plotNames.length) &&
       (g.displayedCount ? points(g.profit, signals.durationMinutes * 60 + 1) &&
-        points(g.tp, maxTakeProfitPercent + 1) && (g.trailing === null || points(g.trailing, 51)) :
+        points(g.tp, maxTakeProfitPercent + 1) && (g.trailing === null || points(g.trailing, maxTrailingStopPercent + 1)) :
         plotNames.every(name => g[name] === null)));
 }
 
@@ -594,7 +595,8 @@ function signalCoinKey(row) {
 
 function signalMeasurementKey(row, key) {
   const source = key ? "lbank/" + key : row.chart_key || row.published_chart_key || signalCoinKey(row);
-  return source + "/" + signalAnchorKind(row) + "/" + signalStart(row);
+  return JSON.stringify([source, row.ticker, row.exchange, row.market, row.action, row.timestamp,
+    row.chart_day, signalAnchorKind(row), signalStart(row)]);
 }
 
 function matchesTickerPosition(row, selection) {
@@ -676,7 +678,7 @@ function updatePeakMedian(idPrefix, times, measurements) {
   } else if (time < signals.delayMs) {
     profit.textContent = "— (peak before entry)";
   } else {
-    const returns = measurements.map(chart => chart?.profitAt?.(time, signals.delayMs)).filter(Number.isFinite);
+    const returns = measurements.map(chart => chart && peakReturn(chart, time, signals.delayMs)).filter(Number.isFinite);
     const total = returns.reduce((sum, value) => sum + value, 0);
     const average = returns.length ? profitPercent.format(total / returns.length) : "—";
     profit.textContent = `${average} (${returns.length}/${measurements.length})`;
@@ -706,8 +708,21 @@ function signalTakeProfitPoints(trades) {
 }
 
 function trailingReturns() {
-  const stops = () => Array.from({length: 51}, () => []);
+  const stops = () => Array.from({length: maxTrailingStopPercent + 1}, () => []);
   return {price: stops(), profit: stops()};
+}
+
+// A single trade can exit only once at each threshold. Keep those results
+// separately so changing the selection just combines the participating trades.
+function tradeStops() {
+  return {price: [], profit: []};
+}
+
+function collectStops(returns, stops) {
+  for (const basis of ["price", "profit"]) {
+    const values = stops[basis];
+    for (let i = 0; i < values.length; i++) returns[basis][i].push(values[i]);
+  }
 }
 
 function trailingTrade(chart) {
@@ -715,7 +730,7 @@ function trailingTrade(chart) {
 }
 
 function recordTrailingExits(stops, trade, profit, mode) {
-  if (trade.nextPriceStop === stops.price.length && trade.nextProfitStop === stops.profit.length) return;
+  if (trade.nextPriceStop > maxTrailingStopPercent && trade.nextProfitStop > maxTrailingStopPercent) return;
   const atDeadline = mode === "timeout";
   if (!atDeadline && profit > trade.bestProfit) {
     trade.bestProfit = profit;
@@ -724,10 +739,10 @@ function recordTrailingExits(stops, trade, profit, mode) {
   function closeStops(returns, nextStop, basis) {
     const drawdown = atDeadline ? Infinity : 100 * (trade.bestProfit - profit) / basis;
     // Smaller stops fire first. Allow for rounding at exact percentage boundaries.
-    const last = Math.min(returns.length - 1, Math.floor(drawdown + 1e-10));
+    const last = Math.min(maxTrailingStopPercent, Math.floor(drawdown + 1e-10));
     for (; nextStop <= last; nextStop++) {
       const exit = mode === "shadows" ? trade.bestProfit - basis * nextStop / 100 : profit;
-      returns[nextStop].push(exit);
+      returns[nextStop] = exit;
     }
     return nextStop;
   }
@@ -785,7 +800,13 @@ async function showTrailingChart(group) {
     if (group === lbankPortfolio) reportLbankCalculation("Calculating stops", 0, exits.trades.length);
     let yieldAt = performance.now() + signalCalculationSliceMs;
     for (const trade of exits.trades) {
-      recordShadowExits(returns, trade, exits, seconds);
+      if (!trade.shadows[seconds]) {
+        const stops = tradeStops();
+        recordShadowExits(stops, trade, exits, seconds);
+        trade.shadows[seconds] = stops;
+        saveTrade(trade.chart);
+      }
+      collectStops(returns, trade.shadows[seconds]);
       done++;
       if (performance.now() >= yieldAt) {
         if (group === lbankPortfolio) reportLbankCalculation("Calculating stops", done, exits.trades.length);
@@ -852,11 +873,85 @@ function showTargetAndStopCharts(groups = portfolios) {
   }));
 }
 
-function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops, holdEntry = false) {
+// The measured source object belongs to one event, price source and clock.
+// Replacing a history therefore invalidates its calculations without affecting
+// the other coins, even when the exchange or ticker name is shared.
+const calculatedTrades = new WeakMap();
+const peakReturns = new WeakMap();
+
+// Persist the latest calculation window for each verified price file and
+// event clock. Serialize one coin at a time, keeping chart rendering independent
+// from storage speed. Only the changed intervals need new stop calculations.
+const tradeWrites = new Map();
+let writingTrades = false;
+function saveTrade(chart) {
+  const cache = window.wirelogSignalCache;
+  const store = cache?.tradeStore?.(chart);
+  if (!store || !cache.available()) return;
+  tradeWrites.set(store, calculatedTrades.get(chart));
+  if (writingTrades) return;
+  writingTrades = true;
+  Promise.resolve().then(async () => {
+    try {
+      for (const [source, entry] of tradeWrites) {
+        tradeWrites.delete(source);
+        const {trade, delayMs, last, holdEntry} = entry;
+        // JSON represents missing quotes as null. Zero remains a priced exit.
+        const data = trade && {...trade, closes: Array.from(trade.closes),
+          starts: trade.starts && Array.from(trade.starts)};
+        await cache.put(source.scope, source.key, {revision: source.revision, delayMs, last, holdEntry, trade: data});
+      }
+    } finally { writingTrades = false; }
+  });
+}
+
+function readTrade(chart, delayMs, last, holdEntry) {
+  const store = window.wirelogSignalCache?.tradeStore?.(chart);
+  if (!store?.saved) return;
+  const saved = store.saved;
+  store.saved = null;
+  if (saved.delayMs !== delayMs || saved.last !== last || saved.holdEntry !== holdEntry) return;
+  const trade = saved.trade;
+  if (trade === null) return null;
+  const validStops = stops => [stops?.profit, stops?.price].every(values =>
+    Array.isArray(values) && values.length <= maxTrailingStopPercent + 1 && values.every(Number.isFinite));
+  if (!Number.isFinite(trade?.peakProfit) || !Number.isFinite(trade.peakCloseProfit) ||
+      !(Number.isFinite(trade.timeoutProfit) || (!holdEntry && trade.timeoutProfit === null)) ||
+      !trade.shadows || typeof trade.shadows !== "object" ||
+      ![1, 60].every(s => validStops(trade.closeStops?.[s]) &&
+        (trade.shadows[s] === undefined || validStops(trade.shadows[s])))) return;
+  const {closes, starts} = trade;
+  if (!Array.isArray(closes) || !closes.length || closes.length > last + 1 ||
+      !closes.every(p => (!holdEntry && p === null) || Number.isFinite(p))) return;
+  if (starts == null ? closes.length !== last + 1 :
+      !Array.isArray(starts) || starts.length !== closes.length || starts[0] !== 0 ||
+      !starts.every((s, i) => Number.isInteger(s) && s <= last && (!i || starts[i - 1] < s))) return;
+  return {...trade, starts: starts && Uint32Array.from(starts), closes: Float64Array.from(closes, p => p ?? NaN)};
+}
+
+function peakReturn(chart, time, delayMs) {
+  if (!chart.profitAt) return null;
+  let cached = peakReturns.get(chart);
+  if (cached?.delayMs !== delayMs) {
+    cached = {delayMs, values: new Map()};
+    peakReturns.set(chart, cached);
+  }
+  // Filter changes can move a median to a fractional millisecond. Use the
+  // original history at that exact instant instead of rounding to a close.
+  if (!cached.values.has(time)) cached.values.set(time, chart.profitAt(time, delayMs));
+  return cached.values.get(time);
+}
+
+function calculateTrade(chart, delayMs, last, holdEntry) {
+  const outcome = chart.takeProfitWindow?.(delayMs, delayMs + last * 1000);
+  // Keep the same LBank cohort across every second, target and stop.
+  if (!outcome || (holdEntry && !Number.isFinite(outcome.timeoutProfit))) return null;
+  const closeStops = {1: tradeStops(), 60: tradeStops()};
   const perSecond = trailingTrade(chart), perMinute = trailingTrade(chart);
   const quote = {nextMs: -Infinity, endMs: Infinity};
   let peak = 0, testedClose, profit, priced;
-  const last = totals.length - 1;
+  const closes = new Float64Array(last + 1).fill(NaN);
+  let changes = 0;
   for (let second = 0; second <= last; second++) {
     const exitMs = delayMs + second * 1000;
     if (exitMs > quote.endMs) break;
@@ -864,15 +959,12 @@ function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops, hold
       profit = chart.profitAt(exitMs, delayMs, quote);
       priced = Number.isFinite(profit);
     }
-    if (!priced) {
-      // For a fully covered LBank trade the last known price before the first
-      // update is the entry price. A quiet second cannot trigger a stop.
-      if (holdEntry && exitMs < quote.nextMs) counts[second]++;
-      continue;
-    }
-    totals[second] += profit;
-    counts[second]++;
-    if (second === 0) continue;
+    // Holding the entry in a quiet LBank interval contributes zero to the
+    // chart, but is not a new close that could trigger a stop.
+    if (priced) closes[second] = profit;
+    else if (holdEntry && exitMs < quote.nextMs) closes[second] = 0;
+    if (!second || !Object.is(closes[second], closes[second - 1])) changes++;
+    if (!priced || second === 0) continue;
     const mode = second === last ? "timeout" : "close";
     // A long candle can supply many identical closes. The first repeat
     // after a new high still matters for a zero-percent trailing stop.
@@ -883,7 +975,49 @@ function accumulateSignalCloses(chart, delayMs, totals, counts, closeStops, hold
     }
     if (second % 60 === 0) recordTrailingExits(closeStops[60], perMinute, profit, mode);
   }
-  return peak;
+  // Keep long flat stretches as runs. Dense series keep one double per
+  // second instead, with no rounding, sampling or shortened coverage.
+  const trade = {...outcome, peakCloseProfit: peak, closeStops, shadows: {}};
+  if ((changes + 1) * 12 >= closes.byteLength) return {...trade, closes};
+  const starts = new Uint32Array(changes + 1);
+  const values = new Float64Array(changes + 1);
+  let n = 0;
+  for (let i = 0; i < closes.length; i++) {
+    if (i && Object.is(closes[i], closes[i - 1])) continue;
+    starts[n] = i;
+    values[n++] = closes[i];
+  }
+  return {...trade, starts: starts.subarray(0, n), closes: values.subarray(0, n)};
+}
+
+function measuredTrade(chart, delayMs, last, holdEntry) {
+  if (!chart) return null;
+  let cached = calculatedTrades.get(chart);
+  if (!cached || cached.delayMs !== delayMs || cached.last !== last || cached.holdEntry !== holdEntry) {
+    const saved = readTrade(chart, delayMs, last, holdEntry);
+    const trade = saved === undefined ? calculateTrade(chart, delayMs, last, holdEntry) : saved;
+    cached = {delayMs, last, holdEntry, trade};
+    calculatedTrades.set(chart, cached);
+    // When shadows are selected, save once the first stop interval is ready.
+    if (saved === undefined && (!trade || signals.trailingSource === "close")) saveTrade(chart);
+  }
+  return cached.trade;
+}
+
+function addTrade({starts, closes, closeStops}, totals, counts, stops) {
+  // Preserve table-order addition, including the distinction between an
+  // unpriced second and a genuine flat return.
+  for (let i = 0; i < closes.length; i++) {
+    const profit = closes[i];
+    if (Number.isNaN(profit)) continue;
+    const end = starts ? starts[i + 1] ?? totals.length : i + 1;
+    for (let s = starts ? starts[i] : i; s < end; s++) {
+      totals[s] += profit;
+      counts[s]++;
+    }
+  }
+  collectStops(stops[1], closeStops[1]);
+  collectStops(stops[60], closeStops[60]);
 }
 
 async function updateSignalProfitCharts(group, measurements, delayMs, durationMinutes, waiting = 0) {
@@ -949,12 +1083,10 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
   if (lbank) reportLbankCalculation("Calculating returns", 0, measurements.length);
   let yieldAt = performance.now() + signalCalculationSliceMs;
   for (const chart of measurements) {
-    const outcome = chart?.takeProfitWindow?.(delayMs, deadlineMs);
-    // Use one LBank sample for every second, target and stop. A partial history
-    // otherwise counts early winners while silently dropping unpriced misses.
-    if (outcome && (!lbank || Number.isFinite(outcome.timeoutProfit))) {
-      const peakCloseProfit = accumulateSignalCloses(chart, delayMs, totals, counts, closeStops, lbank);
-      trades.push({chart, ...outcome, peakCloseProfit});
+    const trade = measuredTrade(chart, delayMs, holdingSeconds, lbank);
+    if (trade) {
+      addTrade(trade, totals, counts, closeStops);
+      trades.push({chart, ...trade});
     }
     processed++;
     if (performance.now() >= yieldAt) {
@@ -1322,8 +1454,13 @@ function updateSignalResults(refresh = false, recalculate = false) {
     }
   }
   if (!sameRows || refresh) {
+    const nextSession = visible.length ? new AbortController() : null;
+    if (nextSession && signalCharts.session && !refresh && !recalculate) {
+      window.wirelogSignalChart.retainRows?.(visible, signalCharts.session.signal, nextSession.signal);
+    }
     // Keep an expanded chart's range when a fresh lookup returns the same rows.
     const reopen = closeSignalCharts(sameRows);
+    signalCharts.session = nextSession;
     if (!sameRows) byId("signals-results").innerHTML = signalTable(visible);
     signals.visibleRows = visible;
     if (visible.length) {
@@ -1348,7 +1485,6 @@ function updateSignalResults(refresh = false, recalculate = false) {
 }
 
 async function preloadSignalCharts(rows, reopening) {
-  signalCharts.session = new AbortController();
   const {signal} = signalCharts.session;
   const cache = window.wirelogSignalCache;
   const signature = reopening && cache && !signalCharts.measurementsById.size &&
@@ -1382,9 +1518,23 @@ function resumeSignalPrices() {
 }
 
 function loadSignalPrices(rows, signal) {
+  // A filter changes the row indices, not the underlying price histories.
+  // Keep the original measurements (including a confirmed unavailable price)
+  // so an unchanged trade keeps its cached calculations and exact timestamps.
+  const primary = [], indices = [], supplements = [];
+  rows.forEach((row, i) => {
+    if (!signalCharts.measurementsById.has(signalMeasurementKey(row))) {
+      primary.push(row);
+      indices.push(i);
+    }
+    if (row.lbank_chart_key && !signalCharts.measurementsById.has(signalMeasurementKey(row, row.lbank_chart_key))) {
+      supplements.push(row);
+    }
+  });
+  if (!primary.length && !supplements.length) return;
   hosted?.prepareChartPacks?.(rows);
-  preloadPrimaryCharts(rows, signal);
-  preloadLbankCharts(rows, signal);
+  if (primary.length) preloadPrimaryCharts(primary, signal, indices);
+  if (supplements.length) preloadLbankCharts(supplements, signal);
 }
 
 function preloadPrimaryCharts(rows, signal, indices) {
