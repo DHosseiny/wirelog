@@ -384,6 +384,7 @@ function signalSettings() {
 // Cache the completed plots separately from the table. The calculation version,
 // table revision, row order and both price sources must still match on reopen.
 const signalPlotKey = "signals-plots-v1";
+const signalCalculationVersion = "first-trade-v1";
 const peakFields = ["signal-peak", ...Object.values(peakColumns).map(period => "signal-peak-" + period)]
   .flatMap(prefix => ["median", "count", "profit"].map(field => prefix + "-" + field));
 const plotNames = ["profit", "tp", "trailing"];
@@ -391,7 +392,7 @@ const plotNames = ["profit", "tp", "trailing"];
 function plotSignature() {
   const {result, visibleRows} = signals;
   if (!result?.savedAt || result.preview || signals.pending || !visibleRows.length || !lbankThroughMs()) return null;
-  return JSON.stringify([signalCacheVersion, result.savedAt, result.lbankThroughMs, signalSettings(),
+  return JSON.stringify([signalCalculationVersion, signalCacheVersion, result.savedAt, result.lbankThroughMs, signalSettings(),
     visibleRows.map(row => [signalCoinKey(row), row.timestamp, row.exchange, row.market, row.action, row.chart_day,
       signalMeasurementKey(row), row.lbank_chart_key, row.lbank_miss_key, row.chart_pending, row.lbank_chart_pending])]);
 }
@@ -770,9 +771,15 @@ function reportCalculation(group, label, done, total) {
   updateChartProgress(group);
 }
 
-function recordShadowExits(stops, {chart, timeoutProfit}, {delayMs, deadlineMs}, seconds) {
+// Prices are timestamped in microseconds. Add whole seconds on that clock
+// so a fractional fill cannot move an exact closing print past a boundary.
+function afterEntry(entryMs, seconds) {
+  return (Math.round(entryMs * 1000) + seconds * 1_000_000) / 1000;
+}
+
+function recordShadowExits(stops, {chart, entryMs, timeoutProfit}, {holdingSeconds}, seconds) {
   const trade = trailingTrade(chart);
-  for (const {best, worst, close} of chart.shadowCandles(delayMs, deadlineMs, seconds)) {
+  for (const {best, worst, close} of chart.shadowCandles(entryMs, afterEntry(entryMs, holdingSeconds), seconds)) {
     // The order of the high and low is unknown. Test the existing stop first.
     if (worst <= trade.bestProfit) recordTrailingExits(stops, trade, worst, "shadows");
     if (best > trade.bestProfit) {
@@ -901,7 +908,8 @@ function saveTrade(chart) {
         // JSON represents missing quotes as null. Zero remains a priced exit.
         const data = trade && {...trade, closes: Array.from(trade.closes),
           starts: trade.starts && Array.from(trade.starts)};
-        await cache.put(source.scope, source.key, {revision: source.revision, delayMs, last, holdEntry, trade: data});
+        await cache.put(source.scope, source.key, {revision: source.revision, calculation: signalCalculationVersion,
+          delayMs, last, holdEntry, trade: data});
       }
     } finally { writingTrades = false; }
   });
@@ -912,12 +920,14 @@ function readTrade(chart, delayMs, last, holdEntry) {
   if (!store?.saved) return;
   const saved = store.saved;
   store.saved = null;
-  if (saved.delayMs !== delayMs || saved.last !== last || saved.holdEntry !== holdEntry) return;
+  if (saved.calculation !== signalCalculationVersion || saved.delayMs !== delayMs ||
+      saved.last !== last || saved.holdEntry !== holdEntry) return;
   const trade = saved.trade;
   if (trade === null) return null;
   const validStops = stops => [stops?.profit, stops?.price].every(values =>
     Array.isArray(values) && values.length <= maxTrailingStopPercent + 1 && values.every(Number.isFinite));
-  if (!Number.isFinite(trade?.peakProfit) || !Number.isFinite(trade.peakCloseProfit) ||
+  if (!Number.isFinite(trade?.entryMs) || trade.entryMs < delayMs ||
+      !Number.isFinite(trade.peakProfit) || !Number.isFinite(trade.peakCloseProfit) ||
       !(Number.isFinite(trade.timeoutProfit) || (!holdEntry && trade.timeoutProfit === null)) ||
       !trade.shadows || typeof trade.shadows !== "object" ||
       ![1, 60].every(s => validStops(trade.closeStops?.[s]) &&
@@ -945,7 +955,11 @@ function peakReturn(chart, time, delayMs) {
 }
 
 function calculateTrade(chart, delayMs, last, holdEntry) {
-  const outcome = chart.takeProfitWindow?.(delayMs, delayMs + last * 1000);
+  // The delay is a lower bound. Start the entire holding period at the
+  // actual fill so waiting for a trade cannot earn a return or hit a stop.
+  const entryMs = chart.entryAt?.(delayMs);
+  if (!Number.isFinite(entryMs)) return null;
+  const outcome = chart.takeProfitWindow?.(entryMs, afterEntry(entryMs, last));
   // Keep the same LBank cohort across every second, target and stop.
   if (!outcome || (holdEntry && !Number.isFinite(outcome.timeoutProfit))) return null;
   const closeStops = {1: tradeStops(), 60: tradeStops()};
@@ -955,10 +969,10 @@ function calculateTrade(chart, delayMs, last, holdEntry) {
   const closes = new Float64Array(last + 1).fill(NaN);
   let changes = 0;
   for (let second = 0; second <= last; second++) {
-    const exitMs = delayMs + second * 1000;
+    const exitMs = afterEntry(entryMs, second);
     if (exitMs > quote.endMs) break;
     if (exitMs >= quote.nextMs) {
-      profit = chart.profitAt(exitMs, delayMs, quote);
+      profit = chart.profitAt(exitMs, entryMs, quote);
       priced = Number.isFinite(profit);
     }
     // Holding the entry in a quiet LBank interval contributes zero to the
@@ -979,7 +993,7 @@ function calculateTrade(chart, delayMs, last, holdEntry) {
   }
   // Keep long flat stretches as runs. Dense series keep one double per
   // second instead, with no rounding, sampling or shortened coverage.
-  const trade = {...outcome, peakCloseProfit: peak, closeStops, shadows: {}};
+  const trade = {...outcome, entryMs, peakCloseProfit: peak, closeStops, shadows: {}};
   if ((changes + 1) * 12 >= closes.byteLength) return {...trade, closes};
   const starts = new Uint32Array(changes + 1);
   const values = new Float64Array(changes + 1);
@@ -1073,7 +1087,6 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
   const duration = durationMinutes === 1 ? "1 minute" : `${number(durationMinutes)} minutes`;
   const unit = signals.visibleRows.length > signalPostCount(signals.visibleRows) ? "coins" : "signals";
   const holdingSeconds = durationMinutes * 60;
-  const deadlineMs = delayMs + holdingSeconds * 1000;
   if (!keepPreview) summary.textContent = tpSummary.textContent = trailingSummary.textContent = "Calculating profits…";
   // Process one price history at a time, keeping the original summation order
   // at each second. A full day across hundreds of rows takes many frames.
@@ -1105,9 +1118,8 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
     group.rendered = false;
     plot.textContent = tpPlot.textContent = trailingPlot.textContent = "";
     if (lbank) {
-      const hint = delayMs < 1000 ? " Delays under 1,000 ms require millisecond trades." : "";
       summary.textContent = tpSummary.textContent = trailingSummary.textContent =
-        `0 of ${number(measurements.length)} ${unit} have LBank prices at entry and after ${duration}.` + hint;
+        `0 of ${number(measurements.length)} ${unit} have LBank prices at entry and after ${duration}. An entry requires a recorded trade at or after the delay.`;
       return;
     }
     summary.textContent = tpSummary.textContent = trailingSummary.textContent =
@@ -1127,7 +1139,7 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
   calculation.profit = points;
   renderSignalProfitChart(plot, points, delayMs, signals.visibleRows);
   group.rendered = true;
-  group.exits = {trades, trailing: {close: closeStops, shadows: {}}, delayMs, deadlineMs, duration, coverage,
+  group.exits = {trades, trailing: {close: closeStops, shadows: {}}, holdingSeconds, duration, coverage,
     displayedCount: lbank ? trades.length : total};
   return showTargetAndStopCharts([group]);
 }
@@ -1929,13 +1941,14 @@ function renderSignalsPage() {
     <label class="choice"><input type="checkbox" id="signal-include-missing-charts">Include signals without CryptoListing.ws charts</label>
     <button class="primary" id="load-signals" type="submit">Load signals</button></form>
     <div><label class="field-name" for="signal-delay">Trade delay (ms)</label>
-    <div class="number-box"><input type="number" id="signal-delay" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div>
+    <div class="number-box"><input type="number" id="signal-delay" aria-describedby="signal-entry-rule" min="0" step="any" required value="${esc(signals.delayMs)}"></div></div>
     <div><label class="field-name" for="signal-duration">Trade duration (min)</label>
     <div class="number-box"><input type="number" id="signal-duration" min="1" max="${maxDurationMinutes}" step="1" required value="${esc(signals.durationMinutes)}"></div></div>
     <div><label class="field-name" for="signal-profit-method">TP &amp; Trailing SL profit</label>
     <select id="signal-profit-method">
       <option value="average">Average</option><option value="median">Median</option>
     </select></div></div>
+    <p id="signal-entry-rule" class="caption">Entry uses the first recorded trade at or after the delay. The holding period starts at that trade. Signals without a qualifying trade are excluded from returns.</p>
     <p id="signals-status" class="caption" role="status"></p><div id="signals-results"></div>`;
   const filter = byId("signal-exchange");
   filter.innerHTML = '<option value="">All exchanges</option>' + state.config.signal_exchanges

@@ -40,7 +40,7 @@ function renderSignalProfitChart(container, points, delayMs, rows = []) {
   renderProfitPlot(container, points, {
     axisTitle: showHours ? "Time after entry (hr:min:sec)" : "Time after entry (min:sec)",
     sliderLabel: "Exit time after entry in seconds", initialIndex: 0, formatTick: duration,
-    describe: (second, value, count) => `Profit ${value} · Trades ${count}/${enteredTrades} · ${duration(second)} after entry · ${duration(second + delayMs / 1000)} since ${origin}`,
+    describe: (second, value, count) => `Profit ${value} · Trades ${count}/${enteredTrades} · ${duration(second)} after entry · at least ${duration(second + delayMs / 1000)} since ${origin}`,
   });
 }
 
@@ -197,7 +197,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }).catch(error => { templateRequest = null; throw error; });
   }
 
-  const unavailablePrices = {profitAt: null, takeProfitWindow: () => null};
+  const unavailablePrices = {entryAt: () => null, profitAt: null, takeProfitWindow: () => null};
 
   function alignStart(doc, us, anchor) {
     const origin = doc.us ?? doc.t0 * 1000;
@@ -291,18 +291,24 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       // Retain only the columns needed for subsequent high/low calculations.
       barExtremes.push({bars: {s: bars.s, h: bars.h, l: bars.l}, volumes, step});
     }
+    // Entries use real prints only. Keep their timestamps separate from candle
+    // closes and the synthetic baseline used for the signal's display metrics.
+    const tradeTimes = [];
     let firstTradeMs, lastTradeMs;
-    const tradeVolumes = fineOnly && !market.tr?.missingVolume ? market.tr?.v : null;
+    const tradeVolumes = !market.tr?.missingVolume ? market.tr?.v : null;
     readPrices(market.tr?.t, market.tr?.p, tradeVolumes, 0, (ms, price) => {
       firstTradeMs ??= ms;
       if (moved) moved.points.push({ms, price, start: ms, extreme: price, trade: true});
       if (ms === lastTradeMs) {
         const range = sameTimeTrades.get(ms);
+        // The first print can fill an order. Only subsequent prints at that
+        // timestamp may move its stop, even when the last one is unchanged.
         sameTimeTrades.set(ms, {
-          best: best(range?.best ?? quotes.get(ms), price),
-          worst: worst(range?.worst ?? quotes.get(ms), price),
+          first: range?.first ?? quotes.get(ms),
+          best: best(range?.best ?? price, price),
+          worst: worst(range?.worst ?? price, price),
         });
-      }
+      } else if (ms >= 0 && !market.trcut) tradeTimes.push(ms);
       quotes.set(ms, price);
       lastTradeMs = ms;
     });
@@ -332,16 +338,16 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }
     }
     const detectionPrice = doc.stats?.p0 ?? market.pre?.[1] * unit;
-    if (Number.isFinite(detectionPrice) && detectionPrice > 0) quotes.set(0, detectionPrice);
+    if (!quotes.has(0) && Number.isFinite(detectionPrice) && detectionPrice > 0) quotes.set(0, detectionPrice);
     if (!quotes.size) return unavailablePrices;
     const times = Float64Array.from(quotes.keys()).sort();
     const prices = times.map(time => quotes.get(time));
     quotes.clear();
     if (fineOnly && times[0] > 0) return unavailablePrices;
     const minDelay = fineOnly && !(firstTradeMs <= 0 && lastTradeMs > 0) ? 1000 : 0;
-    const start = Math.max(minDelay, times[0], doc.min_entry_ms || 0);
+    const start = Math.max(minDelay, doc.min_entry_ms || 0);
     const coverage = doc.stats?.coverage_s;
-    const end = Math.min(times.at(-1), Number.isFinite(coverage) ? coverage * 1000 : Infinity,
+    const end = Math.min(times.at(-1), Number.isFinite(coverage) ? Math.round(coverage * 1_000_000) / 1000 : Infinity,
       doc.encours && Number.isFinite(doc.jusqua_ms) ? doc.jusqua_ms : Infinity);
     const direction = doc.short ? -1 : 1;
     function indexAt(ms) {
@@ -353,16 +359,28 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       }
       return lo;
     }
-    // Consecutive seconds often share a candle, especially on day-long charts.
-    let cachedEntryMs, entryIndex, exitIndex;
-    function profitAt(exitMs, entryMs = 0, quote) {
-      if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
-          entryMs < start || exitMs < entryMs || exitMs > end) return null;
-      if (entryMs !== cachedEntryMs) {
-        cachedEntryMs = entryMs;
-        entryIndex = indexAt(entryMs);
-        exitIndex = entryIndex;
+    // Lower bound for fills, upper bound for exits. Reuse the resolved fill
+    // across each trade's exit samples, targets and trailing-stop intervals.
+    let cachedDelay, entryMs, entryIndex, entryPrice, exitIndex, entryRange;
+    function entryAt(delayMs) {
+      if (!Number.isFinite(delayMs) || delayMs < start || delayMs > end) return null;
+      if (delayMs === cachedDelay) return entryMs;
+      let lo = 0, hi = tradeTimes.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (tradeTimes[mid] < delayMs) lo = mid + 1;
+        else hi = mid;
       }
+      cachedDelay = delayMs;
+      entryMs = tradeTimes[lo] <= end ? tradeTimes[lo] : null;
+      if (entryMs === null) return null;
+      entryIndex = exitIndex = indexAt(entryMs);
+      entryRange = sameTimeTrades.get(entryMs);
+      entryPrice = entryRange?.first ?? prices[entryIndex];
+      return entryMs;
+    }
+    function profitAt(exitMs, delayMs = 0, quote) {
+      if (!Number.isFinite(exitMs) || entryAt(delayMs) === null || exitMs < entryMs || exitMs > end) return null;
       // Day-long comparisons usually advance one quote per second. Avoid a
       // binary search at every close. Jumps and backtracking still use it.
       if (times[exitIndex] > exitMs || times[exitIndex + 2] <= exitMs) exitIndex = indexAt(exitMs);
@@ -374,8 +392,9 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
         quote.endMs = end;
       }
       // Check quote timestamps so a genuine flat exit still counts.
-      if (exitMs > entryMs && entryIndex === exitIndex) return null;
-      return direction * (prices[exitIndex] - prices[entryIndex]) / prices[entryIndex];
+      if (exitMs === entryMs) return 0;
+      if (entryIndex === exitIndex && !entryRange) return null;
+      return direction * (prices[exitIndex] - entryPrice) / entryPrice;
     }
     function readBarExtremes(entryMs, throughMs, column, visit) {
       for (const {bars, volumes, step} of barExtremes) {
@@ -386,16 +405,16 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
         }, throughMs);
       }
     }
-    function takeProfitWindow(entryMs, exitMs) {
-      if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) ||
-          entryMs < start || entryMs > end || exitMs < entryMs) return null;
+    function takeProfitWindow(delayMs, exitMs) {
+      if (!Number.isFinite(exitMs) || entryAt(delayMs) === null || exitMs < entryMs) return null;
+      if (exitMs === entryMs) return {peakProfit: 0, timeoutProfit: 0};
       const throughMs = Math.min(end, exitMs);
-      const first = indexAt(entryMs), last = indexAt(throughMs);
-      if (exitMs > entryMs && first === last) return null;
-      const entryPrice = prices[first];
-      let peakPrice = entryPrice;
-      for (let i = first + 1; i <= last; i++) {
-        peakPrice = best(peakPrice, sameTimeTrades.get(times[i])?.best ?? prices[i]);
+      const last = indexAt(throughMs);
+      if (entryIndex === last && !entryRange) return null;
+      let peakPrice = entryRange ? best(entryPrice, entryRange.best) : entryPrice;
+      for (let i = entryIndex + 1; i <= last; i++) {
+        const range = sameTimeTrades.get(times[i]);
+        peakPrice = best(peakPrice, range ? best(range.first, range.best) : prices[i]);
       }
       readBarExtremes(entryMs, throughMs, short ? "l" : "h", (_, price) => {
         peakPrice = best(peakPrice, price);
@@ -405,13 +424,17 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
         timeoutProfit: exitMs <= end ? direction * (prices[last] - entryPrice) / entryPrice : null,
       };
     }
-    function shadowCandles(entryMs, exitMs, seconds) {
-      const first = indexAt(entryMs), throughMs = Math.min(end, exitMs);
-      const profit = price => direction * (price - prices[first]) / prices[first];
-      const bucket = ms => Math.ceil((ms - entryMs) / (seconds * 1000));
+    function shadowCandles(delayMs, exitMs, seconds) {
+      if (!Number.isFinite(exitMs) || entryAt(delayMs) === null || exitMs <= entryMs) return [];
+      const throughMs = Math.min(end, exitMs);
+      const profit = price => direction * (price - entryPrice) / entryPrice;
+      const entryUs = Math.round(entryMs * 1000);
+      const bucket = ms => Math.ceil((Math.round(ms * 1000) - entryUs) / (seconds * 1_000_000));
       const candles = new Map();
       // Group trades and completed closes in time order, skipping empty intervals.
-      for (let i = first + 1; i < times.length && times[i] <= throughMs; i++) {
+      if (entryRange) candles.set(1, {previousMs: entryMs, best: profit(entryRange.best),
+        worst: profit(entryRange.worst), close: profit(prices[entryIndex])});
+      for (let i = entryIndex + 1; i < times.length && times[i] <= throughMs; i++) {
         const key = bucket(times[i]), range = sameTimeTrades.get(times[i]);
         let candle = candles.get(key);
         if (!candle) {
@@ -419,8 +442,8 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
           candles.set(key, candle);
         }
         candle.close = profit(prices[i]);
-        candle.best = Math.max(candle.best, range ? profit(range.best) : candle.close);
-        candle.worst = Math.min(candle.worst, range ? profit(range.worst) : candle.close);
+        candle.best = Math.max(candle.best, range ? profit(best(range.first, range.best)) : candle.close);
+        candle.worst = Math.min(candle.worst, range ? profit(worst(range.first, range.worst)) : candle.close);
       }
       function addShadow(ms, price, openMs) {
         const candle = candles.get(bucket(ms));
@@ -435,7 +458,7 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       return candles.values();
     }
     const firstUpdateMs = times.find(time => time > 0 && time <= end);
-    return {profitAt, takeProfitWindow, shadowCandles, firstUpdateMs};
+    return {entryAt, profitAt, takeProfitWindow, shadowCandles, firstUpdateMs};
   }
 
   function chartPrice(price) {

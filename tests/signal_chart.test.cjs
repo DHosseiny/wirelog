@@ -11,7 +11,7 @@ const chartSlug = vm.runInNewContext(script + "\nsignalChartSlug", {
 });
 const row = {ticker: "SAPIEN", exchange: "Upbit", action: "Listing", market: "Spot", timestamp: "2026-12-07T07:30:03Z"};
 
-test("the profit plot describes elapsed time from the signal start when Coin Listing is visible", () => {
+test("the profit plot gives a lower bound for elapsed time since the signal or detection", () => {
   const context = {URL, window: {}, document: {currentScript: {src: "http://localhost/static/signal-chart.js"}}};
   const render = vm.runInNewContext(script + "\nrenderSignalProfitChart", context);
   let description;
@@ -19,7 +19,7 @@ test("the profit plot describes elapsed time from the signal start when Coin Lis
   const coin = {...row, channel: "coin_listing"};
   for (const [rows, origin] of [[[row], "detection"], [[coin], "signal start"], [[row, coin], "signal start"]]) {
     render(null, [{tradeCount: 1}], 500, rows);
-    assert.ok(description.endsWith(`0:01 after entry · 0:01.5 since ${origin}`));
+    assert.ok(description.endsWith(`0:01 after entry · at least 0:01.5 since ${origin}`));
   }
 });
 
@@ -133,7 +133,9 @@ test("local Coinbase charts use measured trade times and hide candle-only peak t
   assert.deepEqual(calls, ["/api/signal-charts/cb1-listing-3603-test.json", "/project/static/signal-chart.html.txt"]);
   assert.equal(result.peakTimes["1h"], undefined);
   assert.equal(result.metrics[0].label, "Price at Telegram post");
-  assert.ok(Math.abs(result.profitAt(8200, 600) - 0.04) < 1e-8);
+  // Both trades at 600 ms are available. The first is 0.24, even though the last is 0.25.
+  assert.equal(result.entryAt(600), 600);
+  assert.ok(Math.abs(result.profitAt(8200, 600) - 0.02 / 0.24) < 1e-8);
   assert.equal(result.lbank.profitAt(8200, 600), result.profitAt(8200, 600));
   assert.equal(result.lbank.profitAt(300000, 600), null);
   assert.match(frame.title, /Candle Viewer/);
@@ -144,7 +146,7 @@ test("local Coinbase charts use measured trade times and hide candle-only peak t
 test("LBank uses its own fine baseline, updates, shadows and coverage on mixed charts", async () => {
   const doc = {venue: "lbank_spot", stats: {p0: 200, coverage_s: 60}, mk: {
     v: "lbank_spot", q: 1, pre: [0, 200],
-    tr: {t: [-500000, 1000000, 11500000], p: [100, 10, -10]},
+    tr: {t: [-500000, 500000, 500000, 11500000], p: [100, 0, 10, -10]},
     a: {s: [1, 1], c: [115, 5], h: [130, -5], l: [95, 15]},
     b: {s: [-10, 10], c: [200, 200], h: [200, 500], l: [100, -99]},
     c: {s: [0], c: [500], h: [800]}, d: {s: [0], c: [600], h: [900]},
@@ -152,15 +154,17 @@ test("LBank uses its own fine baseline, updates, shadows and coverage on mixed c
   const {api, controller} = renderer(() => Response.json(doc));
   let chart;
   await api.preload([row], controller.signal, (_, data) => { chart = data; });
-  assert.equal(chart.profitAt(10000), 1);
-  assert.equal(chart.takeProfitWindow(0, 60000).peakProfit, 3.5);
+  // At time zero the trade is 100 even though the detection metric is 200.
+  assert.equal(chart.profitAt(10000), 3);
+  assert.equal(chart.takeProfitWindow(0, 60000).peakProfit, 8);
   const {lbank} = chart;
   assert.equal(lbank.short, false);
   assert.equal(lbank.profitAt(499.999), null);
   assert.equal(lbank.profitAt(500), 0.1);
   assert.equal(lbank.profitAt(10000), 0.2);
   assert.equal(lbank.profitAt(10000, 3000), null);
-  assert.equal(lbank.profitAt(12000, 10000), -20 / 120);
+  assert.equal(lbank.entryAt(501), 12000);
+  assert.equal(lbank.profitAt(12000, 10000), 0);
   assert.equal(lbank.profitAt(12001), null);
   assert.deepEqual({...lbank.takeProfitWindow(0, 60000)}, {peakProfit: 0.3, timeoutProfit: null});
   assert.deepEqual(Array.from(lbank.shadowCandles(0, 60000, 60), c => [c.best, c.worst, c.close]),
@@ -189,7 +193,7 @@ test("LBank requires verified venue and fine prices spanning time zero", async (
     let chart;
     await api.preload([row], controller.signal, (_, data) => { chart = data; });
     assert.equal(chart.lbank, null);
-    assert.equal(chart.profitAt(10000, 10000), 0);
+    assert.equal(chart.profitAt(10000, 10000), null);
     controller.abort();
   }
 });
@@ -197,13 +201,16 @@ test("LBank requires verified venue and fine prices spanning time zero", async (
 test("LBank second closes on short charts use the feed clock and enforce the entry resolution", async () => {
   const signal = {...row, detected_at: "2026-12-07T07:30:03.123456Z"};
   const doc = {us: Date.parse(row.timestamp) * 1000, short: true, encours: true, jusqua_ms: 3000,
-    mk: {v: "lbank_perp", q: 1, a: {s: [-1, 1, 1, 1, 1], c: [100, 0, -10, -10, -10],
+    min_entry_ms: 1000, mk: {v: "lbank_perp", q: 1, tr: {t: [0, 1123456], p: [100, 0]},
+      a: {s: [-1, 1, 1, 1, 1], c: [100, 0, -10, -10, -10],
       l: [100, 0, -20, -10, -10]}}};
   const {api, controller} = renderer(() => Response.json(doc));
   let chart;
   await api.preload([signal], controller.signal, (_, data) => { chart = data; });
   const {lbank} = chart;
   assert.equal(lbank.short, true);
+  assert.equal(lbank.entryAt(999), null);
+  assert.equal(lbank.entryAt(1000), 1000);
   assert.equal(lbank.profitAt(1876.544, 999), null);
   assert.equal(lbank.profitAt(1876.543, 1000), null);
   assert.equal(lbank.profitAt(1876.544, 1000), 0.1);
@@ -212,7 +219,7 @@ test("LBank second closes on short charts use the feed clock and enforce the ent
   controller.abort();
 });
 
-test("hosted Coinbase chart preserves precise detection and only prices eligible candle intervals", async () => {
+test("hosted Coinbase candles preserve precise detection and metrics without fabricating trades", async () => {
   const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
   const signal = {...coinbase, action: "Delisting", detected_at: "2026-12-07T07:30:03.123456Z"};
   const minute = Date.parse("2026-12-07T07:30:00Z") / 1000;
@@ -237,7 +244,10 @@ test("hosted Coinbase chart preserves precise detection and only prices eligible
   assert.equal(result.profitAt(180000, 600), null);
   assert.equal(result.takeProfitWindow(600, 180000), null);
   assert.equal(result.profitAt(116876.543, 60000), null);
-  assert.ok(Math.abs(result.profitAt(116876.544, 60000) - 9 / 99) < 1e-8);
+  assert.equal(result.entryAt(60000), null);
+  assert.equal(result.profitAt(116876.544, 60000), null);
+  assert.equal(result.takeProfitWindow(60000, 180000), null);
+  assert.equal(result.metrics[0].value, "100.00");
   assert.deepEqual({...result.peakTimes}, {});
   assert.equal(makeChart(signal, {...history, minutes: bars.slice(2)}), null);
   controller.abort();
@@ -252,7 +262,8 @@ for (const hosted of [false, true]) {
     const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
     const anchor = Date.parse(signal.timestamp);
     const chart = makeChart(signal, {...history, symbol: "sapien_usdt", trades: [
-      {timeMs: anchor - 1, price: "100", quantity: "1"}, {timeMs: anchor + 1000, price: "110", quantity: "1"},
+      {timeMs: anchor - 1, price: "100", quantity: "1"}, {timeMs: anchor, price: "100", quantity: "1"},
+      {timeMs: anchor + 1000, price: "110", quantity: "1"},
     ]}, anchor + 86_400_000);
     assert.equal(chart.cex, "Upbit");
     assert.equal(chart.type, "Spot " + action.toLowerCase());
@@ -367,10 +378,12 @@ test("published chart prices, peaks, profit windows and frame use the feed's mic
   assert.equal(chart.metrics[1].value, "−25.0%");
   assert.deepEqual({...chart.peakTimes}, {"10s": 9950, "1m": 10050, "1h": 10050, "24h": 10050});
   assert.deepEqual(Array.from(chart.metrics.slice(-3), m => m.value), ["+10.0%", "+50.0%", "−20.0%"]);
+  assert.equal(chart.entryAt(500), 600);
   assert.equal(chart.profitAt(599.999, 500), null);
-  assert.equal(chart.profitAt(600, 500), 0.30);
-  assert.deepEqual({...chart.takeProfitWindow(500, 10000)}, {peakProfit: 0.4, timeoutProfit: 0.4});
-  assert.equal(Array.from(chart.shadowCandles(500, 10000, 1))[0].best, 0.3);
+  assert.equal(chart.profitAt(600, 500), 0);
+  assert.equal(chart.profitAt(900, 500), -10 / 130);
+  assert.deepEqual({...chart.takeProfitWindow(500, 10000)}, {peakProfit: 10 / 130, timeoutProfit: 10 / 130});
+  assert.equal(Array.from(chart.shadowCandles(500, 10000, 1))[0].best, -10 / 130);
   await api.mount(container, signal, controller.signal);
   const payload = JSON.parse(frame.srcdoc.match(/id="chart-data">([^<]+)<\/script>/)[1]);
   assert.equal(payload.us, us);
@@ -387,8 +400,8 @@ test("published chart prices, peaks, profit windows and frame use the feed's mic
 test("later feed detection shifts completed bars and live coverage without including pre-signal wicks", async () => {
   const signal = {...row, detected_at: "2026-12-07T07:30:03.123456Z"};
   const us = Date.parse(row.timestamp) * 1000;
-  const doc = {us, encours: true, jusqua_ms: 11000, stats: {p0: 100, coverage_s: 11},
-    mk: {q: 1, a: {s: [-1, 1, 1, 1, 1, 1], c: [100, 10, 10, 40, -20, -10],
+  const doc = {us, encours: true, jusqua_ms: 11000, min_entry_ms: 1000, stats: {p0: 100, coverage_s: 11},
+    mk: {q: 1, tr: {t: [1123456], p: [110]}, a: {s: [-1, 1, 1, 1, 1, 1], c: [100, 10, 10, 40, -20, -10],
       h: [100, 800, -770, 270, -260, 10], v: [1, 0, 0, -1, 1, 0]},
       b: {s: [-10, 10], c: [100, 40]}, c: {s: [-30], c: [100]}, d: {s: [-60], c: [100]}}};
   const {api, controller, frame, container} = renderer(() => Response.json(doc));
@@ -436,11 +449,15 @@ test("one published download yields separate results for detection, announcement
   assert.equal(results[0].metrics[0].label, "Price at detection");
   assert.equal(results[1].metrics[0].label, "Price at announcement");
   assert.equal(results[1].metrics[0].value, "100.00");
+  assert.equal(results[1].entryAt(0), 76.544);
   assert.equal(results[1].profitAt(76.543), null);
-  assert.equal(results[1].profitAt(76.544), 0.2);
+  assert.equal(results[1].profitAt(76.544), 0);
+  assert.equal(results[1].profitAt(976.544), 10 / 120);
   assert.equal(results[2].metrics[0].label, "Price at Telegram post");
   assert.equal(results[2].metrics[0].value, "120.00");
-  assert.equal(results[2].profitAt(100), 10 / 120);
+  assert.equal(results[2].entryAt(0), 100);
+  assert.equal(results[2].profitAt(100), 0);
+  assert.equal(results[2].profitAt(1100), 5 / 130);
   assert.equal(results[3], results[2]);
   for (const [source, kind, expected] of [[announced, "announcement", us - 876544], [telegram, "telegram", us]]) {
     await api.mount(container, source, controller.signal);
@@ -497,7 +514,7 @@ test("LBank supplements share the primary queue, deduplicate valid keys and leav
     release.push(() => resolve(Response.json({venue: "binance_perp", stats: {p0: 123}})));
   }), () => Response.json({
     us: (Date.parse(row.timestamp) - 2000) * 1000, venue: "lbank_spot",
-    mk: {q: 1, tr: {t: [-1000, 100000], p: [100, 25]}},
+    mk: {q: 1, tr: {t: [-1000, 1000, 99000], p: [100, 0, 25]}},
   }));
   const main = api.preload(rows, controller.signal, (i, data) => { primary[i] = data; });
   const second = api.preloadLbank([...rows, rows[0]], controller.signal, (i, data) => supplements.set(i, data));
@@ -521,7 +538,7 @@ test("hosted LBank supplements reject wrong venues and work even when the primar
   const {api, controller, window} = renderer(() => new Response(null, {status: 404}));
   window.wirelogHosted = {signalChart: async key => key === "lb1-missing" ? null : ({
     venue: key === "lb1-good" ? "lbank_perp" : "binance_spot", short: true,
-    mk: {q: 1, tr: {t: [-100000, 1100000], p: [100, -25]}},
+    mk: {q: 1, tr: {t: [-100000, 100000, 1000000], p: [100, 0, -25]}},
   })};
   const primary = [], supplements = [];
   await Promise.all([
@@ -563,8 +580,91 @@ test("reads every displayed metric from the chart file without a renderer", asyn
   controller.abort();
 });
 
-test("signal profit uses the chart's last known trade or finished close, bounded by coverage", async () => {
-  const market = {q: 0.5, tr: {t: [-500, 1000, 0, 999500], p: [200, 1, 1, 2]},
+async function loadPrices(doc) {
+  const {api, controller} = renderer(() => Response.json(doc));
+  let chart;
+  await api.preload([row], controller.signal, (_, data) => { chart = data; });
+  controller.abort();
+  return chart;
+}
+
+test("a delayed order skips the stale quote, zero-volume trade and intervening candles on both charts", async () => {
+  // A quiet market has no trade between the pre-signal price of 1386 and 1750 at +5818.163 ms.
+  const chart = await loadPrices({stats: {p0: 1386}, mk: {q: 1, v: "lbank_spot",
+    tr: {t: [-273837, 773837, 5318163, 19000], p: [1386, 0, 364, 175], v: [1, -1, 1, 0]},
+    a: {s: [0, 4, 1, 1], c: [1400, 100, 425, 175], h: [1400, 100, 5500, -4725]},
+  }});
+  for (const prices of [chart, chart.lbank]) {
+    assert.equal(prices.entryAt(0), 5818.163);
+    assert.equal(prices.entryAt(500), 5818.163);
+    assert.equal(prices.profitAt(5818.162, 500), null);
+    assert.equal(prices.takeProfitWindow(500, 5818.162), null);
+    assert.deepEqual(Array.from(prices.shadowCandles(500, 5818.162, 1)), []);
+    assert.equal(prices.profitAt(5818.163, 500), 0);
+    assert.equal(prices.profitAt(5837.162, 500), null, "an exit still needs a post-fill update");
+    assert.equal(prices.profitAt(5837.163, 500), 0.1);
+    // The high of 7000 belongs to the candle spanning the fill and is not a valid post-entry extreme.
+    assert.deepEqual({...prices.takeProfitWindow(500, 7000)}, {peakProfit: 0.3, timeoutProfit: 0.2});
+    assert.deepEqual(Array.from(prices.shadowCandles(500, 7000, 1), c => [c.best, c.close]),
+      [[0.1, 0.1], [0.3, 0.2]]);
+    assert.equal(prices.entryAt(5818.163), 5818.163);
+    assert.equal(prices.entryAt(5818.164), 5837.163);
+    assert.equal(prices.entryAt(5837.164), null, "later closes cannot fill a new order");
+    assert.equal(prices.profitAt(7000, 5837.164), null);
+    assert.equal(prices.profitAt(7000, 500), 0.2, "changing the delay back resolves the original fill");
+  }
+});
+
+test("a print exactly one second after a fractional fill closes the first shadow interval", async () => {
+  // The fill is at 500.005 ms. Subtracting fractional milliseconds directly can make
+  // the interval ending at 1500.005 ms appear slightly longer than a second.
+  const chart = await loadPrices({mk: {q: 1, tr: {
+    t: [500005, 999999, 1, 1], p: [100, 10, 5, 5],
+  }}});
+  assert.equal(chart.entryAt(500), 500.005);
+  assert.deepEqual(Array.from(chart.shadowCandles(500, 1500.006, 1), c => [c.best, c.worst, c.close]),
+    [[0.15, 0.1, 0.15], [0.2, 0.2, 0.2]]);
+});
+
+test("equal-time executions fill in order and subsequent prints can trigger targets and stops", async () => {
+  for (const short of [false, true]) {
+    const chart = await loadPrices({short, mk: {q: 1, v: "lbank_spot",
+      // At the entry instant 100, 130, 80 and 105 execute in that order.
+      tr: {t: [-1000, 501000, 0, 0, 0, 1000000], p: [90, 10, 30, -50, 25, 5]},
+    }});
+    for (const prices of [chart, chart.lbank]) {
+      const peakProfit = short ? 0.20 : 0.30, timeoutProfit = short ? -0.05 : 0.05;
+      assert.equal(prices.entryAt(500), 500);
+      assert.equal(prices.profitAt(500, 500), 0);
+      assert.deepEqual({...prices.takeProfitWindow(500, 500)}, {peakProfit: 0, timeoutProfit: 0});
+      assert.deepEqual(Array.from(prices.shadowCandles(500, 500, 1)), []);
+      assert.equal(prices.profitAt(501, 500), timeoutProfit);
+      assert.deepEqual({...prices.takeProfitWindow(500, 501)}, {peakProfit, timeoutProfit});
+      assert.deepEqual(Array.from(prices.shadowCandles(500, 501, 1), c => [c.best, c.worst, c.close]),
+        [[peakProfit, short ? -0.30 : -0.20, timeoutProfit]]);
+    }
+  }
+});
+
+test("missing, truncated and out-of-coverage prints never supply an entry from candles", async () => {
+  const tr = {t: [-1000, 2001000], p: [100, 5]};
+  for (const [market, fields] of [
+    [{}, {}], [{tr, trcut: true}, {}], [{tr}, {encours: true, jusqua_ms: 1999}], [{tr}, {stats: {coverage_s: 1.999}}],
+  ]) {
+    const chart = await loadPrices({...fields, mk: {q: 1, v: "lbank_spot", ...market,
+      a: {s: [-1, 1, 1, 1], c: [100, 5, 5, 5]},
+    }});
+    for (const prices of [chart, chart.lbank]) {
+      assert.equal(prices.entryAt(1000), null);
+      assert.equal(prices.profitAt(2000, 1000), null);
+      assert.equal(prices.takeProfitWindow(1000, 3000), null);
+      assert.deepEqual(Array.from(prices.shadowCandles(1000, 3000, 1)), []);
+    }
+  }
+});
+
+test("signal profit enters on the next trade and exits on the latest trade or finished close within coverage", async () => {
+  const market = {q: 0.5, tr: {t: [-500, 500, 500, 0, 999500], p: [200, 0, 1, 1, 2]},
     a: {s: [0, 1, 15, 1], c: [208, 2, -20, 40]}, b: {s: [0, 10], c: [206, 6]},
     c: {s: [0, 30], c: [220, -60]}, d: {s: [0, 60], c: [180, 90]}};
   async function lookup(doc) {
@@ -583,16 +683,17 @@ test("signal profit uses the chart's last known trade or finished close, bounded
   assert.equal(short(17000), 0.05);
   assert.equal(short(90000), 0.20);
   assert.equal(short(90001), null);
-  // The trade price is 101 at +600 ms and 95 at +17 s.
-  assert.equal(long(17000, 600), -6 / 101);
-  assert.equal(short(17000, 600), 6 / 101);
-  assert.equal(long(600, 600), 0);
+  // The first trade after the 600 ms delay is 102 at +1 s. The exit close at +17 s is 95.
+  assert.equal(long(17000, 600), -7 / 102);
+  assert.equal(short(17000, 600), 7 / 102);
+  assert.equal(long(600, 600), null);
+  assert.equal(long(1000, 600), 0);
   assert.equal(long(599.999, 600), null);
   assert.equal(short(90001, 600), null);
   const collecting = await lookup({...chart, encours: true, jusqua_ms: 16000});
   assert.equal(collecting(17000), null);
   const lateStart = await lookup({mk: {q: 1, tr: {t: [600000, 16400000], p: [50, 10]}}});
-  assert.equal(lateStart(17000, 599.999), null);
+  assert.equal(lateStart(17000, 599.999), 0.2);
   assert.equal(lateStart(17000, 600), 0.2);
   assert.equal(await lookup({mk: {q: 1}}), null);
 });
@@ -603,7 +704,7 @@ test("profit requires a later observation within the trade, even with full-day c
     stats: {p0: 100, coverage_s: 86400, p_5m: 100, p_1h: 100, p_24h: 110, dd_from_peak_1h_pct: 0,
       peak_10s: {at_ms: 0, price: 100, pct: 0}, peak_1h: {at_ms: 0, price: 100, pct: 0},
       peak_24h: {at_ms: 15780000, price: 110, pct: 10}},
-    mk: {q: 1, d: {s: [-1800, 17460, 60, 70620], c: [100, 0, 10, 0]}},
+    mk: {q: 1, tr: {t: [0, 15720000000], p: [100, 0]}, d: {s: [-1800, 17460, 60, 70620], c: [100, 0, 10, 0]}},
   };
   const {api, controller, container} = renderer(() => Response.json(doc));
   let chart;
@@ -615,39 +716,39 @@ test("profit requires a later observation within the trade, even with full-day c
   assert.equal(stats.p_1h, undefined);
   assert.equal(stats.dd_from_peak_1h_pct, undefined);
   assert.equal(stats.p_24h, 110);
-  assert.equal(chart.profitAt(1200600, 600), null);
-  assert.equal(chart.takeProfitWindow(600, 1200600), null);
+  assert.equal(chart.profitAt(1200600, 0), null);
+  assert.equal(chart.takeProfitWindow(0, 1200600), null);
   assert.deepEqual({...chart.peakTimes}, {"24h": 15780000});
   assert.deepEqual(Array.from(chart.metrics, metric => metric.value),
     ["100.00", "n/a", "n/a", "n/a", "n/a", "+10.0%", "n/a", "n/a", "+10.0%"]);
   assert.equal(chart.metrics[6].detail, "");
   const firstClose = 15720000;
-  assert.equal(chart.profitAt(firstClose, 600), 0);
-  assert.deepEqual({...chart.takeProfitWindow(600, firstClose)}, {peakProfit: 0, timeoutProfit: 0});
+  assert.equal(chart.profitAt(firstClose, 0), 0);
+  assert.deepEqual({...chart.takeProfitWindow(0, firstClose)}, {peakProfit: 0, timeoutProfit: 0});
   assert.equal(chart.takeProfitWindow(firstClose, firstClose + 59999), null);
   assert.equal(chart.profitAt(firstClose + 60000, firstClose), 0.1);
 });
 
 test("empty candles cannot supply prices or TP hits, but later flat trades count", async () => {
   const doc = {stats: {p0: 100, p_5m: 100, p_1h: 100, coverage_s: 3600},
-    mk: {q: 1, d: {s: [-60, 60, 240, 60, 3240], c: [100, 0, 0, 0, 0],
+    mk: {q: 1, tr: {t: [0], p: [100]}, d: {s: [-60, 60, 240, 60, 3240], c: [100, 0, 0, 0, 0],
       h: [100, 40, 0, -40, 0], v: [5, -5, 0, 2, 0]}}};
   const {api, controller} = renderer(() => Response.json(doc));
   let chart;
   await api.preload([row], controller.signal, (_, measurement) => { chart = measurement; });
   controller.abort();
-  assert.equal(chart.profitAt(300000, 600), null);
-  assert.equal(chart.takeProfitWindow(600, 300000), null);
-  assert.equal(chart.profitAt(360000, 600), 0);
-  assert.deepEqual({...chart.takeProfitWindow(600, 1200600)}, {peakProfit: 0, timeoutProfit: 0});
+  assert.equal(chart.profitAt(300000, 0), null);
+  assert.equal(chart.takeProfitWindow(0, 300000), null);
+  assert.equal(chart.profitAt(360000, 0), 0);
+  assert.deepEqual({...chart.takeProfitWindow(0, 1200600)}, {peakProfit: 0, timeoutProfit: 0});
   assert.equal(chart.metrics[6].value, "n/a");
   assert.equal(chart.metrics[7].value, "+0.0%");
 });
 
 test("take-profit windows use post-entry trades, full candle extremes and the priced deadline", async () => {
   const mk = {q: 1,
-    // At 600 ms the entry is the final trade at 100. Later pairs briefly hit 120 and 84.
-    tr: {t: [400000, 200000, 0, 100000, 0, 100000, 0], p: [160, -10, -50, 20, -21, -15, 14]},
+    // At 600 ms the entry is 100. Later pairs briefly hit 120 and 84.
+    tr: {t: [400000, 200000, 100000, 0, 100000, 0], p: [160, -60, 20, -21, -15, 14]},
     a: {s: [0, 1, 1], c: [100, -10, -10], h: [180, -50, 60], l: [40, 30, -40]},
     b: {s: [0], c: [75], h: [210], l: [20]},
   };
@@ -659,7 +760,7 @@ test("take-profit windows use post-entry trades, full candle extremes and the pr
     return takeProfitWindow;
   }
   const long = await lookup({mk}), short = await lookup({mk, short: true});
-  assert.equal(long(399.999, 3000), null, "entry before the first known price");
+  assert.equal(long(399.999, 399.999), null, "the deadline precedes the first trade");
   assert.equal(long(11000, 12000), null, "entry after coverage");
   assert.equal(long(600, 599.999), null);
   assert.deepEqual({...long(600, 600)}, {peakProfit: 0, timeoutProfit: 0});
@@ -674,12 +775,12 @@ test("take-profit windows use post-entry trades, full candle extremes and the pr
   assert.deepEqual({...collecting(600, 2500)}, {peakProfit: 0.30, timeoutProfit: -0.10});
   assert.deepEqual({...collecting(600, 3000)}, {peakProfit: 0.30, timeoutProfit: null});
   const closes = await lookup({mk: {q: 1, a: {s: [0, 1, 1], c: [100, 25, -50]}}});
-  assert.deepEqual({...closes(1000, 3000)}, {peakProfit: 0.25, timeoutProfit: -0.25});
+  assert.equal(closes(1000, 3000), null, "a completed candle is not a trade");
   assert.equal((await lookup({mk: {q: 1}}))(0, 1000), null);
 });
 
 test("shadows keep adjacent fractional candle boundaries and skip empty or out-of-window wicks", async () => {
-  const doc = {src: "candle-viewer", stats: {p0: 100}, mk: {q: 1, a: {
+  const doc = {src: "candle-viewer", stats: {p0: 100}, mk: {q: 1, tr: {t: [500000], p: [100]}, a: {
     s: [-0.123456, 1, 1, 1, 1], c: [100, 2, 1, 0, 0], v: [1, 0, 0, -1, 1],
     h: [180, -75, 5, 70, 0], l: [20, 75, -5, -70, 0],
   }}};
@@ -949,7 +1050,8 @@ const archivedRow = {...row, published_chart_key: "cl1-0123456789abcdef01234567"
 const publishedChart = {
   tk: row.ticker, cex: row.exchange, us: Date.parse(row.timestamp) * 1000,
   stats: {p0: 100, coverage_s: 61}, encours: false,
-  mk: {q: 1, tr: {t: [-1000000, 1250000, 750000, 60000000], p: [100, 25, 25, -25]}},
+  mk: {q: 1, tr: {t: [-1000000, 1000000, 100000, 150000, 250000, 500000, 60000000],
+    p: [100, 0, 0, 25, 0, 25, -25]}},
 };
 
 test("a completed direct CryptoListing history can reopen without the provider", async () => {
@@ -1261,7 +1363,7 @@ test("a failed LBank decode does not cache the broken file across a retry", asyn
   const {api, window, controller} = renderer(assert.fail);
   const item = {...row, detected_at: row.timestamp, lbank_chart_key: "lb1-retry"};
   const doc = {us: Date.parse(row.timestamp) * 1000, venue: "lbank_spot",
-    mk: {q: 1, tr: {t: [-1000, 100000], p: [100, 25]}}};
+    mk: {q: 1, tr: {t: [-1000, 1000, 99000], p: [100, 0, 25]}}};
   let requests = 0;
   window.wirelogHosted = {signalChart: async () => ++requests === 1 ? {...doc, mk: {}} : doc};
   const results = [];

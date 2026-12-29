@@ -25,6 +25,8 @@ const bithumbCoins = ["AHT", "CVC"].map((ticker, i) => ({
   ticker, ticker_position: i + 1, timestamp: "2026-12-18T07:00:00Z", detected_at: "2026-12-18T07:00:00.485026Z",
   announcement_url: "https://feed.bithumb.com/notice/1656271", newlistings_url: null, currency: null, trade_times: null,
 }));
+// Synthetic price providers with a trade exactly at every requested delay.
+const exactFill = delayMs => delayMs;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
   let resolve, reject;
@@ -467,7 +469,7 @@ test("ticker positions select independent rows and calculations or the first pai
   assert.deepEqual([...table.matchAll(/href="https:\/\/cryptolisting.ws\/listings\/([^"]+)"/g)].map(m => m[1]),
     ["bithumb-spot-delisting-aht-2026-12-18/", "bithumb-spot-delisting-cvc-2026-12-18/"]);
   for (const {ticker} of bithumbCoins) assert.ok(table.includes(`./candles/?coin=${ticker}&amp;`));
-  const measure = (time, profit) => ({peakTimes: {"10s": time}, profitAt: () => profit, shadowCandles: () => [],
+  const measure = (time, profit) => ({peakTimes: {"10s": time}, entryAt: exactFill, profitAt: () => profit, shadowCandles: () => [],
     takeProfitWindow: () => ({peakProfit: profit, timeoutProfit: profit})});
   reports.get("CVC")(measure(3000, 0.1));
   assert.equal(field("signal-peak-count").textContent, "1 peak time");
@@ -797,7 +799,7 @@ test("only the Upbit RITUAL listing is excluded from summaries and profit charts
   await panel.submit();
   panel.change("signal-action", "Listing");
   for (const id of [43, 42]) {
-    reports.get(id)({peakTimes: {"10s": 2000}, profitAt: () => 0.1, shadowCandles: () => [],
+    reports.get(id)({peakTimes: {"10s": 2000}, entryAt: exactFill, profitAt: () => 0.1, shadowCandles: () => [],
       takeProfitWindow: () => ({peakProfit: 0.1, timeoutProfit: 0.1})});
   }
   assert.equal(field("signal-peak-profit").textContent, "+10.00% (2/2)", "no wait for Upbit RITUAL");
@@ -894,15 +896,15 @@ test("the 20-minute chart averages the priced trades at each second after all di
   const samples = points => Array.from(points, ({profit, tradeCount}) => [profit, tradeCount]);
   field("signal-count").value = String(rows.length);
   await panel.submit();
-  reports.get(1)({peakTimes: {}, profitAt: (exit, entry) => (exit - entry) / 100000, shadowCandles: () => [],
+  reports.get(1)({peakTimes: {}, entryAt: exactFill, profitAt: (exit, entry) => (exit - entry) / 100000, shadowCandles: () => [],
     takeProfitWindow: () => ({peakProfit: 12, timeoutProfit: 12})});
   // This signal has an entry quote but no subsequent observation in the 20-minute window.
-  reports.get(2)({peakTimes: {}, profitAt: (exit, entry) => exit === entry ? 0 : null, takeProfitWindow: () => null});
+  reports.get(2)({peakTimes: {}, entryAt: exactFill, profitAt: (exit, entry) => exit === entry ? 0 : null, takeProfitWindow: () => null});
   for (let id = 3; id <= 20; id++) reports.get(id)(null);
   assert.equal(panel.profitCharts.length, 0);
 
   // The final signal has a priced entry at +500 ms, and coverage ends at +2.5 s.
-  reports.get(21)({peakTimes: {}, shadowCandles: () => [], profitAt: (exit, entry) =>
+  reports.get(21)({peakTimes: {}, shadowCandles: () => [], entryAt: exactFill, profitAt: (exit, entry) =>
     entry < 100 || exit > 2500 ? null : -(exit - entry) / 200000,
     takeProfitWindow: entry => entry < 100 ? null : {peakProfit: 0, timeoutProfit: null}});
   const chart = panel.profitCharts.at(-1);
@@ -947,7 +949,7 @@ test("the TP chart averages filled targets and timed exits across participating 
   });
   const field = id => panel.document.getElementById(id);
   function report(id, peakProfit, timeoutProfit) {
-    reports.get(id)({peakTimes: {}, profitAt: () => 0, shadowCandles: () => [], takeProfitWindow(entryMs, exitMs) {
+    reports.get(id)({peakTimes: {}, entryAt: exactFill, profitAt: () => 0, shadowCandles: () => [], takeProfitWindow(entryMs, exitMs) {
       assert.equal(exitMs, entryMs + 1200000);
       return {peakProfit: entryMs === 500 ? peakProfit : 0, timeoutProfit};
     }});
@@ -1002,13 +1004,18 @@ async function preloadMeasurement(doc) {
   return measurement;
 }
 
+// Prices are delta encoded. The pre-signal baseline and the fill at +500 ms
+// both cost 100. At +1 s the price moves by gain, then stays flat through end.
+function delayedTrades(gain, end = 86401000) {
+  return {t: [-100000, 600000, 500000, end * 1000 - 1000000], p: [100, 0, gain, 0]};
+}
+
 async function savedPortfolio(hosted, duration = 1, flags = {}, supplementReady) {
   const item = {...row, chart_key: "cb1-listing-42-" + "a".repeat(24),
     lbank_chart_key: "lb1-listing-42-" + "b".repeat(24), ...flags};
   // The trade at one second changes the return if the entry delay moves
   // from 500 to 1,000 ms. Both histories cover a full day at either delay.
-  const prices = (venue, gain) => preloadMeasurement({tk: row.ticker, venue, mk: {q: 1, v: venue,
-    tr: {t: [-100000, 1100000, 86400000000], p: [100, gain, 0]}}});
+  const prices = (venue, gain) => preloadMeasurement({tk: row.ticker, venue, mk: {q: 1, v: venue, tr: delayedTrades(gain)}});
   const main = await prices("binance_spot", 10), supplement = await prices("lbank_spot", -20);
   const extra = [];
   const options = {repository: "owner/repo", signalCache: signalBackup(), localStore: new Map(),
@@ -1120,12 +1127,25 @@ test("changed LBank sources and malformed plot snapshots fall back to price hist
   assert.equal(repaired.profitCharts.at(-1).points[1].profit, -0.2);
 });
 
+test("plots from the previous entry rule are recalculated from existing prices", async () => {
+  const {options, open} = await savedPortfolio(false);
+  const saved = await options.signalCache.get("local", "signals-plots-v1");
+  // The old signature started with the table schema, without a calculation version.
+  const [calculation, ...oldSignature] = JSON.parse(saved.signature);
+  assert.equal(calculation, "first-trade-v1");
+  saved.signature = JSON.stringify(oldSignature);
+  saved.groups[0].profit[1].profit = 0.9;
+  await options.signalCache.put("local", "signals-plots-v1", saved);
+  const refreshed = await open();
+  assert.equal(refreshed.preloads.length, 1);
+  assert.equal(refreshed.profitCharts[0].points[1].profit, 0.1);
+});
+
 test("unfinished LBank histories show a cached preview and recheck prices before replacing it", async () => {
   const {open, extra, options} = await savedPortfolio(false, 1, {lbank_chart_pending: true});
   assert.equal((await options.signalCache.get("local", "signals-plots-v1")).recheck, true);
   const ready = deferred();
-  const latest = (await preloadMeasurement({venue: "lbank_spot", mk: {q: 1, v: "lbank_spot",
-    tr: {t: [-100000, 1100000, 86400000000], p: [100, 25, 0]}}})).lbank;
+  const latest = (await preloadMeasurement({venue: "lbank_spot", mk: {q: 1, v: "lbank_spot", tr: delayedTrades(25)}})).lbank;
   options.preloadLbank = async (rows, signal, report) => {
     extra.push(rows[0].lbank_chart_key);
     await ready.promise;
@@ -1183,7 +1203,7 @@ test("each profit chart is followed by the same calculation using only eligible 
   const rows = [row, {...row, ticker: "B", ticker_position: 2, lbank_chart_key: "lb1-listing-42-b"},
     {...row, ticker: "C", id: 41, ticker_count: 1, exchange: "Bithumb"}];
   const market = (v, gain, extra = {}) => preloadMeasurement({venue: v, stats: {p0: 100}, mk: {q: 1, v,
-    tr: {t: [-100000, 1000000, 2100000, 58500000], p: [100, gain, 0, 0]}, ...extra}});
+    tr: {t: [-100000, 600000, 500000, 2000000, 58500000], p: [100, 0, gain, 0, 0]}, ...extra}});
   const primary = await Promise.all([
     market("lbank_spot", 10, {b: {s: [0], c: [180], h: [200], l: [50]}}),
     market("binance_perp", 40), market("binance_spot", -50),
@@ -1257,9 +1277,7 @@ test("all-exchange multi listings preview full-day primary charts in batches and
     exchange: i % 2 ? "Binance" : "Upbit", ticker_position: 1,
     lbank_miss_key: "lbm1-listing-" + (1000 - i) + "-" + "a".repeat(24)}));
   const timers = new Map(), signalCache = signalBackup(), repository = "owner/repo";
-  const prices = async gain => preloadMeasurement({mk: {q: 1, tr: {
-    t: [-100000, 1100000, 86400000000], p: [100, gain, 0],
-  }}});
+  const prices = gain => preloadMeasurement({mk: {q: 1, tr: delayedTrades(gain)}});
   const first = await prices(20), last = await prices(-10);
   const panel = await openPanel(true, new Map(), async path => {
     assert.deepEqual(Object.fromEntries(new URL(path, "https://example.test").searchParams),
@@ -1316,7 +1334,7 @@ test("primary retries include LBank misses and leave separate failed or successf
     {...row, id: 41, ticker: "SECOND", lbank_miss_key: "lbm1-listing-41-" + "a".repeat(24)},
     {...row, id: 40, ticker: "THIRD", lbank_chart_key: "lb1-listing-40"},
   ];
-  const prices = {peakTimes: {}, profitAt: () => 0.1, shadowCandles: () => [],
+  const prices = {peakTimes: {}, entryAt: exactFill, profitAt: () => 0.1, shadowCandles: () => [],
     takeProfitWindow: () => ({peakProfit: 0.1, timeoutProfit: 0.1})};
   const extra = [];
   let retry = false;
@@ -1363,7 +1381,7 @@ test("full-day LBank charts show usable downloads while a slow market waits, and
     ...(i < 4 ? {lbank_chart_key: "lb1-listing-" + (1000 - i)} :
       {lbank_miss_key: "lbm1-listing-" + (1000 - i) + "-" + "a".repeat(24)})}));
   const chart = async (delta, end) => (await preloadMeasurement({venue: "lbank_spot", mk: {q: 1, v: "lbank_spot",
-    tr: {t: [-100000, 1100000, end * 1000 - 1000000], p: [100, delta, 0]}}})).lbank;
+    tr: delayedTrades(delta, end)}})).lbank;
   const good = await chart(20, 86400500), short = await chart(99, 86400000);
   const recovery = await chart(-10, 86400500);
   const slow = deferred(), calls = [];
@@ -1421,6 +1439,7 @@ test("primary updates leave a running LBank calculation intact and progress clea
   const tasks = [];
   let now = 0, calls = 0;
   const prices = {
+    entryAt: exactFill,
     profitAt: () => 0.1,
     takeProfitWindow() { calls++; now += 300; return {timeoutProfit: 0.1, peakProfit: 0.1}; },
     shadowCandles() { now += 300; return []; },
@@ -1452,7 +1471,7 @@ test("primary updates leave a running LBank calculation intact and progress clea
 
 test("failed primary files with possible LBank prices can be retried without losing the visible comparison", async () => {
   const rows = [{...row, lbank_chart_key: "lb1-listing-42"}, {...row, id: 41, ticker: "SECOND"}];
-  const prices = {profitAt: () => 0.1, takeProfitWindow: () => ({peakProfit: 0.1, timeoutProfit: 0.1}),
+  const prices = {entryAt: exactFill, profitAt: () => 0.1, takeProfitWindow: () => ({peakProfit: 0.1, timeoutProfit: 0.1}),
     shadowCandles: () => []};
   let attempts = 0;
   const panel = await openPanel(false, new Map(), async () => ({rows}), (item, report) => {
@@ -1479,6 +1498,7 @@ test("reopening without disk storage rebuilds the table and an unchanged refresh
   function prices(source, profit) {
     return {
       peakTimes: {"10s": 1000},
+      entryAt: exactFill,
       profitAt(exit, entry) {
         if (exit === 1000) calculated.add("peak");
         return exit === entry ? 0 : profit;
@@ -1527,7 +1547,7 @@ test("LBank uses the same trades for the full day, every target and every stop, 
   // at 24 h but cannot price the extra 500 ms of entry delay.
   const primary = await Promise.all([300, -10, 50].map((gain, i) => preloadMeasurement({
     venue: "lbank_spot", mk: {q: 1, v: "lbank_spot",
-      tr: {t: [-100000, 19100000, 86400000000 - 19000000 + (i ? 500000 : 0)], p: [100, gain, 0]},
+      tr: {t: [-100000, 600000, 18500000, 86400000000 - 19000000 + (i ? 500000 : 0)], p: [100, 0, gain, 0]},
       d: {s: [86400], c: [900]}},
   })));
   const panel = await openPanel(false, new Map(), async () => ({rows}),
@@ -1674,7 +1694,7 @@ test("TP and trailing stops independently select closes or shadows for longs and
     // In between, the price gains 20%, closes up 18%, dips to +6% and ends up 15%.
     const column = gains => gains.map((gain, i) => (i ? 0 : 100) + (short ? -1 : 1) * (gain - (gains[i - 1] ?? 0)));
     const best = column([80, 20, 19, 16, 80]), worst = column([-80, 0, 6, 15, -80]);
-    const measurement = await preloadMeasurement({short, stats: {p0: 100}, mk: {q: 1, a: {
+    const measurement = await preloadMeasurement({short, stats: {p0: 100}, mk: {q: 1, tr: {t: [500000], p: [100]}, a: {
       s: [0, 1, 1, 57, 1], c: column([0, 18, 16, 15, 15]), h: short ? worst : best, l: short ? best : worst,
     }}});
     const storage = new Map(), preload = (_, report) => report(measurement);
@@ -1860,7 +1880,8 @@ test("trailing stops average first sampled stop and timed exits for each display
   edit("signal-duration", 1);
   check(50, 0.15, 2);
   edit("signal-delay", delayMs + 1000);
-  check(0, (-0.12 - 0.1125 + 0) / 3, 3);
+  // The third signal cannot fill until second two. Its next print is down 20%.
+  check(0, (-0.12 - 0.1125 - 0.20) / 3, 3);
   check(50, (-0.08 - 0.0625) / 2, 2);
   assert.equal(panel.preloads.length, preloadCount, "input edits reuse cached prices");
   panel.change("signal-exchange", "Binance");
@@ -1964,6 +1985,71 @@ test("trailing stop basis switches between a price move and a giveback of peak p
   const restored = await openPanel(false, storage, assert.fail, preload);
   assert.match(restored.document.getElementById("signals-results").innerHTML, /id="signal-trailing-basis"[^]*?value="profit" selected/);
   assert.equal(restored.trailingCharts.at(-1).points[20].profit, average(0.40, 0.15));
+});
+
+test("a late first trade starts the hold and both stop clocks while peak times stay signal-relative", async () => {
+  // The 500 ms order misses the +499 ms trade. A candle closes at +2 s, but
+  // the first eligible print is 100 at +2.8 s. The +3 s candle straddles it.
+  const times = [-100, 499, 2800, 3800, 59500, 61500, 62800, 122800, 180500, 182800, 182801];
+  const prices = [60, 80, 100, 110, 125, 90, 120, 110, 115, 130, 290];
+  const measurement = await preloadMeasurement({venue: "lbank_spot", mk: {
+    q: 1, v: "lbank_spot", tr: {
+      t: times.map((ms, i) => (ms - (times[i - 1] ?? 0)) * 1000),
+      p: prices.map((price, i) => price - (prices[i - 1] ?? 0)),
+    },
+    a: {s: [1, 1], c: [240, -135], h: [300, 0], l: [1, 0]},
+  }});
+  const panel = await openPanel(false, new Map(), async () => ({rows: [row]}),
+    (_, report) => report({...measurement, peakTimes: {"10s": 2000, "1m": 3800}}));
+  const field = id => panel.document.getElementById("signal-" + id);
+  field("count").value = "1";
+  panel.input({id: "signal-duration", valueAsNumber: 3, validity: {valid: true}});
+  await panel.submit();
+  assert.equal(field("peak-10s-profit").textContent, "— (0/1)");
+  assert.equal(field("peak-1m-profit").textContent, "+10.00% (1/1)");
+  const chart = (list, id) => list.findLast(render => render.container.id === "signal-" + id + "-plot").points;
+  for (const prefix of ["", "lbank-"]) {
+    const time = chart(panel.profitCharts, prefix + "profit");
+    assert.deepEqual([0, 1, 60, 120, 180].map(s => time[s].profit), [0, 0.1, 0.2, 0.1, 0.3]);
+    // Neither the earlier highs nor the print one millisecond after expiry counts.
+    const target = chart(panel.tpCharts, prefix + "tp");
+    assert.equal(target[30].profit, 0.3);
+    assert.equal(target[31].profit, 0.3);
+    // The dip to 90 at +61.5 s still belongs to the first minute. It hits
+    // the initial 10% stop before the high of 125 can tighten that stop.
+    const stops = chart(panel.trailingCharts, prefix + "trailing");
+    assert.equal(stops[10].profit, -0.1);
+    assert.ok(Math.abs(stops[11].profit - 0.1125) < 1e-12);
+  }
+  panel.change("signal-trailing-source", "close");
+  for (const prefix of ["", "lbank-"]) {
+    // Minute closes are 120, 110, 130. The first lower close exits at 110.
+    const stops = chart(panel.trailingCharts, prefix + "trailing");
+    assert.equal(stops[0].profit, 0.1);
+    assert.equal(stops[10].profit, 0.3);
+  }
+  // Moving past the first fill leaves less than three minutes of coverage.
+  panel.input({id: "signal-delay", valueAsNumber: 2801, validity: {valid: true}});
+  assert.equal(chart(panel.profitCharts, "profit").at(-1).tradeCount, 0);
+  assert.match(field("lbank-profit-summary").textContent, /0 of 1 signals/);
+  // A delay past the last print must clear the previous result completely.
+  panel.input({id: "signal-delay", valueAsNumber: 182802, validity: {valid: true}});
+  for (const prefix of ["", "lbank-"]) {
+    for (const kind of ["profit", "tp", "trailing"]) assert.equal(field(prefix + kind + "-plot").textContent, "");
+  }
+});
+
+test("the first second after a fractional fill includes a print on its exact boundary", async () => {
+  const prices = await preloadMeasurement({mk: {q: 1, tr: {
+    t: [-1000, 501006, 1000000, 1, 58999999], p: [90, 10, 15, 5, 10],
+  }}});
+  const panel = await openPanel(false, new Map(), async () => ({rows: [row]}), (_, report) => report(prices));
+  panel.document.getElementById("signal-count").value = "1";
+  panel.input({id: "signal-duration", valueAsNumber: 1, validity: {valid: true}});
+  await panel.submit();
+  const series = panel.profitCharts.at(-1).points;
+  assert.equal(series[1].profit, 0.15);
+  assert.equal(series[60].profit, 0.3);
 });
 
 test("trade duration controls TP hits and chart deadlines from delayed entry", async () => {
@@ -2103,8 +2189,7 @@ test("filtering after a reload reuses per-coin results and a replaced history in
     const fine = path.pathname.includes("lb1");
     const gain = fine ? delta : 10;
     return {tk: item.ticker, venue: fine ? "lbank_spot" : "binance_spot",
-      us: Date.parse(item.detected_at) * 1000 + 456, mk: {q: 1,
-        tr: {t: [-100000, 1100000, 86400000000], p: [100, gain, 0]}}};
+      us: Date.parse(item.detected_at) * 1000 + 456, mk: {q: 1, tr: delayedTrades(gain)}};
   };
   const open = () => openPanel(false, new Map(), request, undefined, undefined, options);
   const first = await open();
@@ -2124,6 +2209,21 @@ test("filtering after a reload reuses per-coin results and a replaced history in
   assert.equal(lbank(warm).points.length, 86401);
   assert.deepEqual({...lbank(warm).points.at(-1)}, {tradeCount: 1, profit: 0.2});
   assert.deepEqual(warm.calculated, []);
+  assert.deepEqual(downloads, []);
+  // A pre-upgrade trade may have the right source revision, delay and duration
+  // but no calculation version. It must not be used, even for cached misses.
+  const [stale] = find(/trade-v1/).filter(k => decodeURIComponent(k).includes("lb1-listing-0"));
+  const file = files.get(stale);
+  const payload = await new Response(file.body).json();
+  assert.equal(payload.calculation, "first-trade-v1");
+  delete payload.calculation;
+  payload.trade = null;
+  file.body = await Response.json(payload).arrayBuffer();
+  const upgraded = await open();
+  upgraded.change("signal-exchange", "Upbit");
+  await flush();
+  assert.deepEqual(upgraded.calculated, ["LBank"]);
+  assert.deepEqual({...lbank(upgraded).points.at(-1)}, {tradeCount: 1, profit: 0.2});
   assert.deepEqual(downloads, []);
   // Simulate eviction of one raw file while its derived record remains.
   const [evicted] = find(/lb1-listing-0/).filter(k => !decodeURIComponent(k).includes("trade-v1"));
@@ -2146,7 +2246,7 @@ async function measuredFilterPanel(duration) {
   // The first update comes at 1 s, the second at 61 s. The last trade prices
   // the full day even with a delayed entry. B's primary is also its LBank market.
   const prices = (gain, venue = "binance_spot") => preloadMeasurement({venue, mk: {q: 1, v: venue,
-    tr: {t: [-100000, 1100000, 60000000, 86340000000], p: [100, gain, 10, 0]}}});
+    tr: {t: [-100000, 600000, 500000, 60000000, 86340000000], p: [100, 0, gain, 10, 0]}}});
   const [a, b, c, d, lbA, lbC] = await Promise.all([
     prices(10), prices(-20, "lbank_spot"), prices(30), prices(40), prices(20, "lbank_spot"), prices(-10, "lbank_spot"),
   ]);
@@ -2290,7 +2390,7 @@ test("chart calculations yield to input and discard obsolete work after edits an
   const field = id => panel.document.getElementById(id);
   field("signal-count").value = "2";
   await panel.submit();
-  const chart = {peakTimes: {}, profitAt: () => 0.1, shadowCandles: () => [],
+  const chart = {peakTimes: {}, entryAt: exactFill, profitAt: () => 0.1, shadowCandles: () => [],
     takeProfitWindow() { elapsed += 10; return {peakProfit: 0.1, timeoutProfit: 0.1}; }};
   const {report} = panel.preloads[0];
   report(0, chart);
@@ -2342,7 +2442,7 @@ test("scrolling past missing charts neither mounts frames nor recalculates the p
   field("signal-count").value = String(rows.length);
   await panel.submit();
   let lookups = 0;
-  const priced = {peakTimes: {}, profitAt() { lookups++; return 0; }, shadowCandles: () => [],
+  const priced = {peakTimes: {}, entryAt: exactFill, profitAt() { lookups++; return 0; }, shadowCandles: () => [],
     takeProfitWindow: () => ({peakProfit: 0, timeoutProfit: 0})};
   const {report} = panel.preloads[0];
   rows.forEach((_, i) => report(i, i === 0 ? priced : null));
