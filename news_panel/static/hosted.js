@@ -70,6 +70,7 @@ window.wirelogHosted = (() => {
     loadingPacks.clear();
     packs.clear();
     chartPacks.clear();
+    stagedPackKeys = null;
     packIndex = null;
     cachedRows = null; pending.clear();
     window.wirelogAccess?.disconnect();
@@ -242,7 +243,7 @@ window.wirelogHosted = (() => {
       interval: query.get("interval") || "1m", sourceMode: query.get("sourceMode") || "multiple"}, callerSignal);
   }
   const chartPacks = new Map(), packs = new Map(), loadingPacks = new Map();
-  let packIndex, downloads;
+  let packIndex, stagedPackKeys, downloads;
   function downloadSignal(ms, parent) {
     parent ??= (downloads ??= new AbortController()).signal;
     return AbortSignal.any([parent, AbortSignal.timeout(ms)]);
@@ -265,10 +266,15 @@ window.wirelogHosted = (() => {
   function prepareChartPacks(rows) {
     // A table restored from its last query can open before latestSignals(),
     // which skips reading the result file when the run ID hasn't changed.
-    // Recover the batch references from the shared archive in one request.
+    // Stage missing references without fetching anything. A table restored
+    // entirely from the browser's price cache will never need this index.
     if (packIndex || typeof DecompressionStream === "undefined") return;
     const keys = rows.flatMap(row => [row.chart_key || row.published_chart_key, row.lbank_chart_key]);
-    if (keys.filter(key => key && !chartPacks.has(key)).length < 16) return;
+    const missing = keys.filter(key => key && !chartPacks.has(key));
+    stagedPackKeys = missing.length >= 16 ? new Set(missing) : null;
+  }
+  function loadPackIndex() {
+    stagedPackKeys = null;
     const request = archiveJson("signal-packs/index.json", downloadSignal(8000), true)
       .then(index => {
         if (packIndex !== request) return;
@@ -332,6 +338,7 @@ window.wirelogHosted = (() => {
     if (typeof key !== "string" || !/^[a-z0-9-]{1,120}$/.test(key)) throw new Error("Invalid signal chart key.");
     signal.throwIfAborted();
     credential();
+    if (!chartPacks.has(key) && stagedPackKeys?.has(key)) loadPackIndex();
     if (!chartPacks.has(key) && packIndex) {
       await waitFor(packIndex, signal);
       signal.throwIfAborted();

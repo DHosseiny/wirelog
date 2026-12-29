@@ -432,6 +432,25 @@ for (const from of ["checkpoint", "completed run", "reopened archive"]) {
   });
 }
 
+test("a restored table fetches no pack index for disk hits, cancelled reads or known pack references", async () => {
+  const rows = Array.from({length: 16}, (_, i) => ({chart_key: "cb1-" + i}));
+  const requests = [];
+  const app = await openPackedTable(url => {
+    requests.push(new URL(url).pathname.split("/contents/")[1]);
+    if (url.includes("signal-packs/index.json")) return json({});
+    if (url.includes(`signal-packs/${digest}.gz`)) return compressed(packedCharts);
+    return json({mk: {q: 1}});
+  });
+  app.prepareChartPacks([...rows, ...packedResult.rows]);
+  // The renderer skips signalChart entirely for a successful disk read.
+  await assert.rejects(app.signalChart(rows[0].chart_key, AbortSignal.abort()), {name: "AbortError"});
+  assert.deepEqual(requests, []);
+  assert.deepEqual(await app.signalChart(packKeys[0]), packedCharts[packKeys[0]]);
+  assert.deepEqual(requests, [`signal-packs/${digest}.gz`]);
+  await app.signalChart(rows[0].chart_key);
+  assert.deepEqual(requests.slice(1), ["signal-packs/index.json", "signal-charts/cb1-0.json"]);
+});
+
 test("reopening a large saved table reads shared packs even when the current run is unchanged", async () => {
   const rows = Array.from({length: 8}, (_, i) => ({
     published_chart_key: "cl1-" + String(i).padStart(24, "0"), lbank_chart_key: "lb1-listing-" + (i + 1),
@@ -458,6 +477,7 @@ test("reopening a large saved table reads shared packs even when the current run
     await app.initialize();
     app.prepareChartPacks(rows);
     app.prepareChartPacks(rows);
+    assert.equal(lookups, 0);
     const reads = keys.map(key => app.signalChart(key));
     assert.equal(await app.latestSignals("5"), null);
     assert.deepEqual(await Promise.all(reads), Object.values(docs));

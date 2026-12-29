@@ -4,7 +4,7 @@ const {readFileSync} = require("node:fs");
 const {join} = require("node:path");
 const vm = require("node:vm");
 
-const script = ["signal-statistics.js", "signal-chart.js"]
+const script = ["signal-statistics.js", "signal-cache.js", "signal-chart.js"]
   .map(file => readFileSync(join(__dirname, "../news_panel/static", file), "utf8")).join("\n");
 const chartSlug = vm.runInNewContext(script + "\nsignalChartSlug", {
   TextEncoder, URL, window: {}, document: {currentScript: {src: "http://localhost/static/signal-chart.js"}},
@@ -69,7 +69,7 @@ function renderer(readPublic, readLocal, timing = {}) {
   const container = {dataset: {}, replaceChildren(child) { this.child = child; }};
   const calls = [];
   vm.runInNewContext(script, {
-    URL, TextEncoder, window, AbortSignal, setTimeout, Response, ...timing,
+    URL, TextEncoder, window, AbortSignal, setTimeout, clearTimeout, Response, CompressionStream, DecompressionStream, ...timing,
     document: {
       currentScript: {src: "https://example.test/project/static/signal-chart.js"},
       createElement(tag) { assert.equal(tag, "iframe"); return frame; },
@@ -707,16 +707,33 @@ const savedChart = {
   mk: {q: 1, tr: {t: [-1000, 501000, 86400000000], p: [100, 0, 25]}},
 };
 
-test("reopening the panel reads the archive again without accessing browser chart storage", async () => {
-  const opened = [], requests = [];
+function browserStorage() {
+  const files = new Map(), opened = [];
+  const cache = {
+    async match(url) {
+      const file = files.get(url);
+      if (file) return new Response(file.body, {headers: file.headers});
+    },
+    async put(url, response) {
+      files.set(url, {body: await response.arrayBuffer(), headers: response.headers});
+    },
+    async delete(url) { return files.delete(url); },
+  };
+  return {files, cache, opened, async open(name) { opened.push(name); return cache; }};
+}
+
+test("reopening the panel with chart downloads offline restores every full-day source from disk", async () => {
+  const storage = browserStorage(), requests = [];
   const signal = {...coinbase, lbank_chart_key: "lb1-listing-3603-24h"};
   for (let visit = 0; visit < 2; visit++) {
     const {api, controller, window, container, frame} = renderer(assert.fail);
-    window.caches = {open: async name => { opened.push(name); }};
+    window.caches = storage;
+    window.wirelogAccess = {credential: () => "test-secret"};
     window.wirelogHosted = {
-      chartScope: () => "owner/repo",
+      chartScope: () => visit ? "OWNER/REPO" : "owner/repo",
       signalChart: async key => {
         requests.push(key);
+        if (visit) throw new Error("Offline");
         return structuredClone(savedChart);
       },
     };
@@ -732,8 +749,130 @@ test("reopening the panel reads the archive again without accessing browser char
     assert.equal(supplement.profitAt(86400501, 500), null);
     controller.abort();
   }
-  assert.deepEqual(opened, []);
-  assert.deepEqual(requests, [signal.chart_key, signal.lbank_chart_key, signal.chart_key, signal.lbank_chart_key]);
+  assert.deepEqual(storage.opened, ["wirelog-signals-v2", "wirelog-signals-v2"]);
+  assert.deepEqual(requests.sort(), [signal.chart_key, signal.lbank_chart_key]);
+  assert.equal(storage.files.size, 2);
+  for (const [url, file] of storage.files) {
+    assert.equal(new URL(url).origin, "https://example.test");
+    assert.doesNotMatch(url + JSON.stringify([...file.headers]) + Buffer.from(file.body), /test-secret|Bearer|api.github/);
+    assert.deepEqual(JSON.parse(Buffer.from(file.body)), savedChart);
+  }
+});
+
+test("a 950-signal lookup survives the memory limit and only a missing file is downloaded again", async () => {
+  const rows = Array.from({length: 950}, (_, i) => ({...coinbase,
+    chart_key: "cb1-listing-" + (i + 1), lbank_chart_key: "lb1-listing-" + (i + 1)}));
+  const storage = browserStorage();
+  async function visit() {
+    const {api, window, controller} = renderer(assert.fail);
+    const reads = [];
+    window.caches = storage;
+    window.wirelogAccess = {credential: () => "test-token"};
+    window.wirelogHosted = {chartScope: () => "owner/repo", signalChart: async key => {
+      reads.push(key);
+      return structuredClone(savedChart);
+    }};
+    const results = [];
+    const report = (_, data) => results.push(data?.profitAt(86400500, 500));
+    await Promise.all([api.preload(rows, controller.signal, report), api.preloadLbank(rows, controller.signal, report)]);
+    assert.equal(results.length, 1900);
+    assert.ok(results.every(value => value === 0.25));
+    controller.abort();
+    return reads;
+  }
+  assert.equal((await visit()).length, 1900);
+  assert.equal(storage.files.size, 1900);
+  assert.deepEqual(await visit(), []);
+  const missing = rows[500].lbank_chart_key;
+  const url = [...storage.files.keys()].find(url => url.includes(missing));
+  storage.files.delete(url);
+  assert.deepEqual(await visit(), [missing]);
+  assert.equal(storage.files.size, 1900);
+});
+
+test("disk cache retains every 1-second candle and millisecond print, including the delayed exit", async () => {
+  const storage = browserStorage();
+  const seconds = 86402;
+  const offsets = Array(seconds).fill(1), prices = Array(seconds).fill(0);
+  offsets[0] = -1;
+  prices[0] = 100;
+  prices[86399] = 5;
+  const raw = {...savedChart, mk: {...savedChart.mk, a: {s: offsets, c: prices, h: prices, l: prices}}};
+  const item = {...coinbase, lbank_chart_key: "lb1-listing-3603-24h"};
+  let downloads = 0;
+  for (let visit = 0; visit < 2; visit++) {
+    const {api, controller, window} = renderer(assert.fail, () => {
+      downloads++;
+      return Response.json(raw);
+    });
+    window.caches = storage;
+    let prices;
+    await api.preloadLbank([item], controller.signal, (_, data) => { prices = data; });
+    assert.equal(prices.profitAt(86399000, 500), 0.05);
+    assert.equal(prices.profitAt(86400500, 500), 0.25);
+    assert.equal(prices.profitAt(86400501, 500), null);
+    controller.abort();
+  }
+  assert.equal(downloads, 1);
+  const file = [...storage.files.values()][0];
+  assert.equal(file.headers.get("X-Wirelog-Format"), "gzip");
+  assert.deepEqual(JSON.parse(require("node:zlib").gunzipSync(file.body)), raw);
+});
+
+test("chart disk hits are scoped to a signed-in repository, source and event clock", async () => {
+  const storage = browserStorage(), reads = [];
+  async function visit(repo, signedIn, item = coinbase) {
+    const {api, controller, window} = renderer(assert.fail, () => {
+      reads.push("local");
+      return Response.json(savedChart);
+    });
+    window.caches = storage;
+    if (repo) {
+      window.wirelogAccess = {credential: () => signedIn ? "token" : ""};
+      window.wirelogHosted = {chartScope: () => repo, signalChart: async () => {
+        reads.push(repo);
+        if (!signedIn) throw Object.assign(new Error("Signed out"), {status: 401});
+        return structuredClone(savedChart);
+      }};
+    }
+    let result;
+    await api.preload([item], controller.signal, (_, chart) => { result = chart; });
+    controller.abort();
+    return result;
+  }
+  await visit("team/one", true);
+  await visit("team/two", true);
+  await visit(null);
+  assert.equal(await visit("team/one", false), null);
+  assert.ok(await visit("team/one", true));
+  assert.deepEqual(reads, ["team/one", "team/two", "local", "team/one"]);
+  assert.equal(storage.files.size, 3);
+  // An old/wrong file behind a valid key must fall back to the real source.
+  const url = [...storage.files.keys()][0];
+  for (const corrupt of [{tk: "OTHER"}, {us: savedChart.us + 1}, {encours: true}, {incomplete: true}, {mk: {}}]) {
+    await storage.cache.put(url, Response.json({...savedChart, ...corrupt}));
+    const before = reads.length;
+    assert.equal((await visit("team/one", true)).profitAt(86400500, 500), 0.25);
+    assert.equal(reads.length, before + 1);
+  }
+  assert.deepEqual(JSON.parse(Buffer.from(storage.files.get(url).body)), savedChart);
+});
+
+test("a full, blocked or unresponsive disk cache still lets the live chart finish", async () => {
+  for (const mode of ["full", "blocked", "hung"]) {
+    const storage = browserStorage();
+    if (mode === "full") storage.cache.put = async () => { throw new DOMException("Full", "QuotaExceededError"); };
+    if (mode === "blocked") storage.open = async () => { throw new DOMException("Blocked", "SecurityError"); };
+    if (mode === "hung") storage.open = () => new Promise(() => {});
+    const {api, controller, window, calls} = renderer(assert.fail, () => Response.json(savedChart),
+      {setTimeout: fn => setTimeout(fn, 20)});
+    window.caches = storage;
+    let result;
+    await api.preload([coinbase], controller.signal, (_, data) => { result = data; });
+    assert.equal(result.profitAt(86400500, 500), 0.25);
+    assert.equal(calls.length, 1);
+    controller.abort();
+  }
 });
 
 test("main and LBank calculations share one raw download and are rebuilt for each table session", async () => {
@@ -788,6 +927,8 @@ test("live, incomplete and pending charts are fetched again on the next table lo
   ]) {
     const item = {...coinbase, lbank_chart_key: "lb1-listing-test", ...rowFlags};
     const {api, window} = renderer(assert.fail);
+    window.caches = browserStorage();
+    window.wirelogAccess = {credential: () => "test-token"};
     let requests = 0;
     window.wirelogHosted = {chartScope: () => "owner/repo", signalChart: async () => {
       requests++;
@@ -800,6 +941,7 @@ test("live, incomplete and pending charts are fetched again on the next table lo
       controller.abort();
     }
     assert.equal(requests, 4);
+    assert.equal(window.caches.files.size, 0);
   }
 });
 
@@ -810,18 +952,38 @@ const publishedChart = {
   mk: {q: 1, tr: {t: [-1000000, 1250000, 750000, 60000000], p: [100, 25, 25, -25]}},
 };
 
+test("a completed direct CryptoListing history can reopen without the provider", async () => {
+  const storage = browserStorage(), paths = [];
+  for (let visit = 0; visit < 2; visit++) {
+    const {api, window, controller} = renderer(path => {
+      paths.push(path);
+      return Response.json(publishedChart);
+    });
+    window.caches = storage;
+    let chart;
+    await api.preload([row], controller.signal, (_, data) => { chart = data; });
+    assert.equal(chart.profitAt(1000), 0.5);
+    controller.abort();
+  }
+  assert.deepEqual(paths, [`/charts/${chartSlug(row)}.json`]);
+});
+
 for (const hosted of [false, true]) {
   test(`${hosted ? "hosted" : "local"} saved CryptoListing data keeps the provider link and realigns from raw prices`, async () => {
-    const {api, window, container, frame, calls} = renderer(assert.fail, () => Response.json(publishedChart));
-    const requests = [], opened = [];
-    window.caches = {open: async name => { opened.push(name); }};
-    if (hosted) window.wirelogHosted = {signalChart: async key => {
-      requests.push(key);
-      return structuredClone(publishedChart);
-    }};
+    const storage = browserStorage(), requests = [], local = [];
     const slug = chartSlug(row);
     assert.equal(chartSlug(archivedRow), slug);
     for (const [ms, baseline, profit] of [[500, "125.00", 0.2], [100, "100.00", 0.25]]) {
+      const {api, window, container, frame} = renderer(assert.fail, path => {
+        local.push(path);
+        return Response.json(publishedChart);
+      });
+      window.caches = storage;
+      window.wirelogAccess = {credential: () => "test-token"};
+      if (hosted) window.wirelogHosted = {chartScope: () => "owner/repo", signalChart: async key => {
+        requests.push(key);
+        return structuredClone(publishedChart);
+      }};
       const item = {...archivedRow, detected_at: new Date(Date.parse(row.timestamp) + ms).toISOString()};
       const controller = new AbortController();
       let chart;
@@ -838,9 +1000,9 @@ for (const hosted of [false, true]) {
       controller.abort();
     }
     assert.deepEqual(requests, hosted ? [archivedRow.published_chart_key] : []);
-    assert.deepEqual(calls.filter(path => path.endsWith(".json")),
-      hosted ? [] : [`/api/signal-charts/${archivedRow.published_chart_key}.json`]);
-    assert.deepEqual(opened, []);
+    assert.deepEqual(local, hosted ? [] : [`/api/signal-charts/${archivedRow.published_chart_key}.json`]);
+    assert.equal(storage.files.size, 1);
+    assert.deepEqual(JSON.parse(Buffer.from([...storage.files.values()][0].body)), publishedChart);
   });
 }
 

@@ -34,7 +34,11 @@ Listing Signals skips tickers with only 1-minute candles and checks older posts 
 
 Wirelog saves the price histories for published CryptoListing.ws charts, Candle Viewer charts and LBank comparisons under `signal-charts/` in its local data folder or on the hosted archive branch. Choose **Load signals** once for an older saved query to add its published histories. Later lookups reuse completed histories and recheck live or incomplete data.
 
-The panel keeps price data in memory while you work. It reads histories from Wirelog again when you reload the page. Each time you open or refresh the table, Wirelog recalculates the profit charts and peak summaries using the current settings. Rendered charts and portfolio results are never saved.
+After a successful load, Wirelog saves the latest Signals table, filters, calculation settings and refresh positions in your browser. It saves each complete price history at its original resolution, including the full 24 hours of LBank data plus the entry delay. The hosted panel still requires sign-in and checks for newer results.
+
+Once calculations finish, Wirelog also saves all six interactive portfolio charts, peak summaries and row metrics. Reopening the same table with the same settings restores every chart point and trade count without reading the price histories again. If a history is still being collected, Wirelog labels the saved charts as a preview while it checks for updates. Changing a calculation setting rebuilds the affected charts from the underlying prices.
+
+The local panel and each hosted repository have separate caches. If browser storage is full, disabled or cleared, Wirelog downloads missing data as needed.
 
 For **Coin Listing**, **Signal start** shows the earlier of the linked announcement’s original publication time and the Telegram post time. The source appears below the time. Wirelog reuses a saved publication time for the same announcement URL when a lookup fails. If it cannot verify a publication time, it uses Telegram. The local app keeps verified times in `signal-charts/announcement-times.sqlite3`.
 
@@ -86,7 +90,7 @@ With **Close**, the first close that reaches or crosses the stop exits the trade
 
 **Profit by take-profit target** shows the selected return across participating coins at each whole-percent target from 0% to 300%. **Shadows** (default) checks highs for longs and lows for shorts. **Close** checks one-second closes from delayed entry. Each trade exits at its target if reached, or at the latest price available at the time limit. In the original charts, a trade whose history ends early contributes only at targets it reached. Hover over a target or use the arrow keys to see its profit and participating coin count.
 
-When the table opens, Wirelog fetches chart data for every matching row, up to three requests at a time. You can scroll while Wirelog calculates the profit charts below the table. Use the arrow to the left of a message to open that row’s interactive chart. Collapsing the row closes its chart and keeps the data for calculations.
+When Wirelog needs to calculate charts, it looks for prices in the browser cache, downloads missing histories and refreshes incomplete ones. You can scroll while Wirelog calculates the profit charts below the table. Use the arrow to the left of a message to open that row’s interactive chart. Collapsing the row closes its chart and keeps the data for calculations.
 
 Choose a range or drag across the chart to select and zoom. Click the message text to open the original Telegram post. The **↗** opens the announcement. The three-bar icon opens the coin’s chart on CryptoListing.ws in a new tab. The copy icon copies the full message. Clicking another field copies its value. Click empty space in a signal row to open the candle viewer. It highlights the **1-minute candle** containing the signal start, or the Telegram post time if the start is unknown. Return to Listing Signals to see the loaded table again. On GitHub Pages, each signal lookup runs in GitHub Actions and saves its result under `signals/` on the public archive branch.
 

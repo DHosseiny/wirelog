@@ -32,8 +32,24 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
+function signalBackup() {
+  const data = new Map();
+  return {
+    available: () => true,
+    async get(scope, key) { return structuredClone(data.get([scope, key].join("/")) ?? null); },
+    async put(scope, key, value) { data.set([scope, key].join("/"), structuredClone(value)); return true; },
+  };
+}
+
+function fullStorage() {
+  const storage = new Map();
+  storage.set = () => { throw new Error("Quota exceeded"); };
+  return storage;
+}
+
 async function openPanel(isHosted, storage, request, preloadRow = () => {}, mountChart = () => {},
-    {latestSignals = async () => null, localStore = new Map(), timing = {}, preloadLbank = assert.fail, repository} = {}) {
+    {latestSignals = async () => null, localStore = new Map(), timing = {}, preloadLbank = assert.fail, repository,
+      signalCache} = {}) {
   const handlers = {}, main = {}, fields = new Map(), copied = [], preloads = [], mounts = [];
   let scroller;
   const location = {hash: "#signals"};
@@ -72,6 +88,7 @@ async function openPanel(isHosted, storage, request, preloadRow = () => {}, moun
     body: {classList: {toggle() {}}},
   };
   const window = {addEventListener() {}, getSelection: () => ({isCollapsed: true})};
+  if (signalCache) window.wirelogSignalCache = signalCache;
   if (isHosted) window.wirelogHosted = {initialize: async () => ({...config, repository}), cancelCandles() {}, request, latestSignals};
   const context = vm.createContext({document, window, location, URL, URLSearchParams, TextEncoder, AbortController, clearTimeout, setTimeout: () => 0,
     performance: {now: () => 0}, requestAnimationFrame: callback => callback(), ...timing,
@@ -196,6 +213,137 @@ test("a fresh local tab restores the last query even if the original tab changed
   assert.equal(reopened.document.getElementById("signal-action").value, "Listing");
   assert.match(reopened.document.getElementById("signals-status").textContent, /Found 1 of 4 requested Upbit listing signals/);
   assert.match(reopened.document.getElementById("signals-results").innerHTML, /NewListingsFeed\/42/);
+});
+
+for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} restores a complete lookup and settings after Web Storage fills`, async () => {
+    const checks = [], queries = [], signalCache = signalBackup();
+    const options = {signalCache, repository: "owner/repo", localStore: fullStorage(),
+      latestSignals: async id => { checks.push(id); return null; }};
+    const older = {...row, id: 41, timestamp: "2026-12-01T21:15:07Z",
+      lbank_miss_key: "lbm1-listing-41-" + "a".repeat(24)};
+    const open = () => openPanel(hosted, fullStorage(), async path => {
+      queries.push(new URL(path, "https://wirelog.test").searchParams);
+      return {rows: queries.length === 1 ? [row, older] : [], runId: String(20 + queries.length),
+        resume_after: {listing: 60 + queries.length}};
+    }, undefined, undefined, options);
+    let panel = await open();
+    const field = id => panel.document.getElementById(id);
+    panel.change("signal-exchange", "Upbit");
+    panel.change("signal-ticker-count", "multi");
+    panel.change("signal-profit-method", "median");
+    panel.change("signal-tp-source", "close");
+    panel.change("signal-trailing-basis", "profit");
+    panel.change("signal-trailing-interval", "1");
+    panel.input({id: "signal-duration", valueAsNumber: 1440, validity: {valid: true}});
+    panel.input({id: "signal-delay", valueAsNumber: 750, validity: {valid: true}});
+    field("signal-count").value = "2";
+    await panel.submit();
+    field("signal-count").value = "1";
+    await panel.submit();
+    panel = await open();
+    assert.deepEqual(checks, hosted ? [undefined, "21"] : []);
+    assert.equal(panel.preloads.length, 1);
+    assert.equal(panel.preloads[0].rows.length, 1);
+    assert.equal(field("signal-exchange").value, "Upbit");
+    assert.equal(field("signal-ticker-count").value, "multi");
+    assert.equal(field("signal-profit-method").value, "median");
+    assert.match(panel.main.innerHTML, /id="signal-duration"[^>]+value="1440"/);
+    assert.match(panel.main.innerHTML, /id="signal-delay"[^>]+value="750"/);
+    const html = field("signals-results").innerHTML;
+    assert.match(html, /id="signal-tp-source"[^]*?value="close" selected/);
+    assert.match(html, /id="signal-trailing-basis"[^]*?value="profit" selected/);
+    assert.match(html, /id="signal-trailing-interval"[^]*?value="1" selected/);
+    field("signal-count").value = "3";
+    await panel.submit();
+    assert.equal(queries[2].get("cached_count"), "2");
+    assert.equal(queries[2].get("after_listing"), "62");
+    assert.equal(queries[2].get("before_listing"), "41");
+    assert.equal(queries[2].get("lbank_through_ms"), "86400750");
+    if (hosted) assert.equal(queries[2].get("base_run"), "21");
+    assert.equal(panel.preloads.at(-1).rows[1].lbank_miss_key, older.lbank_miss_key);
+    const other = await openPanel(true, new Map(), assert.fail, undefined, undefined,
+      {signalCache, repository: "owner/other"});
+    assert.equal(other.preloads.length, 0);
+  });
+}
+
+test("a local tab keeps its view settings when the full lookup is restored", async () => {
+  const options = {localStore: fullStorage(), signalCache: signalBackup()}, storage = new Map();
+  const original = await openPanel(false, storage, async () => ({rows: [row]}), undefined, undefined, options);
+  original.document.getElementById("signal-count").value = "1";
+  await original.submit();
+  original.change("signal-profit-method", "median");
+  original.change("signal-action", "Delisting");
+  const reopen = tab => openPanel(false, tab, assert.fail, undefined, undefined, options);
+  const current = await reopen(storage);
+  assert.equal(current.document.getElementById("signal-action").value, "Delisting");
+  assert.equal(current.document.getElementById("signal-profit-method").value, "median");
+  const fresh = await reopen(new Map());
+  assert.equal(fresh.document.getElementById("signal-action").value, "Listing");
+  assert.equal(fresh.document.getElementById("signal-profit-method").value, "average");
+});
+
+test("a delayed backup read cannot replace a more recent submission", async () => {
+  const read = deferred(), cache = signalBackup();
+  const initial = await openPanel(false, new Map(), async () => ({rows: [row]}), undefined, undefined, {signalCache: cache});
+  initial.document.getElementById("signal-count").value = "1";
+  await initial.submit();
+  const signalCache = {...cache, get: async (...args) => {
+    const earlier = await cache.get(...args);
+    await read.promise;
+    return earlier;
+  }};
+  const panel = await openPanel(false, new Map(), async () => ({rows: [roadmap]}), undefined, undefined, {signalCache});
+  panel.document.getElementById("signal-count").value = "1";
+  await panel.submit();
+  read.resolve();
+  await flush();
+  assert.equal(panel.preloads.length, 1);
+  assert.equal(panel.preloads[0].rows[0].id, roadmap.id);
+});
+
+test("a slow save and a stale archive response cannot overwrite a newer completed table", async () => {
+  const first = deferred(), disk = signalBackup();
+  let writes = 0;
+  const signalCache = {...disk, async put(...args) {
+    if (++writes === 1) await first.promise;
+    return disk.put(...args);
+  }};
+  const options = {signalCache, repository: "owner/repo", localStore: fullStorage()};
+  const replies = [{rows: [row], runId: "20"}, {rows: [roadmap], runId: "21"}];
+  const panel = await openPanel(true, new Map(), async () => replies.shift(), undefined, undefined, options);
+  panel.document.getElementById("signal-count").value = "1";
+  await panel.submit();
+  panel.change("signal-exchange", "Coinbase");
+  await panel.submit();
+  assert.equal(writes, 1);
+  first.resolve();
+  await flush();
+  assert.equal(writes, 2);
+  const reopened = await openPanel(true, new Map(), assert.fail, undefined, undefined, {...options,
+    latestSignals: async () => ({rows: [row], runId: "20", query: {count: 1, schema: panel.schema}})});
+  assert.equal(reopened.preloads.length, 1);
+  assert.equal(reopened.preloads[0].rows[0].id, roadmap.id);
+  assert.equal(writes, 2);
+});
+
+test("hosted previews and failed refreshes leave the last successful backup usable", async () => {
+  const signalCache = signalBackup(), options = {signalCache, repository: "owner/repo", localStore: fullStorage()};
+  let attempts = 0;
+  const panel = await openPanel(true, new Map(), async (path, body, schema, onProgress) => {
+    if (!attempts++) return {rows: [row], runId: "21"};
+    onProgress({rows: [roadmap], lbank_progress: {done: 1, total: 2}});
+    throw new Error("Interrupted refresh");
+  }, undefined, undefined, options);
+  panel.document.getElementById("signal-count").value = "1";
+  await panel.submit();
+  panel.change("signal-exchange", "Coinbase");
+  await panel.submit();
+  const reopened = await openPanel(true, new Map(), assert.fail, undefined, undefined,
+    {...options, latestSignals: async () => { throw new Error("Unavailable"); }});
+  assert.equal(reopened.preloads.length, 1);
+  assert.equal(reopened.preloads[0].rows[0].id, row.id);
 });
 
 test("ticker count filters loaded signals by coin, combines with other filters and scopes the next lookup", async () => {
@@ -813,6 +961,182 @@ async function preloadMeasurement(doc) {
   await window.wirelogSignalChart.preload([row], new AbortController().signal, (_, data) => { measurement = data; });
   return measurement;
 }
+
+async function savedPortfolio(hosted, duration = 1, flags = {}, supplementReady) {
+  const item = {...row, chart_key: "cb1-listing-42-" + "a".repeat(24),
+    lbank_chart_key: "lb1-listing-42-" + "b".repeat(24), ...flags};
+  // The trade at one second changes the return if the entry delay moves
+  // from 500 to 1,000 ms. Both histories cover a full day at either delay.
+  const prices = (venue, gain) => preloadMeasurement({tk: row.ticker, venue, mk: {q: 1, v: venue,
+    tr: {t: [-100000, 1100000, 86400000000], p: [100, gain, 0]}}});
+  const main = await prices("binance_spot", 10), supplement = await prices("lbank_spot", -20);
+  const extra = [];
+  const options = {repository: "owner/repo", signalCache: signalBackup(), localStore: new Map(),
+    async preloadLbank(rows, signal, report) {
+      extra.push(rows[0].lbank_chart_key);
+      if (supplementReady) await supplementReady;
+      report(0, supplement.lbank);
+    }};
+  const open = (request = assert.fail) => openPanel(hosted, new Map(), request, (_, report) => report(main), undefined, options);
+  const panel = await open(async () => ({rows: [item], runId: "21"}));
+  panel.document.getElementById("signal-count").value = "1";
+  panel.input({id: "signal-duration", valueAsNumber: duration, validity: {valid: true}});
+  await panel.submit();
+  await flush();
+  assert.equal(panel.preloads.length, 1);
+  assert.deepEqual(extra.splice(0), [item.lbank_chart_key]);
+  return {panel, open, options, extra, main};
+}
+
+for (const hosted of [false, true]) {
+  test(`${hosted ? "hosted" : "local"} restores all six interactive plots, metrics and peaks without preloading prices`, async () => {
+    const duration = hosted ? 1440 : 1;
+    const {open, extra} = await savedPortfolio(hosted, duration);
+    const panel = await open();
+    const field = id => panel.document.getElementById(id);
+    assert.equal(panel.preloads.length, 0);
+    assert.equal(extra.length, 0);
+    const metrics = chartControl(panel, 0).detail.previousElementSibling.querySelectorAll(".signal-metric");
+    assert.ok(metrics.every(cell => cell.dataset.state === "ready"));
+    assert.match(metrics[2].innerHTML, /data-direction="up">\+10\.0%/);
+    assert.equal(field("signal-peak-median").textContent, "1 s");
+    assert.equal(field("signal-peak-10s-count").textContent, "1 peak time");
+    assert.equal(field("signal-peak-profit").textContent, "+10.00% (1/1)");
+    const chart = (renders, id) => renders.findLast(render => render.container.id === "signal-" + id + "-plot");
+    for (const [prefix, profit] of [["", 0.1], ["lbank-", -0.2]]) {
+      const time = chart(panel.profitCharts, prefix + "profit");
+      const tp = chart(panel.tpCharts, prefix + "tp");
+      const stop = chart(panel.trailingCharts, prefix + "trailing");
+      assert.equal(time.delayMs, 500);
+      assert.equal(time.points.length, duration * 60 + 1);
+      assert.deepEqual({...time.points[0]}, {profit: 0, tradeCount: 1});
+      assert.deepEqual({...time.points[1]}, {profit, tradeCount: 1});
+      assert.equal(tp.points.length, 301);
+      assert.equal(stop.points.length, 51);
+      assert.equal(stop.displayedCount, 1);
+      for (const render of [time, tp, stop]) {
+        assert.deepEqual({...render.points.at(-1)}, {profit, tradeCount: 1});
+        assert.equal(render.container.textContent, "Rendered chart");
+      }
+    }
+    if (hosted) panel.input({id: "signal-delay", valueAsNumber: 1000, validity: {valid: true}});
+    else panel.change("signal-profit-method", "median");
+    await flush();
+    assert.equal(panel.preloads.length, 1);
+    assert.equal(extra.length, 1);
+    for (const prefix of ["", "lbank-"]) {
+      if (hosted) {
+        const time = chart(panel.profitCharts, prefix + "profit");
+        assert.equal(time.delayMs, 1000);
+        assert.deepEqual({...time.points.at(-1)}, {profit: 0, tradeCount: 1});
+      } else {
+        assert.equal(chart(panel.tpCharts, prefix + "tp").method, "median");
+        assert.equal(chart(panel.trailingCharts, prefix + "trailing").method, "median");
+      }
+    }
+  });
+}
+
+test("expanding a cached row leaves all portfolio charts intact and a new hosted method survives reload", async () => {
+  const {open, extra, main} = await savedPortfolio(true);
+  const panel = await open();
+  const control = chartControl(panel, 0);
+  await control.click();
+  panel.mounts[0].report(main);
+  await flush();
+  assert.equal(panel.preloads.length, 0);
+  assert.equal(panel.profitCharts.length, 2);
+  assert.equal(panel.tpCharts.length, 2);
+  assert.equal(panel.trailingCharts.length, 2);
+  await control.click();
+  panel.change("signal-profit-method", "median");
+  await flush();
+  assert.equal(extra.splice(0).length, 1);
+  const reopened = await open();
+  assert.equal(reopened.preloads.length, 0);
+  assert.equal(extra.length, 0);
+  assert.equal(reopened.document.getElementById("signal-profit-method").value, "median");
+  assert.equal(reopened.tpCharts.at(-1).method, "median");
+  assert.equal(reopened.trailingCharts.at(-1).method, "median");
+});
+
+test("changed LBank sources and malformed plot snapshots fall back to price histories", async () => {
+  const {options, open, extra} = await savedPortfolio(false);
+  const {localStore, signalCache} = options;
+  assert.ok(await signalCache.get("local", "signals-plots-v1"));
+  const saved = JSON.parse(localStore.get("wirelog.listingSignals"));
+  const replacement = "lb1-listing-42-" + "c".repeat(24);
+  saved.rows[0].lbank_chart_key = replacement;
+  localStore.set("wirelog.listingSignals", JSON.stringify(saved));
+  const changed = await open();
+  assert.equal(changed.preloads.length, 1);
+  assert.deepEqual(extra.splice(0), [replacement]);
+  const truncated = await signalCache.get("local", "signals-plots-v1");
+  truncated.groups[1].profit.pop();
+  await signalCache.put("local", "signals-plots-v1", truncated);
+  const repaired = await open();
+  assert.equal(repaired.preloads.length, 1);
+  assert.deepEqual(extra, [replacement]);
+  assert.equal(repaired.profitCharts.at(-1).points[1].profit, -0.2);
+});
+
+test("unfinished LBank histories show a cached preview and recheck prices before replacing it", async () => {
+  const {open, extra, options} = await savedPortfolio(false, 1, {lbank_chart_pending: true});
+  assert.equal((await options.signalCache.get("local", "signals-plots-v1")).recheck, true);
+  const ready = deferred();
+  const latest = (await preloadMeasurement({venue: "lbank_spot", mk: {q: 1, v: "lbank_spot",
+    tr: {t: [-100000, 1100000, 86400000000], p: [100, 25, 0]}}})).lbank;
+  options.preloadLbank = async (rows, signal, report) => {
+    extra.push(rows[0].lbank_chart_key);
+    await ready.promise;
+    report(0, latest);
+  };
+  const reopened = await open();
+  assert.equal(reopened.preloads.length, 1);
+  assert.equal(extra.length, 1);
+  const summary = reopened.document.getElementById("signal-lbank-profit-summary");
+  assert.match(summary.textContent, /Saved preview/);
+  assert.equal(reopened.profitCharts.at(-1).points[1].profit, -0.2);
+  ready.resolve();
+  await flush();
+  assert.doesNotMatch(summary.textContent, /Saved preview/);
+  assert.equal(reopened.profitCharts.at(-1).points[1].profit, 0.25);
+});
+
+test("leaving before a supplemental price arrives never saves the partial charts", async () => {
+  const ready = deferred();
+  const {panel, options} = await savedPortfolio(true, 1, {}, ready.promise);
+  const snapshot = () => options.signalCache.get(options.repository, "signals-plots-v1");
+  assert.equal(panel.profitCharts.at(-1).container.id, "signal-profit-plot");
+  assert.equal(await snapshot(), null);
+  panel.location.hash = "#candles";
+  await panel.navigate();
+  ready.resolve();
+  await flush();
+  assert.equal(await snapshot(), null);
+});
+
+test("a delayed chart snapshot cannot render after navigation", async () => {
+  const {open, options, extra} = await savedPortfolio(true);
+  const ready = deferred(), disk = options.signalCache;
+  let reading = false;
+  options.signalCache = {...disk, async get(scope, key) {
+    if (key === "signals-plots-v1") {
+      reading = true;
+      await ready.promise;
+    }
+    return disk.get(scope, key);
+  }};
+  const panel = await open();
+  assert.ok(reading);
+  panel.location.hash = "#candles";
+  await panel.navigate();
+  ready.resolve();
+  await flush();
+  assert.match(panel.main.innerHTML, /class="candle-viewer"/);
+  assert.equal(panel.preloads.length + extra.length, 0);
+  assert.equal(panel.profitCharts.length + panel.tpCharts.length + panel.trailingCharts.length, 0);
+});
 
 test("each profit chart is followed by the same calculation using only eligible LBank prices", async () => {
   const rows = [row, {...row, ticker: "B", ticker_position: 2, lbank_chart_key: "lb1-listing-42-b"},
