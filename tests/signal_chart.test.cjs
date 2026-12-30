@@ -588,6 +588,27 @@ async function loadPrices(doc) {
   return chart;
 }
 
+test("only a completed Candle Viewer primary can use recorded prices beyond its day summary", async () => {
+  const {makeChart} = await import("../candle-viewer/signal-chart.mjs");
+  const start = Date.parse(row.timestamp);
+  const day = 86_400_000;
+  const trades = [[-10, 100], [500, 100], [1000, 105], [day, 110], [day + 500, 120], [day + 501, 180]]
+    .map(([offset, price]) => ({timeMs: start + offset, price: String(price), quantity: "1"}));
+  const doc = makeChart(row, {...history, trades}, start + day + 1000);
+  assert.equal(doc.stats.coverage_s, 86400);
+  const chart = await loadPrices(doc);
+  assert.equal(chart.metrics.at(-1).value, "+10.0%");
+  assert.equal(chart.profitAt(day + 500, 500), 0.2);
+  assert.equal(chart.profitAt(day + 502, 500), null);
+  assert.equal(chart.lbank.profitAt(day + 500, 500), null);
+  for (const fields of [{src: "archive"}, {stats: {coverage_s: 86399}}, {incomplete: true},
+    {encours: true, jusqua_ms: day}, {lbank_through_ms: day}]) {
+    const limited = await loadPrices({...doc, ...fields});
+    assert.equal(limited.profitAt(day + 500, 500), null);
+    assert.equal(limited.takeProfitWindow(500, day + 500).timeoutProfit, null);
+  }
+});
+
 test("a delayed order skips the stale quote, zero-volume trade and intervening candles on both charts", async () => {
   // A quiet market has no trade between the pre-signal price of 1386 and 1750 at +5818.163 ms.
   const chart = await loadPrices({stats: {p0: 1386}, mk: {q: 1, v: "lbank_spot",

@@ -883,7 +883,7 @@ test("profit averages all priced signals at each median peak time", async () => 
   assert.deepEqual(profits(), Array(5).fill("—"));
 });
 
-test("the 20-minute chart averages the priced trades at each second after all displayed chart data arrives", async () => {
+test("the exit chart compares full holds and labels partial results when none reach the deadline", async () => {
   const rows = Array.from({length: 21}, (_, i) => ({...row, id: i + 1, exchange: i === 0 ? "Binance" : "Upbit"}));
   const reports = new Map();
   const panel = await openPanel(false, new Map(), async () => ({rows}), (data, report) => {
@@ -910,15 +910,14 @@ test("the 20-minute chart averages the priced trades at each second after all di
   const chart = panel.profitCharts.at(-1);
   assert.equal(panel.tpCharts.at(-1).points[0].tradeCount, 2);
   assert.equal(panel.tpCharts.at(-1).points[37].tradeCount, 1);
-  assert.match(field("signal-profit-summary").textContent, /2 of 21 signals/);
+  assert.match(field("signal-profit-summary").textContent, /1 of 21 signals with prices through 20 minutes/);
   const table = field("signals-results").innerHTML;
   assert.ok(table.indexOf(`id="${chart.container.id}"`) > table.indexOf("</table>"));
   assert.equal(panel.mounts.length, 0, "data alone suffices for the portfolio chart");
   assert.equal(chart.delayMs, 500);
   assert.equal(chart.points.length, 1201);
-  assert.deepEqual(samples(chart.points.slice(0, 3)), [[0, 2], [0.0025, 2], [0.005, 2]]);
-  assert.deepEqual(samples(chart.points.slice(3)), Array.from({length: 1198}, (_, i) => [(i + 3) / 100, 1]),
-    "the remaining trade supplies each second's profit once the second trade loses coverage");
+  assert.deepEqual(samples(chart.points), Array.from({length: 1201}, (_, i) => [i / 100, 1]),
+    "partial trades can hit targets but cannot change the exit-time sample");
 
   const renders = panel.profitCharts.length;
   editDelay(NaN);
@@ -936,6 +935,7 @@ test("the 20-minute chart averages the priced trades at each second after all di
   assert.match(field("signal-profit-summary").textContent, /no eligible signal/i);
   editDelay(500);
   const filtered = panel.profitCharts.at(-1);
+  assert.match(field("signal-profit-summary").textContent, /Partial history.*20 minutes/);
   assert.deepEqual(samples(filtered.points.slice(0, 3)), [[0, 1], [-0.005, 1], [-0.01, 1]]);
   assert.ok(filtered.points.slice(3).every(point => point.profit === null && point.tradeCount === 0),
     "a gap has zero priced trades");
@@ -1127,13 +1127,12 @@ test("changed LBank sources and malformed plot snapshots fall back to price hist
   assert.equal(repaired.profitCharts.at(-1).points[1].profit, -0.2);
 });
 
-test("plots from the previous entry rule are recalculated from existing prices", async () => {
+test("plots from before the full-day coverage fix are recalculated from existing prices", async () => {
   const {options, open} = await savedPortfolio(false);
   const saved = await options.signalCache.get("local", "signals-plots-v1");
-  // The old signature started with the table schema, without a calculation version.
-  const [calculation, ...oldSignature] = JSON.parse(saved.signature);
-  assert.equal(calculation, "first-trade-v1");
-  saved.signature = JSON.stringify(oldSignature);
+  const [calculation, ...signature] = JSON.parse(saved.signature);
+  assert.equal(calculation, "first-trade-v2");
+  saved.signature = JSON.stringify(["first-trade-v1", ...signature]);
   saved.groups[0].profit[1].profit = 0.9;
   await options.signalCache.put("local", "signals-plots-v1", saved);
   const refreshed = await open();
@@ -2210,13 +2209,13 @@ test("filtering after a reload reuses per-coin results and a replaced history in
   assert.deepEqual({...lbank(warm).points.at(-1)}, {tradeCount: 1, profit: 0.2});
   assert.deepEqual(warm.calculated, []);
   assert.deepEqual(downloads, []);
-  // A pre-upgrade trade may have the right source revision, delay and duration
-  // but no calculation version. It must not be used, even for cached misses.
+  // An old trade may match the source, delay and duration but still have
+  // the wrong coverage. Recalculate even cached misses.
   const [stale] = find(/trade-v1/).filter(k => decodeURIComponent(k).includes("lb1-listing-0"));
   const file = files.get(stale);
   const payload = await new Response(file.body).json();
-  assert.equal(payload.calculation, "first-trade-v1");
-  delete payload.calculation;
+  assert.equal(payload.calculation, "first-trade-v2");
+  payload.calculation = "first-trade-v1";
   payload.trade = null;
   file.body = await Response.json(payload).arrayBuffer();
   const upgraded = await open();
@@ -2344,6 +2343,33 @@ test("full-day filter changes reuse 86,401 samples and recalculate at a differen
   }
   recalculate("duration", 1, 0.15, -0.1 / 3);
   recalculate("delay", 1000, (10 / 110 + 10 / 80 + 10 / 130 + 10 / 140) / 4, (10 / 120 + 10 / 80 + 10 / 90) / 3);
+});
+
+test("a full day after a delayed fill uses the recorded history beyond the 24-hour summary", async () => {
+  const rows = [row, {...row, id: 43}, {...row, id: 44}];
+  // The first fill is at +750.125 ms. The two minute candles close at
+  // +23:59:59 and +24:00:59. Only the earlier close is known at expiry.
+  const viewer = await preloadMeasurement({src: "candle-viewer", stats: {coverage_s: 86400},
+    mk: {q: 1, tr: {t: [-1000, 751125, 249875], p: [90, 10, 5]},
+      d: {s: [86339, 60], c: [120, 780], h: [120, 800], l: [110, 700]}}});
+  const other = await preloadMeasurement({mk: {q: 1, tr: delayedTrades(-10)}});
+  // This trade loses 40% and its history really ends 500 ms short. Process
+  // it first to check that no partial returns leak into the full comparison.
+  const partial = await preloadMeasurement({mk: {q: 1, tr: delayedTrades(-40, 86400000)}});
+  const prices = [partial, viewer, other];
+  const panel = await openPanel(false, new Map(), async () => ({rows}),
+    (item, report) => report(prices[item.id - row.id]));
+  panel.document.getElementById("signal-count").value = "3";
+  panel.input({id: "signal-duration", valueAsNumber: 1440, validity: {valid: true}});
+  await panel.submit();
+  const points = panel.profitCharts.at(-1).points;
+  assert.ok(points.every(point => point.tradeCount === 2));
+  for (const second of [86399, 86400]) {
+    assert.deepEqual({...points[second]}, {tradeCount: 2, profit: 0.05});
+  }
+  assert.deepEqual({...panel.tpCharts.at(-1).points[100]}, {tradeCount: 2, profit: 0.05});
+  assert.equal(panel.trailingCharts.at(-1).points[30].tradeCount, 3);
+  assert.deepEqual({...panel.trailingCharts.at(-1).points[50]}, {tradeCount: 2, profit: 0.05});
 });
 
 test("the day-long portfolio reuses sparse quotes without extending coverage or skipping flat stops", async () => {

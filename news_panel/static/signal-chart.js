@@ -312,6 +312,11 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
       quotes.set(ms, price);
       lastTradeMs = ms;
     });
+    // Candle Viewer caps primary statistics at one day from the signal, even
+    // when the final minute closes later. Recognize that cap before realigning
+    // the stats. A delayed exit can use the recorded history past the summary.
+    const cappedSummary = doc.src === "candle-viewer" && !doc.lbank_through_ms &&
+      !doc.encours && !doc.incomplete && doc.stats?.coverage_s === signalPeriodsMs["24h"] / 1000;
     if (moved) {
       // Some older files have only the provider's baseline at time zero.
       // Never let that fallback override an actual trade or prior close.
@@ -346,7 +351,9 @@ function renderProfitPlot(container, points, {axisTitle, sliderLabel, method, in
     if (fineOnly && times[0] > 0) return unavailablePrices;
     const minDelay = fineOnly && !(firstTradeMs <= 0 && lastTradeMs > 0) ? 1000 : 0;
     const start = Math.max(minDelay, doc.min_entry_ms || 0);
-    const coverage = doc.stats?.coverage_s;
+    // The last valid quote bounds coverage. indexAt still prices an exit
+    // strictly from observations at or before it, never from a later candle.
+    const coverage = cappedSummary ? undefined : doc.stats?.coverage_s;
     const end = Math.min(times.at(-1), Number.isFinite(coverage) ? Math.round(coverage * 1_000_000) / 1000 : Infinity,
       doc.encours && Number.isFinite(doc.jusqua_ms) ? doc.jusqua_ms : Infinity);
     const direction = doc.short ? -1 : 1;

@@ -384,7 +384,7 @@ function signalSettings() {
 // Cache the completed plots separately from the table. The calculation version,
 // table revision, row order and both price sources must still match on reopen.
 const signalPlotKey = "signals-plots-v1";
-const signalCalculationVersion = "first-trade-v1";
+const signalCalculationVersion = "first-trade-v2";
 const peakFields = ["signal-peak", ...Object.values(peakColumns).map(period => "signal-peak-" + period)]
   .flatMap(prefix => ["median", "count", "profit"].map(field => prefix + "-" + field));
 const plotNames = ["profit", "tp", "trailing"];
@@ -1020,7 +1020,7 @@ function measuredTrade(chart, delayMs, last, holdEntry) {
   return cached.trade;
 }
 
-function addTrade({starts, closes, closeStops}, totals, counts, stops) {
+function addExitReturns({starts, closes}, totals, counts) {
   // Preserve table-order addition, including the distinction between an
   // unpriced second and a genuine flat return.
   for (let i = 0; i < closes.length; i++) {
@@ -1032,8 +1032,6 @@ function addTrade({starts, closes, closeStops}, totals, counts, stops) {
       counts[s]++;
     }
   }
-  collectStops(stops[1], closeStops[1]);
-  collectStops(stops[60], closeStops[60]);
 }
 
 async function updateSignalProfitCharts(group, measurements, delayMs, durationMinutes, waiting = 0) {
@@ -1094,13 +1092,24 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
   const counts = new Uint32Array(holdingSeconds + 1);
   const closeStops = {1: trailingReturns(), 60: trailingReturns()};
   const trades = [];
-  let processed = 0;
+  let processed = 0, fullCount = 0;
   reportCalculation(group, "Calculating returns", 0, measurements.length);
   let yieldAt = performance.now() + signalCalculationSliceMs;
   for (const chart of measurements) {
     const trade = measuredTrade(chart, delayMs, holdingSeconds, lbank);
     if (trade) {
-      addTrade(trade, totals, counts, closeStops);
+      // Compare histories covering the whole hold. Retain a partial curve
+      // only until the first complete trade arrives, without a second pass.
+      const full = Number.isFinite(trade.timeoutProfit);
+      if (full && !fullCount && trades.length) {
+        totals.fill(0);
+        counts.fill(0);
+      }
+      if (full || !fullCount) addExitReturns(trade, totals, counts);
+      if (full) fullCount++;
+      // Shorter histories can still establish a target or stop hit.
+      collectStops(closeStops[1], trade.closeStops[1]);
+      collectStops(closeStops[60], trade.closeStops[60]);
       trades.push({chart, ...trade});
     }
     processed++;
@@ -1131,11 +1140,13 @@ async function updateSignalProfitCharts(group, measurements, delayMs, durationMi
   const points = Array.from(counts, (tradeCount, second) =>
     ({profit: tradeCount ? totals[second] / tradeCount : null, tradeCount}));
   const total = lbank ? measurements.length : measurements.length + waiting;
-  const count = `${number(trades.length)} of ${number(total)} ${unit}`;
+  const count = `${number(fullCount)} of ${number(total)} ${unit}`;
   const coverage = `${count} ${trades.length === 1 ? "has" : "have"} LBank prices at entry and after ${duration}.`;
   summary.textContent = lbank
     ? `${coverage} Each second uses the last available price, starting at entry.`
-    : `Equal-weight return before fees · ${count} with entry and exit data. Each second averages trades with an exit price.`;
+    : fullCount
+    ? `Equal-weight return before fees · ${count} with prices through ${duration} after entry. Each trade contributes after its first price update.`
+    : `Partial history · No trade covers ${duration} after entry. Each second averages available returns before fees.`;
   calculation.profit = points;
   renderSignalProfitChart(plot, points, delayMs, signals.visibleRows);
   group.rendered = true;
